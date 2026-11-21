@@ -86,8 +86,8 @@ def _tokenize(payload: str) -> list[str] | None:
 
 
 def _parse_ip(text: str) -> str | None:
-    if text.isdigit():
-        n = int(text)
+    n = _uint(text)
+    if n is not None:
         return str(ipaddress.IPv4Address(n)) if n <= 0xFFFFFFFF else None
     try:
         return str(ipaddress.ip_address(text))

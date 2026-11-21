@@ -38,7 +38,7 @@ def test_dcc_send_ip_forms_and_errors():
     assert parse_dcc_send("DCC SEND f ::1 5000 10").ip == "::1"
     assert parse_dcc_send("DCC SEND f 3232235777 5000").size == 0
     for bad in ["DCC SEND f", "DCC SEND f abc 5000 10", "DCC SEND f 3232235777 x 10",
-                "DCC SEND f 3232235777 70000 10", "DCC CHAT x 1 2", "", 'DCC SEND "f 1 2 3']:
+                "DCC SEND f 3232235777 70000 10", "DCC CHAT x 1 2", "", "DCC SEND f \u00b2 5000 1", "DCC SEND f 1 \u00b2 1", "DCC SEND f 1 5000 \u00b2", 'DCC SEND "f 1 2 3']:
         assert parse_dcc_send(bad) is None
 
 
