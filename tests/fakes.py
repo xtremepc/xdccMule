@@ -273,20 +273,19 @@ class FakeDccSender:
                 pos += len(chunk)
                 self.sent += len(chunk)
             dropped = self.drop_after is not None and end < len(self.payload)
-            if not dropped:
-                # Graceful end: wait for the final ack (ack_check), otherwise
-                # half-close and wait for the receiver to close, so unread acks
-                # never turn our close into a RST that loses buffered data.
-                final = len(self.payload)
-                with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(_LINGER):
-                        if self.ack_check:
-                            while not (self.acks and self.acks[-1] >= final) and not acks.done():
-                                await asyncio.sleep(0.005)
-                        else:
-                            if writer.can_write_eof():
-                                writer.write_eof()
-                            await asyncio.shield(acks)
+            # End (graceful or a drop): wait for the final ack (ack_check), otherwise
+            # half-close and wait for the receiver to close, so unread acks never
+            # turn our close into a RST that loses data the receiver hasn't read yet.
+            final = len(self.payload)
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(_LINGER):
+                    if self.ack_check and not dropped:
+                        while not (self.acks and self.acks[-1] >= final) and not acks.done():
+                            await asyncio.sleep(0.005)
+                    else:
+                        if writer.can_write_eof():
+                            writer.write_eof()
+                        await asyncio.shield(acks)
         except (ConnectionError, asyncio.CancelledError):
             pass
         finally:
