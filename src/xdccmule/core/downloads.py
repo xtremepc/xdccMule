@@ -247,6 +247,7 @@ class DownloadManager:
         two runs on the same file name (they would write the same .part)."""
         if not self._started or self._shutting_down:
             return
+        self._release_extra_bots()
         runs = list(self._runs.values())
         busy = {self._bot_key(r.item) for r in runs} | set(self._extra)
         names = {norm_name(r.item.pack.filename) for r in runs}
@@ -284,8 +285,28 @@ class DownloadManager:
         return MultiSource(self, run, targets)
 
     def _bot_busy(self, pack: Pack) -> bool:
+        """True when an extra source must not use this bot: another of our downloads uses
+        it, or one of the user's items waits for it (the user's queue comes first)."""
         key = (pack.network.lower(), pack.bot.lower())
-        return key in self._extra or any(self._bot_key(r.item) == key for r in self._runs.values())
+        return key in self._extra or key in self._waiting_bots() \
+            or any(self._bot_key(r.item) == key for r in self._runs.values())
+
+    def _waiting_bots(self) -> set[tuple[str, str]]:
+        return {self._bot_key(i) for i in self._items if i.state == State.WAITING}
+
+    def _release_extra_bots(self) -> None:
+        """An extra source holding a bot one of the user's items waits for lets it go now:
+        its piece goes back to the other sources (the bot is not marked as failed)."""
+        for key in self._waiting_bots() & set(self._extra):
+            srun = self._extra[key]
+            task = srun.task
+            if task is None or task.done() or task.cancelling():
+                continue
+            self._log(f"{srun.pack.bot} serve a un altro download in coda: lascia "
+                      f"{srun.item.pack.filename}")
+            if srun.asking and srun.conn is not None:
+                self._spawn(self._send_remove(srun.conn, srun.pack))
+            task.cancel()
 
     async def start(self) -> None:
         self._load()

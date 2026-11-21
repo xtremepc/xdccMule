@@ -503,3 +503,48 @@ async def test_stop_during_join_waits_for_it_and_restart_finishes(env, monkeypat
     m2.resume(again.id)
     await env.wait_state(again, State.DONE, timeout=10)
     assert (env.dl / "film.mkv").read_bytes() == data
+
+
+async def test_extra_source_never_takes_a_bot_the_user_queued(env):
+    """altro.mkv from XX|Due waits for a free slot: film.mkv must not use XX|Due meanwhile."""
+    env.settings.max_parallel = 1
+    film, altro = os.urandom(2_000_000), os.urandom(300_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=film, filename="film.mkv", chunk_delay=SLOW)
+    bot = FakeXdccBot(env.server, "XX|Due", packs={1: ("film.mkv", film), 2: ("altro.mkv", altro)},
+                      chunk_delay=SLOW, support_resume=True)
+    env.found = [pack_of("XX|Due", film)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", film))
+    other = m.add(pack_of("XX|Due", altro, filename="altro.mkv", number=2))
+    assert other.state == State.WAITING
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert item.segments == [] and 1 not in bot.requests
+    await env.wait_state(other, State.DONE, timeout=10)
+    assert bot.requests == [2]
+    assert (env.dl / "film.mkv").read_bytes() == film
+    assert (env.dl / "altro.mkv").read_bytes() == altro
+
+
+async def test_extra_source_gives_the_bot_back_when_the_user_queues_it(env):
+    """XX|Due serves a piece of film.mkv; the user queues altro.mkv from XX|Due: the extra
+    source lets the bot go at once (not recorded as failed) and altro starts."""
+    film, altro = os.urandom(3_000_000), os.urandom(300_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=film, filename="film.mkv", chunk_delay=SLOW,
+                support_resume=True)
+    bot = FakeXdccBot(env.server, "XX|Due", packs={1: ("film.mkv", film), 2: ("altro.mkv", altro)},
+                      chunk_delay=SLOW * 3, support_resume=True)      # its piece takes ~4 s
+    env.found = [pack_of("XX|Due", film)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", film))
+    await env.wait_for(lambda: any(s.source.startswith("Finta/XX|Due/") and s.received > 50_000
+                                   for s in item.segments), timeout=10)
+    other = m.add(pack_of("XX|Due", altro, filename="altro.mkv", number=2))
+    await env.wait_state(other, State.DOWNLOADING, timeout=1.5)
+    assert item.state == State.DOWNLOADING            # film goes on with the primary
+    assert ("finta", "xx|due") not in m._extra or m._extra[("finta", "xx|due")].item is not item
+    await env.wait_state(other, State.DONE, timeout=10)
+    await env.wait_state(item, State.DONE, timeout=15)
+    assert (env.dl / "film.mkv").read_bytes() == film
+    assert (env.dl / "altro.mkv").read_bytes() == altro
+    assert item.failed_sources == []
+    assert bot.requests[:2] == [1, 2]
