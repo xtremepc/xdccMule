@@ -341,3 +341,45 @@ async def test_receive_stop_at_from_offset(tmp_path):
     finally:
         sender.close()
     assert part.read_bytes() == PAYLOAD[:200_000]
+
+
+async def test_receive_stop_at_callable_moves_during_transfer(tmp_path):
+    """A split shortens a running segment: the receiver stops at the new point."""
+    sender = FakeDccSender(PAYLOAD, hold_after=50_000)
+    port = await sender.listen()
+    part = tmp_path / "file.bin.part"
+    limit = {"stop": len(PAYLOAD)}
+    seen: list[int] = []
+
+    def stop_at(pos: int) -> int:
+        seen.append(pos)
+        return limit["stop"]
+
+    task = asyncio.create_task(receive_active(offer_for(port), part, 0, lambda p: None, stop_at=stop_at))
+    try:
+        async with asyncio.timeout(2):
+            while not seen or seen[-1] < 50_000:
+                await asyncio.sleep(0.005)
+        limit["stop"] = 120_000
+        sender.unheld.set()
+        await asyncio.wait_for(task, 2)
+    finally:
+        sender.close()
+    assert part.read_bytes() == PAYLOAD[:120_000]
+    assert seen[-1] == 120_000
+
+
+async def test_receive_with_base_writes_segment_file(tmp_path):
+    """base: the file holds the bytes from an absolute position (a .part.<n> segment)."""
+    seg = tmp_path / "file.bin.part.1"
+    seg.write_bytes(PAYLOAD[150_000:170_000] + b"junk")
+    sender = FakeDccSender(PAYLOAD, offset=170_000)
+    port = await sender.listen()
+    progress: list[Progress] = []
+    try:
+        await receive_active(offer_for(port), seg, 170_000, progress.append,
+                             stop_at=250_000, base=150_000)
+    finally:
+        sender.close()
+    assert seg.read_bytes() == PAYLOAD[150_000:250_000]
+    assert progress[-1].received == 250_000

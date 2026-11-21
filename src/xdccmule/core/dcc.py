@@ -136,24 +136,34 @@ async def _close_writer(writer: asyncio.StreamWriter) -> None:
         await asyncio.wait_for(writer.wait_closed(), 1.0)
 
 
+StopAt = int | Callable[[int], int] | None
+
+
 async def _transfer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                     offer: DccOffer, part: Path, offset: int,
                     on_progress: ProgressCallback, idle_timeout: float,
                     limiter: RateLimiter | None = None,
-                    stop_at: int | None = None) -> None:
+                    stop_at: StopAt = None, base: int = 0) -> None:
     """Receive into ``part`` from ``offset`` up to ``min(stop_at, offer.size)`` (absolute
-    positions); always closes socket and file."""
+    positions); always closes socket and file. ``stop_at`` may be a callable taking the
+    current position: it is asked again for every chunk, so the stop point can move
+    while the transfer runs. ``part`` holds the bytes from absolute position ``base``."""
     try:
-        f = _open_part(part, offset)
+        f = _open_part(part, offset - base)
     except BaseException:
         await _close_writer(writer)
         raise
     received = offset
     total = offer.size
-    limit = total if stop_at is None else min(stop_at, total)
+
+    def limit() -> int:
+        if stop_at is None:
+            return total
+        return min(stop_at(received) if callable(stop_at) else stop_at, total)
+
     reporter = _Reporter(total, offset, on_progress)
     try:
-        while received < limit:
+        while received < limit():
             try:
                 chunk = await asyncio.wait_for(reader.read(READ_SIZE), idle_timeout)
             except TimeoutError:
@@ -162,7 +172,7 @@ async def _transfer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                 chunk = b""
             if not chunk:
                 raise DccError(ERR_INTERRUPTED)
-            chunk = chunk[:limit - received]      # never write beyond the announced size / stop point
+            chunk = chunk[:max(0, limit() - received)]   # never beyond the size / stop point
             f.write(chunk)
             received += len(chunk)
             with contextlib.suppress(ConnectionError):
@@ -184,7 +194,7 @@ async def receive_active(offer: DccOffer, part: Path, offset: int,
                          idle_timeout: float = IDLE_TIMEOUT,
                          connect_timeout: float = CONNECT_TIMEOUT,
                          limiter: RateLimiter | None = None,
-                         stop_at: int | None = None) -> None:
+                         stop_at: StopAt = None, base: int = 0) -> None:
     if offer.size <= 0:
         raise DccError(ERR_ZERO_SIZE)
     if not valid_bot_address(offer.ip):
@@ -194,7 +204,8 @@ async def receive_active(offer: DccOffer, part: Path, offset: int,
             asyncio.open_connection(offer.ip, offer.port), connect_timeout)
     except (OSError, TimeoutError):
         raise DccError(ERR_CONNECT_FAILED) from None
-    await _transfer(reader, writer, offer, part, offset, on_progress, idle_timeout, limiter, stop_at)
+    await _transfer(reader, writer, offer, part, offset, on_progress, idle_timeout, limiter,
+                    stop_at, base)
 
 
 async def receive_passive(offer: DccOffer, part: Path, offset: int,
@@ -203,7 +214,7 @@ async def receive_passive(offer: DccOffer, part: Path, offset: int,
                           idle_timeout: float = IDLE_TIMEOUT,
                           accept_timeout: float = ACCEPT_TIMEOUT,
                           limiter: RateLimiter | None = None,
-                         stop_at: int | None = None) -> None:
+                          stop_at: StopAt = None, base: int = 0) -> None:
     if offer.size <= 0:
         raise DccError(ERR_ZERO_SIZE)
     loop = asyncio.get_running_loop()
@@ -231,4 +242,5 @@ async def receive_passive(offer: DccOffer, part: Path, offset: int,
         server.close()
         if not conn.done():
             conn.cancel()
-    await _transfer(reader, writer, offer, part, offset, on_progress, idle_timeout, limiter, stop_at)
+    await _transfer(reader, writer, offer, part, offset, on_progress, idle_timeout, limiter,
+                    stop_at, base)
