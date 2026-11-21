@@ -4,6 +4,47 @@ Client XDCC desktop (Python / PySide6) per cercare e scaricare pacchetti dai bot
 Gestisce un archivio di reti e canali, ricerca su tutte le liste dei bot, coda di download
 con ripresa dei trasferimenti interrotti.
 
+## Novità della 1.1
+
+- Stati vuoti nella tabella dei risultati: "Scrivi un titolo e premi Invio", "Ricerca in corso…",
+  "Nessun risultato per «…»" e "Nessun risultato con questi filtri": la finestra non sembra più rotta.
+- Nuovo aspetto: barra degli strumenti con icone, casella di ricerca grande, tabelle a righe
+  alternate, dimensioni leggibili ("309 MB", "2,3 GB"), titolo della coda con i conteggi
+  (attivi, in coda, completati), tema di sistema / chiaro / scuro, colonne mostrabili o nascondibili.
+- Finestra Impostazioni a schede (pulsante in barra o Cmd+,).
+- Limite di velocità totale, cartella di destinazione scelta per ogni download, notifica e suono
+  al completamento, sottocartella per categoria.
+
+## Impostazioni
+
+Le modifiche a download contemporanei, limite di velocità, tema e colonne valgono subito, senza
+riavvio. Un `settings.json` della 1.0 si carica senza problemi (le opzioni nuove hanno valori predefiniti).
+
+**Scheda Download**
+- Cartella di destinazione, con "Scegli…" e "Apri".
+- "Chiedi ogni volta dove salvare": al download si apre la scelta cartella (predefinita quella
+  impostata); annullando, il download non viene aggiunto. La cartella scelta resta sull'elemento
+  della coda anche dopo il riavvio.
+- Download contemporanei, da 1 a 10.
+- Limite di velocità totale in KB/s (0 = nessun limite), condiviso da tutti i download in corso.
+- Tentativi automatici sì/no: se disattivati, gli errori temporanei vanno subito in "errore".
+- Riprendi la coda all'avvio.
+
+**Scheda Al termine**
+- Notifica del sistema a download completato.
+- Suono a download completato.
+- Sottocartella per categoria: il file completato va in `<cartella>/<Categoria>/`; se la categoria
+  è vuota resta nella cartella.
+
+**Scheda Rete**
+- Nick IRC.
+- Timeout della ricerca, da 2 a 30 secondi.
+- Attesa massima della risposta del bot, da 30 a 600 secondi (predefinito 120).
+
+**Scheda Aspetto**
+- Tema: sistema, chiaro o scuro.
+- Colonne visibili della tabella dei risultati (anche dal menu sull'intestazione).
+
 ## Requisiti
 
 - Python 3.12 o successivo (solo per eseguire dai sorgenti o costruire il pacchetto)
@@ -28,7 +69,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' && .venv/bin/python -
 bash packaging/build_mac.sh
 ```
 
-Produce `dist/xdccMule.app` e `dist/xdccMule-1.0.0-arm64.dmg` (con dentro l'app, il collegamento
+Produce `dist/xdccMule.app` e `dist/xdccMule-1.1.0-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
 `.venv/bin/python packaging/make_icons.py`.
 
@@ -48,20 +89,18 @@ del tuo Paese.
 
 Data: 21/11/2026, macOS Apple Silicon.
 
-- Suite di test automatici: tutti verdi.
-- Costruzione: `bash packaging/build_mac.sh` riuscita. `xdccMule.app` circa 100 MB,
-  `xdccMule-1.0.0-arm64.dmg` circa 44 MB.
-- App impacchettata avviata con ambiente pulito (`env -i`, PATH senza Python): parte, resta
-  attiva oltre 10 secondi senza errori in output, si chiude correttamente. Con un impacchettamento
-  di prova identico per dati inclusi, l'archivio incorporato risulta letto dall'interno del
-  pacchetto (12 reti) e le richieste HTTPS funzionano.
-- Ricerca reale (codice dei sorgenti, archivio incorporato, parola "the"): 75.040 pacchetti
-  trovati; 8 liste su 53 hanno risposto, le altre risultano irraggiungibili, in timeout o
-  rifiutate (403/404): è normale per liste di terzi e viene mostrato come errore per lista.
-- Connessione IRC a irc.irc-files.org:6667, ingresso in #irc-HD: riuscita, 80 nick presenti,
-  bot `HD|1080-Silvan|01` presente; uscita con QUIT. Non è stato inviato alcun `xdcc send`.
+- Suite di test automatici della 1.1: tutti verdi (`pytest -q -W error`).
+- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.1.0-arm64.dmg`.
+- Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
+  traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
+  stata avviata, per non toccare la coda reale dell'utente; l'avvio e la chiusura dei sorgenti sono
+  coperti da `tests/test_app_exit.py` (cartelle temporanee).
+- Prove fatte sulla 1.0 (stesso codice di rete): ricerca reale (parola "the": 75.040 pacchetti,
+  8 liste su 53 raggiungibili, le altre in errore per lista, normale per liste di terzi) e
+  connessione IRC a irc.irc-files.org:6667 con ingresso in #irc-HD, uscita con QUIT.
+- Download DCC reali: confermati funzionanti dall'utente, a circa 200 KB/s per bot, che è il
+  limite per singolo trasferimento imposto dai bot stessi (non un difetto del client). Noi non
+  abbiamo scaricato contenuti di terzi.
 
-**Non eseguito:** un vero download DCC da un vero bot (contenuti di terzi, probabilmente
-protetti da diritto d'autore). Da verificare a mano: scarica un pacchetto piccolo a tua scelta e
-controlla che arrivi a "completato"; poi interrompi un secondo download chiudendo l'app, riaprila
-e controlla che riprenda dal punto raggiunto; verifica anche che "Apri cartella" funzioni.
+**Da verificare a mano:** interrompi un download chiudendo l'app, riaprila e controlla che riprenda
+dal punto raggiunto; verifica che "Apri cartella" funzioni.
