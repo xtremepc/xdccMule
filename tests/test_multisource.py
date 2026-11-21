@@ -260,9 +260,12 @@ async def test_stop_closes_all_and_delete_partial_removes_all_parts(env):
     for bot in bots:
         for sender in bot.senders:
             await asyncio.wait_for(sender.wait_done(), 2)
+    (env.dl / "film.mkv.part.9").write_bytes(b"x")       # stray pieces of older runs
+    (env.dl / "film.mkv.part.unione").write_bytes(b"x")
+    (env.dl / "film.mkv.part.note").write_bytes(b"x")    # not ours: kept
     m.remove(item.id, delete_partial=True)
     await asyncio.sleep(0.05)
-    assert parts_of(env) == []
+    assert parts_of(env) == ["film.mkv.part.note"]
 
 
 async def test_multi_source_off_behaves_like_single(env):
@@ -409,3 +412,94 @@ async def test_primary_disagreeing_with_itself_is_bounded(env):
     assert item.error == ERR_PRIMARY_CONFLICT
     assert len(bot.requests) == 3                      # first try + 2 re-downloads, then stop
     assert item.failed_sources == []
+
+
+async def _two_bots(env, data, delay=SLOW):
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=delay,
+                support_resume=True)
+    FakeXdccBot(env.server, "XX|Due", payload=data, filename="film.mkv", chunk_delay=delay,
+                support_resume=True)
+    env.found = [pack_of("XX|Due", data)]
+
+
+async def test_join_runs_off_the_event_loop_thread(env, monkeypatch):
+    import threading
+    import xdccmule.core.multisource as ms
+    real, threads = ms.join_in_place, []
+
+    def spy(*a):
+        threads.append(threading.current_thread() is threading.main_thread())
+        return real(*a)
+
+    monkeypatch.setattr(ms, "join_in_place", spy)
+    data = os.urandom(2_000_000)
+    await _two_bots(env, data)
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert threads == [False]
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert parts_of(env) == []
+
+
+async def test_join_failure_fails_item_then_retry_finishes(env, monkeypatch):
+    import xdccmule.core.multisource as ms
+    from xdccmule.core.multisource import ERR_JOIN
+    real, calls = ms.join_in_place, []
+
+    def once_broken(part0, segs, total):
+        calls.append(1)
+        if len(calls) == 1:
+            with open(part0, "r+b") as f:             # cut and half appended, then disk full
+                f.truncate(min(s.end for s in segs))
+            raise OSError(28, "No space left on device")
+        return real(part0, segs, total)
+
+    monkeypatch.setattr(ms, "join_in_place", once_broken)
+    data = os.urandom(2_000_000)
+    await _two_bots(env, data)
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.ERROR, timeout=10)
+    assert item.error.startswith(ERR_JOIN)
+    assert not (env.dl / "film.mkv").exists()
+    assert any(p.endswith(".part.1") for p in parts_of(env))
+    m.resume(item.id)
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert parts_of(env) == []
+
+
+async def test_stop_during_join_waits_for_it_and_restart_finishes(env, monkeypatch):
+    import threading
+    import time
+    import xdccmule.core.multisource as ms
+    real = ms.join_in_place
+    started, finished = threading.Event(), threading.Event()
+
+    def slow(*a):
+        started.set()
+        time.sleep(0.4)
+        real(*a)
+        finished.set()
+
+    monkeypatch.setattr(ms, "join_in_place", slow)
+    data = os.urandom(2_000_000)
+    await _two_bots(env, data)
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    async with asyncio.timeout(10):
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+    run = m._runs[item.id]
+    m.stop(item.id)
+    await asyncio.wait_for(asyncio.gather(run.task, return_exceptions=True), 3)
+    assert finished.is_set()                          # the thread was awaited, not left running
+    assert parts_of(env) == ["film.mkv.part"]
+    await m.shutdown()
+    monkeypatch.setattr(ms, "join_in_place", real)
+    m2 = await env.manager()
+    [again] = m2.items()
+    m2.resume(again.id)
+    await env.wait_state(again, State.DONE, timeout=10)
+    assert (env.dl / "film.mkv").read_bytes() == data

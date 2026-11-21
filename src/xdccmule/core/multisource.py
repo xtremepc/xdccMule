@@ -16,13 +16,12 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from xdccmule.core.search import Pack
 from xdccmule.core.segments import (
-    OVERLAP, Segment, assemble, overlap_matches, segment_path, split_for_new_source, stop_point,
+    OVERLAP, Segment, join_in_place, overlap_matches, segment_path, split_for_new_source, stop_point,
 )
 from xdccmule.core.sources import find_sources, group_of, rank_sources
 
@@ -550,20 +549,36 @@ class MultiSource:
                     continue
                 raise error if error is not None else _Fail(ERR_NO_SOURCE)
             await self._event.wait()
-        return self._join()
+        return await self._join()
 
-    def _join(self) -> Path:
+    async def _join(self) -> Path:
+        """Join the pieces into the .part in a thread (a big file would freeze the window).
+        A cancellation waits for the thread: nobody may delete or reuse the files while it
+        writes them."""
         from xdccmule.core.downloads import _Fail
         assert self.part0 is not None
-        tmp = self.part0.with_name(self.part0.name + ".unione")
+        segs = [dataclasses.replace(s) for s in self.item.segments]
+        job = asyncio.ensure_future(asyncio.to_thread(join_in_place, self.part0, segs, self.total))
         try:
-            tmp.unlink(missing_ok=True)
-            assemble(self.part0, self.item.segments, tmp, self.total)
-            os.replace(tmp, self.part0)
+            await asyncio.shield(job)
+        except asyncio.CancelledError:
+            while not job.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait({job})
+            if not job.cancelled() and job.exception() is None:
+                self._joined()                  # the .part is whole: keep it that way
+            raise
         except (OSError, ValueError) as e:
             raise _Fail(f"{ERR_JOIN}: {e}") from e
         self.mgr._log(f"{self.item.pack.filename}: {len(self.item.segments)} pezzi uniti")
         return self.part0
+
+    def _joined(self) -> None:
+        """The pieces are gone, the .part holds the whole file: one finished piece."""
+        self.item.segments = [Segment(0, 0, self.total, received=self.total, source=self.primary,
+                                      state="done", writers=[(self.primary, 0)])]
+        self.current.clear()
+        self.mgr._changed(self.item, save=True)
 
     # ------------------------------------------------------------------ state
     def _notify(self) -> None:

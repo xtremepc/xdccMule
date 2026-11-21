@@ -1,6 +1,8 @@
 """File segments for multi-source downloads: pure helpers, no I/O loop, no Qt."""
 from __future__ import annotations
 
+import contextlib
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -65,9 +67,9 @@ def overlap_matches(prev_file: Path, prev: Segment, next_file: Path, next_: Segm
     return len(a) == len(b) == length and a == b
 
 
-def assemble(part0: Path, segments: list[Segment], dest: Path, total: int) -> None:
-    """Concatenate bytes [start, end) of every segment into ``dest`` and delete the
-    ``.part.<n>`` files (n >= 1). Raises ValueError if coverage is wrong."""
+def _validate(part0: Path, segments: list[Segment], total: int) -> list[Segment]:
+    """The pieces in file order; ValueError unless they cover ``[0, total)`` exactly once,
+    piece 0 (the ``.part``) first, every file holding at least its piece."""
     ordered = sorted(segments, key=lambda s: s.start)
     pos = 0
     for s in ordered:
@@ -79,22 +81,40 @@ def assemble(part0: Path, segments: list[Segment], dest: Path, total: int) -> No
         pos = s.end
     if pos != total:
         raise ValueError(f"segments cover {pos} bytes, expected {total}")
-    try:
-        with open(dest, "wb") as out:
-            for s in ordered:
-                left = s.end - s.start
-                with open(segment_path(part0, s.index), "rb") as src:
-                    while left > 0:
-                        chunk = src.read(min(CHUNK, left))
-                        if not chunk:
-                            raise ValueError(f"segment {s.index} ended early")
-                        out.write(chunk)
-                        left -= len(chunk)
-        if dest.stat().st_size != total:
-            raise ValueError("assembled file has the wrong size")
-    except BaseException:
-        dest.unlink(missing_ok=True)
-        raise
-    for s in ordered:
-        if s.index >= 1:
+    if not ordered or ordered[0].index != 0:
+        raise ValueError("the first segment is not the .part")
+    return ordered
+
+
+def _append_range(out, src: Path, length: int) -> None:
+    """Append the first ``length`` bytes of ``src`` to ``out``."""
+    with open(src, "rb") as f:
+        while length > 0:
+            chunk = f.read(min(CHUNK, length))
+            if not chunk:
+                raise ValueError(f"{src.name} ended early")
+            out.write(chunk)
+            length -= len(chunk)
+
+
+def join_in_place(part0: Path, segments: list[Segment], total: int) -> None:
+    """Join the pieces into the ``.part`` itself (no second copy of the file): cut it at
+    the end of piece 0, append bytes ``[start, end)`` of every other piece in order, then
+    delete the ``.part.<n>`` files. Blocking: run it in a thread.
+
+    Raises ValueError (coverage, short files: nothing touched) or OSError. On a failure
+    the ``.part`` holds a correct prefix of the file and every piece is still on disk, so
+    joining again starts over from the cut."""
+    ordered = _validate(part0, segments, total)
+    with open(part0, "r+b") as out:
+        out.truncate(ordered[0].end)
+        out.seek(ordered[0].end)
+        for s in ordered[1:]:
+            _append_range(out, segment_path(part0, s.index), s.end - s.start)
+        out.flush()
+        os.fsync(out.fileno())
+    if part0.stat().st_size != total:
+        raise ValueError("joined file has the wrong size")
+    for s in ordered[1:]:
+        with contextlib.suppress(OSError):
             segment_path(part0, s.index).unlink(missing_ok=True)

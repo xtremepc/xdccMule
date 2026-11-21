@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import glob
 import ipaddress
 import json
 import logging
@@ -232,6 +233,8 @@ class DownloadManager:
                 for seg in item.segments:
                     if seg.index >= 1:
                         self._unlink(segment_path(part, seg.index))
+                for stray in self._stray_pieces(part):
+                    self._unlink(stray)
             if run is not None and run.task is not None and not run.task.done():
                 run.task.add_done_callback(unlink)
             else:
@@ -343,6 +346,16 @@ class DownloadManager:
             path.unlink(missing_ok=True)
         except OSError as e:
             self._log(f"impossibile cancellare {path.name}: {e}")
+
+    @staticmethod
+    def _stray_pieces(part: Path) -> list[Path]:
+        """``<name>.part.<n>`` and ``<name>.part.unione`` left by older runs."""
+        try:
+            found = list(part.parent.glob(glob.escape(part.name) + ".*"))
+        except OSError:
+            return []
+        return [p for p in found
+                if (tail := p.name[len(part.name) + 1:]).isdigit() or tail == "unione"]
 
     def _unlink_part(self, part: Path, owner: DownloadItem) -> None:
         """Delete a removed item's .part unless another active run is writing it."""

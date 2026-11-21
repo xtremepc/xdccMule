@@ -6,7 +6,7 @@ import pytest
 from xdccmule.core.segments import (
     OVERLAP,
     Segment,
-    assemble,
+    join_in_place,
     overlap_matches,
     segment_path,
     split_for_new_source,
@@ -64,30 +64,79 @@ def _write_parts(tmp_path, payload, bounds):
     return part0, segs
 
 
-def test_assemble_identical_to_original(tmp_path):
+def test_join_identical_to_original_in_place(tmp_path):
     payload = os.urandom(500_000)
     part0, segs = _write_parts(tmp_path, payload, [(0, 150_000), (150_000, 320_000), (320_000, 500_000)])
-    dest = tmp_path / "f"
-    assemble(part0, segs, dest, len(payload))
-    assert dest.read_bytes() == payload
-    assert not segment_path(part0, 1).exists() and not segment_path(part0, 2).exists()
-    assert part0.exists()
+    inode = part0.stat().st_ino
+    join_in_place(part0, segs, len(payload))
+    assert part0.read_bytes() == payload
+    assert part0.stat().st_ino == inode               # the .part itself: no second copy
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["f.part"]
 
 
-def test_assemble_rejects_gap(tmp_path):
+def test_join_pieces_out_of_order(tmp_path):
+    payload = os.urandom(400_000)
+    part0, segs = _write_parts(tmp_path, payload, [(0, 100_000), (300_000, 400_000), (100_000, 300_000)])
+    for i, s in enumerate(segs):                      # index 1 covers the tail, 2 the middle
+        s.index = i
+    join_in_place(part0, segs, len(payload))
+    assert part0.read_bytes() == payload
+
+
+def test_join_rejects_gap_without_touching_files(tmp_path):
     payload = os.urandom(300_000)
     part0, segs = _write_parts(tmp_path, payload, [(0, 100_000), (110_000, 300_000)])
+    before = part0.read_bytes()
     with pytest.raises(ValueError):
-        assemble(part0, segs, tmp_path / "f", len(payload))
+        join_in_place(part0, segs, len(payload))
     assert segment_path(part0, 1).exists()
+    assert part0.read_bytes() == before
 
 
-def test_assemble_rejects_short_file(tmp_path):
+def test_join_rejects_duplicate_coverage(tmp_path):
+    payload = os.urandom(300_000)
+    part0, segs = _write_parts(tmp_path, payload, [(0, 200_000), (100_000, 300_000)])
+    with pytest.raises(ValueError):
+        join_in_place(part0, segs, len(payload))
+
+
+def test_join_rejects_short_file(tmp_path):
     payload = os.urandom(300_000)
     part0, segs = _write_parts(tmp_path, payload, [(0, 100_000), (100_000, 300_000)])
     segment_path(part0, 1).write_bytes(payload[100_000:200_000])
+    before = part0.read_bytes()
     with pytest.raises(ValueError):
-        assemble(part0, segs, tmp_path / "f", len(payload))
+        join_in_place(part0, segs, len(payload))
+    assert part0.read_bytes() == before
+
+
+def test_join_failure_mid_append_then_retry(tmp_path, monkeypatch):
+    """A write error while appending: the pieces stay, the .part holds only right bytes,
+    and joining again gives the original file."""
+    import xdccmule.core.segments as segments_mod
+    payload = os.urandom(600_000)
+    part0, segs = _write_parts(tmp_path, payload, [(0, 200_000), (200_000, 400_000), (400_000, 600_000)])
+    real = segments_mod._append_range
+    calls = []
+
+    def failing(out, src, length):
+        calls.append(length)
+        if len(calls) == 2:
+            with open(src, "rb") as f:
+                out.write(f.read(1000))               # half written, then the disk is full
+            raise OSError(28, "No space left on device")
+        return real(out, src, length)
+
+    monkeypatch.setattr(segments_mod, "_append_range", failing)
+    with pytest.raises(OSError):
+        join_in_place(part0, segs, len(payload))
+    assert segment_path(part0, 1).exists() and segment_path(part0, 2).exists()
+    got = part0.read_bytes()
+    assert got == payload[:len(got)]                  # never wrong bytes
+    monkeypatch.setattr(segments_mod, "_append_range", real)
+    join_in_place(part0, segs, len(payload))
+    assert part0.read_bytes() == payload
+    assert not segment_path(part0, 1).exists() and not segment_path(part0, 2).exists()
 
 
 def test_overlap_matches_true_false(tmp_path):
