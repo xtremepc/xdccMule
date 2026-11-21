@@ -99,23 +99,45 @@ def finalize(part: Path) -> Path:
 
 
 class _Reporter:
-    def __init__(self, total: int, start: int, on_progress: ProgressCallback) -> None:
+    """At most one ``on_progress`` every PROGRESS_INTERVAL; an update held back by that
+    limit is sent later (trailing flush), so a paused transfer never shows a stale count."""
+
+    def __init__(self, total: int, start: int, on_progress: ProgressCallback,
+                 before: Callable[[], None] | None = None) -> None:
         self.total = total
         self.on_progress = on_progress
+        self.before = before              # e.g. flush the file: what is reported is on disk
         self.samples: deque[tuple[float, int]] = deque([(time.monotonic(), start)])
         self.last_call = float("-inf")
+        self._flush: asyncio.TimerHandle | None = None
 
     def update(self, received: int, *, final: bool = False) -> None:
         now = time.monotonic()
         self.samples.append((now, received))
         while len(self.samples) > 2 and now - self.samples[1][0] >= SPEED_WINDOW:
             self.samples.popleft()
-        if not final and now - self.last_call < PROGRESS_INTERVAL:
+        wait = PROGRESS_INTERVAL - (now - self.last_call)
+        if not final and wait > 0:
+            if self._flush is None:
+                self._flush = asyncio.get_running_loop().call_later(wait, self._report)
             return
+        self._report()
+
+    def _report(self) -> None:
+        self.close()
+        now = time.monotonic()
         self.last_call = now
         t0, r0 = self.samples[0]
+        received = self.samples[-1][1]
         speed = (received - r0) / (now - t0) if now > t0 else 0.0
+        if self.before is not None:
+            self.before()
         self.on_progress(Progress(received=received, total=self.total, speed=max(speed, 0.0)))
+
+    def close(self) -> None:
+        if self._flush is not None:
+            self._flush.cancel()
+            self._flush = None
 
 
 def _open_part(part: Path, offset: int) -> BinaryIO:
@@ -161,7 +183,7 @@ async def _transfer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
             return total
         return min(stop_at(received) if callable(stop_at) else stop_at, total)
 
-    reporter = _Reporter(total, offset, on_progress)
+    reporter = _Reporter(total, offset, on_progress, before=f.flush)
     try:
         while received < limit():
             try:
@@ -185,6 +207,7 @@ async def _transfer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
             await asyncio.wait_for(writer.drain(), 1.0)   # let the final ack out
         reporter.update(received, final=True)
     finally:
+        reporter.close()
         f.close()                                 # flushes: the .part size is accurate
         await _close_writer(writer)
 

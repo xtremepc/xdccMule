@@ -383,3 +383,58 @@ async def test_receive_with_base_writes_segment_file(tmp_path):
         sender.close()
     assert seg.read_bytes() == PAYLOAD[150_000:250_000]
     assert progress[-1].received == 250_000
+
+
+async def test_progress_reports_the_last_chunk_when_the_bot_pauses(tmp_path):
+    """Throttled updates are flushed later: a pause never leaves the count stale."""
+    sender = FakeDccSender(PAYLOAD, hold_after=50_000)
+    port = await sender.listen()
+    part = tmp_path / "file.bin.part"
+    progress: list[Progress] = []
+    task = asyncio.create_task(receive_active(offer_for(port), part, 0, progress.append))
+    try:
+        async with asyncio.timeout(2):
+            while not progress or progress[-1].received < 50_000:
+                await asyncio.sleep(0.01)
+        assert progress[-1].received == 50_000 and not task.done()   # still open, held
+        times = len(progress)
+        await asyncio.sleep(0.6)
+        assert len(progress) == times                    # nothing new: no repeated flushes
+        sender.unheld.set()
+        await asyncio.wait_for(task, 2)
+    finally:
+        sender.close()
+    assert progress[-1].received == len(PAYLOAD)
+    assert part.read_bytes() == PAYLOAD
+
+
+async def test_progress_still_at_most_four_per_second(tmp_path):
+    sender = FakeDccSender(PAYLOAD, chunk_delay=0.002)
+    port = await sender.listen()
+    progress: list[Progress] = []
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    try:
+        await receive_active(offer_for(port), tmp_path / "f.part", 0, progress.append)
+    finally:
+        sender.close()
+    elapsed = loop.time() - t0
+    assert len(progress) <= elapsed / 0.25 + 2                  # + first and final call
+
+
+async def test_reported_bytes_are_on_disk(tmp_path):
+    sender = FakeDccSender(PAYLOAD, hold_after=50_000)
+    port = await sender.listen()
+    part = tmp_path / "file.bin.part"
+    sizes: list[tuple[int, int]] = []
+    task = asyncio.create_task(receive_active(
+        offer_for(port), part, 0, lambda p: sizes.append((p.received, part.stat().st_size))))
+    try:
+        async with asyncio.timeout(2):
+            while not sizes or sizes[-1][0] < 50_000:
+                await asyncio.sleep(0.01)
+        sender.unheld.set()
+        await asyncio.wait_for(task, 2)
+    finally:
+        sender.close()
+    assert all(received == on_disk for received, on_disk in sizes)
