@@ -15,6 +15,9 @@ OFFER_TIMEOUT_DEFAULT = 120
 OFFER_TIMEOUT_MIN = 30
 OFFER_TIMEOUT_MAX = 600
 THEMES = ("system", "light", "dark")
+MAX_SOURCES_DEFAULT = 3
+MAX_SOURCES_MIN = 1
+MAX_SOURCES_MAX = 5
 
 
 @dataclass
@@ -34,6 +37,8 @@ class Settings:
     offer_timeout: int = OFFER_TIMEOUT_DEFAULT   # seconds, OFFER_TIMEOUT_MIN..MAX
     theme: str = "system"
     hidden_columns: list[str] = field(default_factory=list)
+    multi_source: bool = True              # download one file from several bots at once
+    max_sources: int = MAX_SOURCES_DEFAULT   # sources per download, MAX_SOURCES_MIN..MAX
 
 
 def random_nick() -> str:
@@ -87,6 +92,9 @@ def load_settings(path: Path, default_download_dir: Path) -> Settings:
             OFFER_TIMEOUT_MIN, _typed(data, "offer_timeout", int, OFFER_TIMEOUT_DEFAULT))),
         theme=theme if theme in THEMES else "system",
         hidden_columns=[c for c in hidden if isinstance(c, str)],
+        multi_source=_typed(data, "multi_source", bool, True),
+        max_sources=min(MAX_SOURCES_MAX, max(
+            MAX_SOURCES_MIN, _typed(data, "max_sources", int, MAX_SOURCES_DEFAULT))),
     )
     if not s.nick:
         s.nick = random_nick()

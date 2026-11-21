@@ -103,3 +103,19 @@ def test_settings_invalid_values_clamped(tmp_path):
              category_subfolders="true")
     assert (s.ask_each_time, s.auto_retry, s.notify_done, s.sound_done,
             s.category_subfolders) == (False, True, True, False, False)
+
+
+def test_settings_multi_source_defaults_and_clamp(tmp_path):
+    path = tmp_path / "settings.json"
+    s = load_settings(path, tmp_path / "dl")
+    assert s.multi_source is True and s.max_sources == 3
+    for raw, expected in ((0, 1), (9, 5), (4, 4), ("tre", 3), (True, 3)):
+        path.write_text(json.dumps({"nick": "io", "max_sources": raw, "multi_source": "no"}),
+                        encoding="utf-8")
+        s = load_settings(path, tmp_path / "dl")
+        assert s.max_sources == expected
+        assert s.multi_source is True
+    s.multi_source, s.max_sources = False, 2
+    save_settings(path, s)
+    again = load_settings(path, tmp_path / "dl")
+    assert again.multi_source is False and again.max_sources == 2
