@@ -1,0 +1,130 @@
+"""Channel archive: DataBase.db parsing and JSON persistence."""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict
+from pathlib import Path
+
+from .models import Channel, Network
+
+BUNDLED_DB = Path(__file__).parent.parent / "resources" / "DataBase.db"
+
+
+def read_text_tolerant(data: bytes) -> str:
+    """Decode bytes as utf-8, falling back to latin-1 (never raises)."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
+def parse_database_db(text: str) -> list[Network]:
+    """Parse the INI-like DataBase.db format; malformed lines are skipped."""
+    networks: list[Network] = []
+    current: Network | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = re.fullmatch(r"\[(.+)\]", line)
+        if m:
+            current = None
+            section = m.group(1)
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or not key.strip().isdigit():
+            continue
+        parts = value.split("*")
+        if key.strip() == "0":
+            if len(parts) < 2 or not parts[1].strip():
+                continue
+            current = Network(
+                name=parts[0].strip() or section,
+                server=parts[1].strip(),
+                site=parts[2].strip() if len(parts) > 2 else "",
+            )
+            networks.append(current)
+        else:
+            if current is None or len(parts) < 4 or not parts[0].strip():
+                continue
+            category = re.sub(r"^\d+\s*", "", parts[2].strip())
+            current.channels.append(
+                Channel(
+                    name=parts[0].strip(),
+                    list_url=parts[1].strip(),
+                    category=category,
+                    restricted=parts[3].strip().lower() == "restricted",
+                )
+            )
+    return networks
+
+
+def _channel_from_dict(d: dict) -> Channel:
+    return Channel(
+        name=d["name"],
+        list_url=d.get("list_url", ""),
+        category=d.get("category", ""),
+        restricted=bool(d.get("restricted", False)),
+        enabled=d.get("enabled", True),
+        last_check=d.get("last_check"),
+        last_ok=d.get("last_ok"),
+    )
+
+
+def _network_from_dict(d: dict) -> Network:
+    return Network(
+        name=d["name"],
+        server=d.get("server", ""),
+        port=d.get("port", 6667),
+        ssl=d.get("ssl", False),
+        site=d.get("site", ""),
+        nickserv_password=d.get("nickserv_password", ""),
+        channels=[_channel_from_dict(c) for c in d.get("channels", [])],
+    )
+
+
+class ArchiveStore:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+
+    def load(self) -> list[Network]:
+        if not self.path.exists():
+            networks = parse_database_db(read_text_tolerant(BUNDLED_DB.read_bytes()))
+            self.save(networks)
+            return networks
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        return [_network_from_dict(n) for n in data.get("networks", [])]
+
+    def save(self, networks: list[Network]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"networks": [asdict(n) for n in networks]}
+        self.path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+    def import_db(self, text: str) -> int:
+        """Merge a DataBase.db text by name; returns the number of channels added."""
+        networks = self.load()
+        by_name = {n.name.lower(): n for n in networks}
+        added = 0
+        for inc in parse_database_db(text):
+            net = by_name.get(inc.name.lower())
+            if net is None:
+                networks.append(inc)
+                by_name[inc.name.lower()] = inc
+                added += len(inc.channels)
+                continue
+            known = {c.name.lower() for c in net.channels}
+            for ch in inc.channels:
+                if ch.name.lower() not in known:
+                    net.channels.append(ch)
+                    known.add(ch.name.lower())
+                    added += 1
+        self.save(networks)
+        return added
+
+    def enabled_channels(self) -> list[tuple[Network, Channel]]:
+        return [
+            (n, c) for n in self.load() for c in n.channels if c.enabled
+        ]
