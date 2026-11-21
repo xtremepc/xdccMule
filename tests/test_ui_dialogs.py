@@ -224,6 +224,7 @@ def test_settings_tabs_and_defaults(qtbot, tmp_path):
     assert not dlg.ask_each_time.isChecked() and dlg.auto_retry.isChecked()
     assert dlg.notify_done.isChecked() and not dlg.sound_done.isChecked()
     assert not dlg.category_subfolders.isChecked()
+    assert dlg.tabs.widget(1).isAncestorOf(dlg.category_subfolders)
     assert dlg.speed.value() == 0 and dlg.offer_timeout.value() == 120
     assert (dlg.offer_timeout.minimum(), dlg.offer_timeout.maximum()) == (30, 600)
     assert (dlg.speed.minimum(), dlg.speed.maximum()) == (0, 100000)

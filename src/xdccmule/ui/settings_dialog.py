@@ -54,7 +54,6 @@ class SettingsDialog(QDialog):
         download = QFormLayout()
         download.addRow("Cartella di destinazione", row)
         download.addRow("", self.ask_each_time)
-        download.addRow("", self.category_subfolders)
         download.addRow("Download contemporanei", self.parallel)
         download.addRow("Limite di velocità", self.speed)
         download.addRow("", self.autostart)
@@ -68,6 +67,7 @@ class SettingsDialog(QDialog):
         done = QVBoxLayout()
         done.addWidget(self.notify_done)
         done.addWidget(self.sound_done)
+        done.addWidget(self.category_subfolders)
         done.addStretch(1)
 
         # --- Rete

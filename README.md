@@ -11,7 +11,7 @@ con ripresa dei trasferimenti interrotti.
 - Nuovo aspetto: barra degli strumenti con icone, casella di ricerca grande, tabelle a righe
   alternate, dimensioni leggibili ("309 MB", "2,3 GB"), titolo della coda con i conteggi
   (attivi, in coda, completati), tema di sistema / chiaro / scuro, colonne mostrabili o nascondibili.
-- Finestra Impostazioni a schede (pulsante in barra o Cmd+,).
+- Finestra Impostazioni a schede (pulsante in barra o Cmd+, dal menu xdccMule → Impostazioni…). Una sola istanza alla volta.
 - Limite di velocità totale, cartella di destinazione scelta per ogni download, notifica e suono
   al completamento, sottocartella per categoria.
 
@@ -21,29 +21,29 @@ Le modifiche a download contemporanei, limite di velocità, tema e colonne valgo
 riavvio. Un `settings.json` della 1.0 si carica senza problemi (le opzioni nuove hanno valori predefiniti).
 
 **Scheda Download**
-- Cartella di destinazione, con "Scegli…" e "Apri".
-- "Chiedi ogni volta dove salvare": al download si apre la scelta cartella (predefinita quella
+- "Cartella di destinazione", con "Scegli…" e "Apri".
+- "Chiedi la cartella a ogni download": al download si apre la scelta cartella (predefinita quella
   impostata); annullando, il download non viene aggiunto. La cartella scelta resta sull'elemento
   della coda anche dopo il riavvio.
-- Download contemporanei, da 1 a 10.
-- Limite di velocità totale in KB/s (0 = nessun limite), condiviso da tutti i download in corso.
-- Tentativi automatici sì/no: se disattivati, gli errori temporanei vanno subito in "errore".
-- Riprendi la coda all'avvio.
+- "Download contemporanei", da 1 a 10.
+- "Limite di velocità" totale in KB/s (0 = nessun limite), condiviso da tutti i download in corso.
+- "Riprova automaticamente dopo un errore": se disattivato, gli errori temporanei vanno subito in "errore".
+- "Riprendi la coda all'avvio".
 
 **Scheda Al termine**
-- Notifica del sistema a download completato.
-- Suono a download completato.
-- Sottocartella per categoria: il file completato va in `<cartella>/<Categoria>/`; se la categoria
+- "Mostra una notifica a download completato" (su macOS tramite `osascript`).
+- "Emetti un suono a download completato".
+- "Una sottocartella per categoria": il file completato va in `<cartella>/<Categoria>/`; se la categoria
   è vuota resta nella cartella.
 
 **Scheda Rete**
-- Nick IRC.
-- Timeout della ricerca, da 2 a 30 secondi.
-- Attesa massima della risposta del bot, da 30 a 600 secondi (predefinito 120).
+- "Nick" IRC.
+- "Timeout ricerca", da 2 a 30 secondi.
+- "Attesa del bot" (risposta massima del bot), da 30 a 600 secondi (predefinito 120).
 
 **Scheda Aspetto**
-- Tema: sistema, chiaro o scuro.
-- Colonne visibili della tabella dei risultati (anche dal menu sull'intestazione).
+- "Tema": come il sistema, chiaro o scuro.
+- "Colonne dei risultati": quelle visibili della tabella dei risultati (anche dal menu sull'intestazione).
 
 ## Requisiti
 
@@ -102,5 +102,11 @@ Data: 21/11/2026, macOS Apple Silicon.
   limite per singolo trasferimento imposto dai bot stessi (non un difetto del client). Noi non
   abbiamo scaricato contenuti di terzi.
 
-**Da verificare a mano:** interrompi un download chiudendo l'app, riaprila e controlla che riprenda
-dal punto raggiunto; verifica che "Apri cartella" funzioni.
+**Da verificare a mano:**
+- Interrompi un download chiudendo l'app, riaprila e controlla che riprenda dal punto raggiunto;
+  verifica che il pulsante "Apri" accanto alla cartella funzioni.
+- Aggiornando dalla 1.0: chiudi prima la 1.0 con Esci e aspetta che sia uscita, poi apri la 1.1.
+  La coda e i download parziali restano e riprendono.
+- Al primo download completato deve comparire un avviso di notifica. Se non compare, apri Impostazioni
+  di Sistema → Notifiche e abilita "Script Editor" (di solito la notifica via `osascript` risulta
+  attribuita a quell'app) oppure "xdccMule".

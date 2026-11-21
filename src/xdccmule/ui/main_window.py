@@ -1,9 +1,10 @@
 """Main window: search box, filters, results table, queue area."""
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QSize, QTimer, QUrl, Qt
+from PySide6.QtCore import QEvent, QPoint, QProcess, QSize, QTimer, QUrl, Qt
 from PySide6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QMainWindow,
@@ -29,6 +30,22 @@ TRAY_VISIBLE_MS = 10_000
 _ACTIVE = {State.CONNECTING, State.REQUESTED, State.DOWNLOADING}
 _QUEUED = {State.WAITING, State.BOT_QUEUE}
 _STOPPABLE = {State.WAITING, State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
+
+
+def applescript_quote(text: str) -> str:
+    """``text`` as an AppleScript string literal (backslashes and quotes escaped)."""
+    flat = " ".join(text.splitlines()) if text else ""
+    return '"' + flat.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def notification_script_args(title: str, text: str) -> list[str]:
+    script = (f"display notification {applescript_quote(text)} with title \"xdccMule\" "
+              f"subtitle {applescript_quote(title)}")
+    return ["-e", script]
+
+
+def _start_detached(program: str, args: list[str]) -> bool:
+    return QProcess.startDetached(program, args)
 
 
 class MainWindow(QMainWindow):
@@ -60,6 +77,10 @@ class MainWindow(QMainWindow):
         self.search_combo.setInsertPolicy(QComboBox.NoInsert)
         self.search_combo.addItems(bridge.settings.history)
         self.search_combo.setEditText("")
+        big = self.search_combo.font()
+        big.setPointSizeF(big.pointSizeF() * 1.2)
+        self.search_combo.setFont(big)
+        self.search_combo.setMinimumHeight(32)
         self.search_combo.lineEdit().setPlaceholderText("Cerca un file…")
         self.search_combo.lineEdit().returnPressed.connect(self._start_search)
         self._search_icon_action = self.search_combo.lineEdit().addAction(
@@ -216,6 +237,10 @@ class MainWindow(QMainWindow):
                 act.triggered.connect(self._show_archive)
             else:
                 act.triggered.connect(self._show_settings)
+                act.setMenuRole(QAction.PreferencesRole)
+                act.setShortcut(QKeySequence(QKeySequence.Preferences)
+                                if QKeySequence.keyBindings(QKeySequence.Preferences)
+                                else QKeySequence("Ctrl+,"))
             tools.addAction(act)
             self.tool_actions[name] = act
         tools.setToolTipsVisible(True)
@@ -237,7 +262,6 @@ class MainWindow(QMainWindow):
             act.setToolTip(text)
             act.triggered.connect(lambda _=False, f=slot: f())
             if key == "settings":
-                act.setShortcut(QKeySequence(QKeySequence.Preferences))
                 self.toolbar.addSeparator()
             self.toolbar.addAction(act)
             self.toolbar_actions[key] = act
@@ -294,7 +318,9 @@ class MainWindow(QMainWindow):
 
     def _columns_context_menu(self, pos: QPoint) -> None:
         hdr = self.results_view.horizontalHeader()
-        self.build_columns_menu().exec(hdr.mapToGlobal(pos))
+        menu = self.build_columns_menu()
+        menu.exec(hdr.mapToGlobal(pos))
+        menu.deleteLater()
 
     # ------------------------------------------------------------------ empty state
     def empty_state(self) -> str:
@@ -524,6 +550,10 @@ class MainWindow(QMainWindow):
             QApplication.beep()
 
     def _notify(self, title: str, text: str) -> None:
+        if sys.platform == "darwin":
+            # Qt's tray messages use the deprecated NSUserNotificationCenter and may never show
+            _start_detached("osascript", notification_script_args(title, text))
+            return
         if self._tray is None:
             if not QSystemTrayIcon.isSystemTrayAvailable():
                 return

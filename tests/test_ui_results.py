@@ -356,6 +356,7 @@ def test_item_done_notifies_and_beeps(qtbot, window, monkeypatch):
     from PySide6.QtWidgets import QApplication, QSystemTrayIcon
     from xdccmule.core.downloads import DownloadItem, State
     shown, beeps = [], []
+    monkeypatch.setattr("sys.platform", "linux")
     monkeypatch.setattr(QSystemTrayIcon, "showMessage",
                         lambda self, *a, **k: shown.append(a))
     monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: True))
@@ -376,6 +377,32 @@ def test_item_done_notifies_and_beeps(qtbot, window, monkeypatch):
 def test_item_done_without_tray_is_silent(qtbot, window, monkeypatch):
     from PySide6.QtWidgets import QSystemTrayIcon
     from xdccmule.core.downloads import DownloadItem, State
+    monkeypatch.setattr("sys.platform", "linux")
     monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: False))
     window.bridge.settings.notify_done = True
     window.bridge.item_done.emit(DownloadItem(id="a", pack=pack(), state=State.DONE, total=0))
+
+
+def test_item_done_on_macos_uses_osascript(qtbot, window, monkeypatch):
+    from PySide6.QtWidgets import QSystemTrayIcon
+    from xdccmule.core.downloads import DownloadItem, State
+    from xdccmule.ui import main_window
+    calls = []
+    monkeypatch.setattr("sys.platform", "darwin")
+    monkeypatch.setattr(main_window, "_start_detached", lambda prog, args: calls.append((prog, args)))
+    monkeypatch.setattr(QSystemTrayIcon, "showMessage",
+                        lambda *a, **k: pytest.fail("tray must not be used on macOS"))
+    window.bridge.settings.notify_done = True
+    window.bridge.item_done.emit(
+        DownloadItem(id="a", pack=pack(name='a "b" \\c.mkv'), state=State.DONE, total=0))
+    assert calls == [("osascript", ["-e",
+        'display notification "a \\"b\\" \\\\c.mkv" with title "xdccMule" '
+        'subtitle "Download completato"'])]
+
+
+def test_columns_menu_and_preferences_action(qtbot, window):
+    from PySide6.QtGui import QAction
+    act = window.tool_actions["Impostazioni…"]
+    assert act.menuRole() == QAction.PreferencesRole and not act.shortcut().isEmpty()
+    assert window.toolbar_actions["settings"].shortcut().isEmpty()
+    assert window.search_combo.minimumHeight() >= 32
