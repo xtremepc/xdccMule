@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import struct
 import time
 from collections import deque
@@ -24,12 +25,43 @@ ERR_INTERRUPTED = "trasferimento interrotto"
 ERR_NO_DATA = "nessun dato dal bot"
 ERR_NO_CONNECT = "il bot non si è collegato: potrebbe servire aprire una porta sul router"
 ERR_CONNECT_FAILED = "impossibile collegarsi al bot"
+ERR_ZERO_SIZE = "offerta non valida (dimensione 0)"
+ERR_BAD_ADDRESS = "indirizzo del bot non valido"
+
+# Loopback offers are refused (a remote bot cannot be on our own machine); the test
+# fixtures turn this on because their fake bots listen on 127.0.0.1.
+ALLOW_LOOPBACK = False
+
+# reasons worth an automatic retry (network trouble, not a refusal)
+TEMPORARY_REASONS = frozenset({ERR_INTERRUPTED, ERR_NO_DATA, ERR_CONNECT_FAILED})
 
 
 class DccError(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+    @property
+    def temporary(self) -> bool:
+        return self.reason in TEMPORARY_REASONS
+
+
+def valid_bot_address(ip: str, *, allow_loopback: bool | None = None) -> bool:
+    """False for addresses no real bot can send from: unspecified, loopback,
+    multicast, reserved (private LAN addresses are fine)."""
+    if allow_loopback is None:
+        allow_loopback = ALLOW_LOOPBACK
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+        return False
+    if isinstance(addr, ipaddress.IPv4Address) and addr == ipaddress.IPv4Address("255.255.255.255"):
+        return False
+    return allow_loopback or not addr.is_loopback
 
 
 @dataclass
@@ -142,6 +174,10 @@ async def receive_active(offer: DccOffer, part: Path, offset: int,
                          on_progress: ProgressCallback, *,
                          idle_timeout: float = IDLE_TIMEOUT,
                          connect_timeout: float = CONNECT_TIMEOUT) -> None:
+    if offer.size <= 0:
+        raise DccError(ERR_ZERO_SIZE)
+    if not valid_bot_address(offer.ip):
+        raise DccError(ERR_BAD_ADDRESS)
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(offer.ip, offer.port), connect_timeout)
@@ -155,6 +191,8 @@ async def receive_passive(offer: DccOffer, part: Path, offset: int,
                           announce: Callable[[int], Awaitable[None]], *,
                           idle_timeout: float = IDLE_TIMEOUT,
                           accept_timeout: float = ACCEPT_TIMEOUT) -> None:
+    if offer.size <= 0:
+        raise DccError(ERR_ZERO_SIZE)
     loop = asyncio.get_running_loop()
     conn: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = loop.create_future()
 

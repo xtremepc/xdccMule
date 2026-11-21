@@ -8,6 +8,8 @@ import random
 import ssl
 from typing import Callable
 
+import certifi
+
 from xdccmule.core.archive import read_text_tolerant
 from xdccmule.core.irc.protocol import (
     ctcp, ctcp_payload, parse_dcc_accept, parse_dcc_send, parse_line,
@@ -24,11 +26,28 @@ _NICK_PREFIXES = "~&@%+"
 
 
 class IrcError(Exception):
-    """IRC failure; ``reason`` is a user-facing Italian message."""
+    """IRC failure; ``reason`` is a user-facing Italian message.
 
-    def __init__(self, reason: str) -> None:
+    ``temporary`` marks failures worth retrying later (network trouble, timeouts),
+    as opposed to refusals (channel closed, server ERROR, nick taken).
+    """
+
+    def __init__(self, reason: str, *, temporary: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.temporary = temporary
+
+
+class IrcJoinTimeout(IrcError):
+    """The server never confirmed the JOIN (we may be in the channel without knowing)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason, temporary=True)
+
+
+def ssl_context() -> ssl.SSLContext:
+    """TLS context with certifi's CA bundle: a frozen app may not find the system ones."""
+    return ssl.create_default_context(cafile=certifi.where())
 
 
 def _clean(text: str) -> str:
@@ -83,20 +102,21 @@ class IrcConnection:
         self._nickserv_seen = asyncio.Event()
         try:
             async with asyncio.timeout(timeout):
-                ctx = ssl.create_default_context() if net.ssl else None
+                ctx = ssl_context() if net.ssl else None
                 try:
                     self._reader, self._writer = await asyncio.open_connection(
                         net.server, net.port, ssl=ctx,
                         server_hostname=net.server if ctx else None)
                 except OSError as e:
-                    raise IrcError(f"Impossibile connettersi a {net.server}:{net.port} ({e.strerror or e})") from e
+                    raise IrcError(f"Impossibile connettersi a {net.server}:{net.port} ({e.strerror or e})",
+                                   temporary=True) from e
                 self._read_task = asyncio.create_task(self._read_loop())
                 await self._send(f"NICK {self._nick}")
                 await self._send(f"USER {self._base_nick} 0 * :xdccMule")
                 await asyncio.shield(self._welcome)
         except TimeoutError:
             await self._shutdown("Timeout")
-            raise IrcError(f"Timeout: {net.server} non ha risposto in tempo") from None
+            raise IrcError(f"Timeout: {net.server} non ha risposto in tempo", temporary=True) from None
         except IrcError:
             await self._shutdown("Connessione fallita")
             raise
@@ -126,7 +146,7 @@ class IrcConnection:
         except TimeoutError:
             if self._joining.get(key, (None,))[0] is fut:
                 del self._joining[key]
-            raise IrcError(f"Timeout entrando in {channel}") from None
+            raise IrcJoinTimeout(f"Timeout entrando in {channel}") from None
 
     async def privmsg(self, target: str, text: str) -> None:
         self._require_connected()
@@ -144,7 +164,7 @@ class IrcConnection:
     # ------------------------------------------------------------------ internals
     def _require_connected(self) -> None:
         if not self.connected:
-            raise IrcError("Non connesso al server")
+            raise IrcError("Non connesso al server", temporary=True)
 
     def _emit(self, kind: str, data: dict) -> None:
         try:
@@ -154,13 +174,13 @@ class IrcConnection:
 
     async def _send(self, line: str) -> None:
         if self._writer is None or self._writer.is_closing():
-            raise IrcError("Connessione chiusa")
+            raise IrcError("Connessione chiusa", temporary=True)
         async with self._write_lock:
             try:
                 self._writer.write(line.encode("utf-8") + b"\r\n")
                 await self._writer.drain()
             except (ConnectionError, OSError) as e:
-                raise IrcError(f"Errore di scrittura: {e}") from e
+                raise IrcError(f"Errore di scrittura: {e}", temporary=True) from e
 
     async def _shutdown(self, reason: str) -> None:
         """Idempotent teardown; fires ``disconnected`` once if we were registered."""
@@ -170,7 +190,7 @@ class IrcConnection:
         if self._registered and not self._disconnect_emitted:
             self._disconnect_emitted = True
             self._emit("disconnected", {"reason": reason})
-        err = IrcError(f"Connessione chiusa ({reason})")
+        err = IrcError(f"Connessione chiusa ({reason})", temporary=True)
         if self._welcome is not None and not self._welcome.done():
             self._welcome.set_exception(err)
             self._welcome.exception()          # mark retrieved

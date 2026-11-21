@@ -266,3 +266,50 @@ def test_finalize_plain(tmp_path):
     part = tmp_path / "b.mkv.part"
     part.write_bytes(b"x")
     assert finalize(part) == tmp_path / "b.mkv"
+
+
+async def test_zero_size_offer_is_rejected_and_keeps_part(tmp_path):
+    part = tmp_path / "file.bin.part"
+    part.write_bytes(b"x" * 1000)
+    sender = FakeDccSender(PAYLOAD)
+    port = await sender.listen()
+    try:
+        with pytest.raises(DccError) as e:
+            await receive_active(offer_for(port, size=0), part, 0, lambda p: None)
+    finally:
+        sender.close()
+    assert e.value.reason == "offerta non valida (dimensione 0)"
+    assert part.read_bytes() == b"x" * 1000
+
+
+async def test_loopback_offer_rejected_by_default(tmp_path, monkeypatch):
+    import xdccmule.core.dcc as dcc
+    monkeypatch.setattr(dcc, "ALLOW_LOOPBACK", False)       # the test fixtures enable it
+    sender = FakeDccSender(PAYLOAD)
+    port = await sender.listen()
+    try:
+        with pytest.raises(DccError) as e:
+            await receive_active(offer_for(port), tmp_path / "f.part", 0, lambda p: None)
+    finally:
+        sender.close()
+    assert e.value.reason == "indirizzo del bot non valido"
+    assert sender.sent == 0 and not (tmp_path / "f.part").exists()
+
+
+@pytest.mark.parametrize("ip,ok", [
+    ("0.0.0.0", False), ("127.0.0.1", False), ("127.5.5.5", False), ("::1", False),
+    ("224.0.0.1", False), ("239.1.2.3", False), ("240.0.0.1", False),
+    ("255.255.255.255", False), ("::", False), ("non-un-ip", False),
+    ("::ffff:127.0.0.1", False),
+    ("192.168.1.20", True), ("10.0.0.5", True), ("172.16.3.4", True), ("93.184.216.34", True),
+    ("2001:4860:4860::8888", True)])
+def test_bot_address_check(ip, ok, monkeypatch):
+    import xdccmule.core.dcc as dcc
+    monkeypatch.setattr(dcc, "ALLOW_LOOPBACK", False)
+    assert dcc.valid_bot_address(ip) is ok
+
+
+def test_bot_address_loopback_allowed_explicitly():
+    import xdccmule.core.dcc as dcc
+    assert dcc.valid_bot_address("127.0.0.1", allow_loopback=True)
+    assert not dcc.valid_bot_address("0.0.0.0", allow_loopback=True)

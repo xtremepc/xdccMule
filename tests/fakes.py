@@ -214,10 +214,12 @@ class FakeDccSender:
     """Sends ``payload[offset:]`` over one DCC connection (active or passive)."""
 
     def __init__(self, payload: bytes, *, offset: int = 0, drop_after: int | None = None,
-                 ack_check: bool = False) -> None:
+                 ack_check: bool = False, hold_after: int | None = None) -> None:
         self.payload = payload
         self.offset = offset
         self.drop_after = drop_after
+        self.hold_after = hold_after       # pause there until unhold() (transfer stays open)
+        self.unheld = asyncio.Event()
         self.ack_check = ack_check
         self.sent = 0
         self.acks: list[int] = []
@@ -267,11 +269,17 @@ class FakeDccSender:
             if self.drop_after is not None:
                 end = min(end, self.drop_after)
             while pos < end:
-                chunk = self.payload[pos:min(pos + _CHUNK, end)]
+                limit = end
+                if self.hold_after is not None and pos < self.hold_after:
+                    limit = min(end, self.hold_after)
+                chunk = self.payload[pos:min(pos + _CHUNK, limit)]
                 writer.write(chunk)
                 await writer.drain()
                 pos += len(chunk)
                 self.sent += len(chunk)
+                if self.hold_after is not None and pos >= self.hold_after:
+                    await self.unheld.wait()
+                    self.hold_after = None
             dropped = self.drop_after is not None and end < len(self.payload)
             # End (graceful or a drop): wait for the final ack (ack_check), otherwise
             # half-close and wait for the receiver to close, so unread acks never
@@ -313,12 +321,14 @@ class FakeXdccBot:
                  filename: str = "file.bin", packs: dict[int, tuple[str, bytes]] | None = None,
                  passive: bool = False, drop_after: int | None = None,
                  queue_position: int | None = None, support_resume: bool = False,
-                 ack_check: bool = False, channels: list[str] | None = None) -> None:
+                 ack_check: bool = False, channels: list[str] | None = None,
+                 hold_after: int | None = None) -> None:
         self.server = server
         self.nick = nick
         self.packs = packs if packs is not None else {1: (filename, payload)}
         self.passive = passive
         self.drop_after = drop_after          # applied to the first transfer only
+        self.hold_after = hold_after          # first transfer pauses there until unhold()
         self.queue_position = queue_position
         self.support_resume = support_resume
         self.ack_check = ack_check
@@ -335,6 +345,10 @@ class FakeXdccBot:
 
     def release(self) -> None:
         self._released.set()
+
+    def unhold(self) -> None:
+        for s in self.senders:
+            s.unheld.set()
 
     def close(self) -> None:
         for t in list(self._tasks):
@@ -368,7 +382,8 @@ class FakeXdccBot:
             await self._say(to, f"** All Slots Full, Added you to the main queue in position {self.queue_position}")
             await self._released.wait()
         drop, self.drop_after = self.drop_after, None
-        sender = FakeDccSender(data, drop_after=drop, ack_check=self.ack_check)
+        hold, self.hold_after = self.hold_after, None
+        sender = FakeDccSender(data, drop_after=drop, ack_check=self.ack_check, hold_after=hold)
         self.senders.append(sender)
         name = f'"{filename}"' if " " in filename else filename
         if self.passive:

@@ -2,7 +2,8 @@ import asyncio
 
 import pytest
 
-from xdccmule.core.irc.connection import IrcConnection, IrcError
+from xdccmule.core.irc import connection as connection_mod
+from xdccmule.core.irc.connection import IrcConnection, IrcError, IrcJoinTimeout
 from xdccmule.core.irc.protocol import DccOffer, format_dcc_resume, format_dcc_send_reply
 
 from fakes import EventLog, FakeDccSender, FakeXdccBot, net_for
@@ -103,6 +104,7 @@ async def test_join_refused_gives_reason(fake_server, client):
     with pytest.raises(IrcError) as e:
         await c.join("#chiuso", timeout=1)
     assert "+i" in e.value.reason
+    assert not isinstance(e.value, IrcJoinTimeout) and not e.value.temporary
 
 
 @pytest.mark.parametrize("code", ["471", "474", "475", "477", "520"])
@@ -119,8 +121,33 @@ async def test_join_timeout(fake_server, client):
     c, _ = client()
     await c.connect(timeout=1)
     fake_server.silent = True
-    with pytest.raises(IrcError):
+    with pytest.raises(IrcJoinTimeout) as e:
         await c.join("#muto", timeout=0.2)
+    assert e.value.temporary
+
+
+async def test_connect_refused_is_temporary(client):
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]          # closed again: nobody listens there
+    from xdccmule.core.models import Network
+    c, _ = client(net=Network(name="Chiusa", server="127.0.0.1", port=port))
+    with pytest.raises(IrcError) as e:
+        await c.connect(timeout=1)
+    assert e.value.temporary
+
+
+def test_ssl_context_uses_certifi(monkeypatch):
+    import certifi
+    seen = {}
+
+    def fake(*a, **kw):
+        seen.update(kw)
+        return "ctx"
+    monkeypatch.setattr(connection_mod.ssl, "create_default_context", fake)
+    assert connection_mod.ssl_context() == "ctx"
+    assert seen["cafile"] == certifi.where()
 
 
 async def test_part_and_quit_events(fake_server, client):

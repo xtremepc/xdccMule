@@ -13,3 +13,10 @@ async def fake_server():
     await server.start()
     yield server
     await server.wait_stopped()
+
+
+@pytest.fixture(autouse=True)
+def allow_loopback_dcc(monkeypatch):
+    """The fake bots live on 127.0.0.1: the real app refuses loopback DCC offers."""
+    import xdccmule.core.dcc as dcc
+    monkeypatch.setattr(dcc, "ALLOW_LOOPBACK", True)
