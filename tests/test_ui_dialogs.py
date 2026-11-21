@@ -213,3 +213,91 @@ async def test_cancel_does_not_touch_deleted_dialog(qtbot, tmp_path):
     dlg.deleteLater()
     await asyncio.sleep(0.05)
     assert task.cancelled() and not errors
+
+
+# ---------------------------------------------------------------- v1.1 task 3
+def test_settings_tabs_and_defaults(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    dlg = SettingsDialog(b); qtbot.addWidget(dlg)
+    assert [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())] == [
+        "Download", "Al termine", "Rete", "Aspetto"]
+    assert not dlg.ask_each_time.isChecked() and dlg.auto_retry.isChecked()
+    assert dlg.notify_done.isChecked() and not dlg.sound_done.isChecked()
+    assert not dlg.category_subfolders.isChecked()
+    assert dlg.speed.value() == 0 and dlg.offer_timeout.value() == 120
+    assert (dlg.offer_timeout.minimum(), dlg.offer_timeout.maximum()) == (30, 600)
+    assert (dlg.speed.minimum(), dlg.speed.maximum()) == (0, 100000)
+    assert dlg.speed.suffix() == " KB/s"
+    assert [dlg.theme.itemText(i) for i in range(3)] == ["Come il sistema", "Chiaro", "Scuro"]
+    assert dlg.theme.currentData() == "system"
+    assert set(dlg.column_boxes) == {"Dimensione", "Bot", "Pacchetto", "Canale", "Rete",
+                                     "Categoria", "File"}
+    assert dlg.column_boxes["File"].isChecked() and not dlg.column_boxes["File"].isEnabled()
+
+
+def test_settings_speed_zero_shows_nessun_limite(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    dlg = SettingsDialog(b); qtbot.addWidget(dlg)
+    assert dlg.speed.specialValueText() == "Nessun limite"
+    assert dlg.speed.text() == "Nessun limite"
+    dlg.speed.setValue(500)
+    assert dlg.speed.text() == "500 KB/s"
+
+
+def test_settings_saves_all_new_fields(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    s = b.settings
+    ref = s
+    dlg = SettingsDialog(b); qtbot.addWidget(dlg)
+    dlg.folder.setText(str(tmp_path / "x")); dlg.nick.setText("pippo")
+    dlg.ask_each_time.setChecked(True); dlg.speed.setValue(750)
+    dlg.auto_retry.setChecked(False); dlg.notify_done.setChecked(False)
+    dlg.sound_done.setChecked(True); dlg.category_subfolders.setChecked(True)
+    dlg.offer_timeout.setValue(200)
+    dlg.theme.setCurrentIndex(2)
+    dlg.column_boxes["Bot"].setChecked(False); dlg.column_boxes["Rete"].setChecked(False)
+    dlg.accept()
+    assert dlg.result() == 1 and b.settings is ref
+    assert (s.ask_each_time, s.speed_limit_kbps, s.auto_retry, s.notify_done, s.sound_done,
+            s.category_subfolders, s.offer_timeout, s.theme) == (
+        True, 750, False, False, True, True, 200, "dark")
+    assert sorted(s.hidden_columns) == ["Bot", "Rete"]
+    text = b.settings_path.read_text()
+    assert '"speed_limit_kbps": 750' in text and '"theme": "dark"' in text
+
+
+def test_settings_applies_theme_and_columns_immediately(qtbot, tmp_path):
+    from PySide6.QtGui import QPalette
+    from PySide6.QtWidgets import QApplication, QWidget
+
+    class Parent(QWidget):
+        hidden = None
+        def apply_columns(self, hidden): self.hidden = list(hidden)
+
+    b = make_bridge(tmp_path)
+    calls = []
+    b.manager.schedule = lambda: calls.append(1)
+    parent = Parent(); qtbot.addWidget(parent)
+    app = QApplication.instance()
+    try:
+        dlg = SettingsDialog(b, parent); qtbot.addWidget(dlg)
+        dlg.theme.setCurrentIndex(2)
+        dlg.column_boxes["Canale"].setChecked(False)
+        dlg.accept()
+        assert calls and parent.hidden == ["Canale"]
+        assert app.palette().color(QPalette.Window).lightness() < 80
+    finally:
+        from xdccmule.ui.theme import apply_theme
+        apply_theme(app, "system")
+
+
+def test_settings_open_folder_creates_and_opens(qtbot, tmp_path, monkeypatch):
+    from PySide6.QtGui import QDesktopServices
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda u: opened.append(u.toLocalFile()))
+    b = make_bridge(tmp_path)
+    dlg = SettingsDialog(b); qtbot.addWidget(dlg)
+    target = tmp_path / "nuova"
+    dlg.folder.setText(str(target))
+    dlg.open_btn.click()
+    assert target.is_dir() and opened == [str(target)]

@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, QSize, QUrl, Qt
-from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence, QPalette
+from PySide6.QtCore import QEvent, QPoint, QSize, QTimer, QUrl, Qt
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QMainWindow,
-    QApplication, QMenu, QPushButton, QSplitter, QTableView, QToolBar,
+    QApplication, QFileDialog, QMenu, QSplitter, QSystemTrayIcon, QTableView, QToolBar,
     QVBoxLayout, QWidget, QLineEdit, QLabel,
 )
 
@@ -23,6 +23,9 @@ ALL = "Tutte"
 EMPTY_INITIAL = "Scrivi un titolo e premi Invio"
 EMPTY_SEARCHING = "Ricerca in corso…"
 EMPTY_FILTERS = "Nessun risultato con questi filtri"
+EMPTY_STOPPED = "Ricerca interrotta"
+APP_ICON = Path(__file__).resolve().parent.parent / "resources" / "icon.png"
+TRAY_VISIBLE_MS = 10_000
 _ACTIVE = {State.CONNECTING, State.REQUESTED, State.DOWNLOADING}
 _QUEUED = {State.WAITING, State.BOT_QUEUE}
 _STOPPABLE = {State.WAITING, State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
@@ -38,6 +41,10 @@ class MainWindow(QMainWindow):
         self.resize(1100, 760)
         self._searching = False
         self._finished = False      # the last search ran to its end
+        self._stopped = False       # the last search was stopped by hand
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_timer = QTimer(self)
+        self._tray_timer.setSingleShot(True)
         self._query = ""
         self._ok = 0
         self._err = 0
@@ -57,8 +64,6 @@ class MainWindow(QMainWindow):
         self.search_combo.lineEdit().returnPressed.connect(self._start_search)
         self._search_icon_action = self.search_combo.lineEdit().addAction(
             icon("search"), QLineEdit.LeadingPosition)
-        self.search_button = QPushButton("Cerca")
-        self.search_button.clicked.connect(self._toggle_search)
         self.network_combo = QComboBox(); self.network_combo.addItem(ALL)
         self.category_combo = QComboBox(); self.category_combo.addItem(ALL)
         self.network_combo.currentIndexChanged.connect(
@@ -67,15 +72,13 @@ class MainWindow(QMainWindow):
             lambda: self.proxy.set_category(self._sel(self.category_combo)))
         self.text_filter = QLineEdit(placeholderText="Filtra per nome file")
         self.text_filter.textChanged.connect(self.proxy.set_text)
-        self.download_button = QPushButton("Scarica")
-        self.download_button.clicked.connect(self._download_selected)
 
         row1 = QHBoxLayout()
-        row1.addWidget(self.search_combo, 1); row1.addWidget(self.search_button)
+        row1.addWidget(self.search_combo, 1)
         row2 = QHBoxLayout()
         row2.addWidget(QLabel("Rete:")); row2.addWidget(self.network_combo)
         row2.addWidget(QLabel("Categoria:")); row2.addWidget(self.category_combo)
-        row2.addWidget(self.text_filter, 1); row2.addWidget(self.download_button)
+        row2.addWidget(self.text_filter, 1)
 
         # results table
         self.results_view = QTableView()
@@ -142,6 +145,7 @@ class MainWindow(QMainWindow):
         for it in bridge.manager.items():
             self.queue_model.upsert(it)
         bridge.item_changed.connect(self._on_item_changed)
+        bridge.item_done.connect(self._on_item_done)
         self._update_queue_title()
 
         self.log_window = LogWindow(self)   # created hidden at startup: buffers every line
@@ -237,6 +241,8 @@ class MainWindow(QMainWindow):
                 self.toolbar.addSeparator()
             self.toolbar.addAction(act)
             self.toolbar_actions[key] = act
+        self.search_action = self.toolbar_actions["search"]
+        self.download_action = self.toolbar_actions["download"]
 
     def _refresh_icons(self) -> None:
         if not hasattr(self, "toolbar_actions"):
@@ -302,6 +308,8 @@ class MainWindow(QMainWindow):
             text = EMPTY_FILTERS
         elif self._searching:
             text = EMPTY_SEARCHING
+        elif self._stopped:
+            text = EMPTY_STOPPED
         elif self._finished and self._query:
             text = (f"Nessun risultato per «{self._query}». "
                     "Prova con meno parole o parole diverse.")
@@ -391,6 +399,7 @@ class MainWindow(QMainWindow):
     def _toggle_search(self) -> None:
         if self._searching:
             self.bridge.cancel_search()
+            self._stopped = True
             self._set_searching(False)
             return
         self._start_search()
@@ -409,10 +418,10 @@ class MainWindow(QMainWindow):
         self.search_combo.addItems(self.bridge.settings.history)
         self.search_combo.setEditText(query)
         self.search_combo.blockSignals(False)
+        self._finished = self._stopped = False     # before clearing: the model reset refreshes the empty state
+        self._query = query
         self.model.clear()
         self._ok = self._err = 0
-        self._query = query
-        self._finished = False
         self._reset_filter_combos()
         self._update_status()
         self._set_searching(True)
@@ -420,7 +429,6 @@ class MainWindow(QMainWindow):
 
     def _set_searching(self, on: bool) -> None:
         self._searching = on
-        self.search_button.setText("Ferma" if on else "Cerca")
         if hasattr(self, "toolbar_actions"):
             self.toolbar_actions["search"].setText("Ferma" if on else "Cerca")
             self.toolbar_actions["search"].setIcon(icon("stop" if on else "search"))
@@ -471,11 +479,56 @@ class MainWindow(QMainWindow):
             f"{self.model.rowCount()} risultati")
 
     # ------------------------------------------------------------------ download
-    def _download_index(self, proxy_index) -> None:
+    def _pack_of(self, proxy_index):
         src = self.proxy.mapToSource(proxy_index)
-        if src.isValid():
-            self.bridge.manager.add(self.model.pack_at(src.row()))
+        return self.model.pack_at(src.row()) if src.isValid() else None
+
+    def _download_index(self, proxy_index) -> None:
+        pack = self._pack_of(proxy_index)
+        if pack is not None:
+            self._queue_packs([pack])
 
     def _download_selected(self) -> None:
-        for idx in self.results_view.selectionModel().selectedRows():
-            self._download_index(idx)
+        packs = [self._pack_of(i) for i in self.results_view.selectionModel().selectedRows()]
+        self._queue_packs([p for p in packs if p is not None])
+
+    def _queue_packs(self, packs: list) -> None:
+        mgr = self.bridge.manager
+        if not packs:
+            return
+        if not self.bridge.settings.ask_each_time:
+            for p in packs:
+                mgr.add(p)
+            return
+        def key(p):
+            return (p.network.lower(), p.bot.lower(), p.number)
+        queued = {key(i.pack) for i in mgr.items() if i.state != State.DONE}
+        folder = None
+        if any(key(p) not in queued for p in packs):      # an already queued pack needs no folder
+            folder = QFileDialog.getExistingDirectory(
+                self, "Dove salvare il file?", self.bridge.settings.download_dir)
+            if not folder:
+                return
+        for p in packs:
+            if key(p) in queued:
+                mgr.add(p)
+            else:
+                mgr.add(p, dest_dir=folder)
+
+    # ------------------------------------------------------------------ completion
+    def _on_item_done(self, item) -> None:
+        s = self.bridge.settings
+        if s.notify_done:
+            self._notify("Download completato", item.pack.filename)
+        if s.sound_done:
+            QApplication.beep()
+
+    def _notify(self, title: str, text: str) -> None:
+        if self._tray is None:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                return
+            self._tray = QSystemTrayIcon(QIcon(str(APP_ICON)), self)
+            self._tray_timer.timeout.connect(self._tray.hide)
+        self._tray.show()
+        self._tray.showMessage(title, text)
+        self._tray_timer.start(TRAY_VISIBLE_MS)     # no permanent menu-bar icon

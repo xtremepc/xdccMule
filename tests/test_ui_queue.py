@@ -58,7 +58,7 @@ class QFakeManager:
     def __init__(self, items=()):
         self._items = list(items); self.calls = []; self.added = []
     def items(self): return list(self._items)
-    def add(self, p): self.added.append(p)
+    def add(self, p, dest_dir=None): self.added.append(p)
     def stop(self, id): self.calls.append(("stop", id))
     def resume(self, id): self.calls.append(("resume", id))
     def remove(self, id, delete_partial=False):
@@ -71,6 +71,7 @@ class QFakeBridge(QObject):
     list_outcome = Signal(object)
     search_finished = Signal()
     item_changed = Signal(object)
+    item_done = Signal(object)
     log = Signal(str)
 
     def __init__(self, items=(), download_dir="/tmp/dl"):
@@ -196,3 +197,27 @@ def test_log_menu_enabled_and_buffers_before_open(qtbot):
     first = w.log_window
     act.trigger()
     assert w.log_window is first
+
+
+def test_progress_delegate_text_legible_light_and_dark(qtbot):
+    from PySide6.QtGui import QColor, QImage, QPainter
+    from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
+    from xdccmule.ui.queue_model import ProgressDelegate
+    from xdccmule.ui.theme import apply_theme
+    app = QApplication.instance()
+    for theme in ("light", "dark"):
+        apply_theme(app, theme)
+        try:
+            for received in (0, 100):         # text over the empty / the filled part
+                m = QueueModel()
+                m.upsert(item(state=State.DOWNLOADING, total=100, received=received))
+                img = QImage(160, 26, QImage.Format_ARGB32); img.fill(QColor("#888888"))
+                opt = QStyleOptionViewItem(); opt.rect = img.rect()
+                p = QPainter(img)
+                ProgressDelegate().paint(p, opt, m.index(0, 2))
+                p.end()
+                lights = [img.pixelColor(x, y).lightnessF()
+                          for x in range(60, 100) for y in range(6, 20)]
+                assert max(lights) - min(lights) > 0.3, (theme, received)
+        finally:
+            apply_theme(app, "system")

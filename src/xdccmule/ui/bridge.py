@@ -31,6 +31,7 @@ class EngineBridge(QObject):
     list_outcome = Signal(object)
     search_finished = Signal()
     item_changed = Signal(object)
+    item_done = Signal(object)
     log = Signal(str)
 
     def __init__(self, data_dir: Path, default_download_dir: Path, parent=None, *,
@@ -47,7 +48,7 @@ class EngineBridge(QObject):
         self.pool = NetworkPool(lambda: self.settings.nick, self._on_net_event)
         self.manager = DownloadManager(
             self.archive, self.settings, data_dir / "queue.json", self.pool,
-            self.item_changed.emit, self.emit_log)
+            self.item_changed.emit, self.emit_log, on_done=self.item_done.emit)
         self._search_task: asyncio.Future | None = None
         self._search_fn = search_fn
 

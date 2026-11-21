@@ -1,7 +1,8 @@
 """Download queue table model, number formatting and the progress-bar delegate."""
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRect, Qt
+from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QApplication, QStyle, QStyledItemDelegate, QStyleOptionProgressBar,
 )
@@ -120,11 +121,27 @@ class QueueModel(QAbstractTableModel):
 
 class ProgressDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index) -> None:
+        style = QApplication.style()
         opt = QStyleOptionProgressBar()
         opt.rect = option.rect.adjusted(2, 2, -2, -2)
         opt.minimum, opt.maximum = 0, 100
         opt.progress = int(index.data(Qt.UserRole) or 0)
-        opt.text = index.data(Qt.DisplayRole)
-        opt.textVisible = True
+        opt.textVisible = False                 # the text is drawn below, legible on both parts
         opt.state = option.state | QStyle.State_Enabled
-        QApplication.style().drawControl(QStyle.CE_ProgressBar, opt, painter)
+        opt.palette = option.palette
+        style.drawControl(QStyle.CE_ProgressBar, opt, painter)
+        text = index.data(Qt.DisplayRole)
+        if not text:
+            return
+        contents = style.subElementRect(QStyle.SE_ProgressBarContents, opt)
+        filled = QRect(contents.left(), opt.rect.top(),
+                       round(contents.width() * opt.progress / 100), opt.rect.height())
+        empty = QRect(filled.right() + 1, opt.rect.top(),
+                      opt.rect.right() - filled.right(), opt.rect.height())
+        pal = QApplication.palette()
+        for clip, role in ((filled, QPalette.HighlightedText), (empty, QPalette.Text)):
+            painter.save()
+            painter.setClipRect(clip)
+            painter.setPen(pal.color(role))
+            painter.drawText(opt.rect, Qt.AlignCenter, text)
+            painter.restore()

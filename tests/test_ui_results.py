@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QFileDialog
 
 from xdccmule.core.search import ListOutcome, Pack
 from xdccmule.core.settings import Settings
@@ -51,8 +52,8 @@ def test_filter_by_network_and_text(qtbot):
 
 
 class FakeManager:
-    def __init__(self): self.added = []
-    def add(self, p): self.added.append(p)
+    def __init__(self): self.added = []; self.dest_dirs = []
+    def add(self, p, dest_dir=None): self.added.append(p); self.dest_dirs.append(dest_dir)
     def items(self): return []
 
 
@@ -61,6 +62,7 @@ class FakeBridge(QObject):
     list_outcome = Signal(object)
     search_finished = Signal()
     item_changed = Signal(object)
+    item_done = Signal(object)
     log = Signal(str)
 
     def __init__(self):
@@ -95,7 +97,7 @@ def test_double_click_queues(qtbot, window):
 def test_download_button(qtbot, window):
     p = pack(); window.bridge.packs_found.emit([p])
     window.results_view.selectRow(0)
-    window.download_button.click()
+    window.download_action.trigger()
     assert window.bridge.manager.added == [p]
 
 
@@ -109,33 +111,33 @@ def test_status_bar_counts(qtbot, window):
 
 
 def test_search_toggle_and_empty(qtbot, window):
-    window.search_button.click()
+    window.search_action.trigger()
     assert window.bridge.queries == []
     window.search_combo.setEditText("the")
-    window.search_button.click()
+    window.search_action.trigger()
     assert window.bridge.queries == ["the"]
-    assert window.search_button.text() == "Ferma"
-    window.search_button.click()
+    assert window.search_action.text() == "Ferma"
+    window.search_action.trigger()
     assert window.bridge.cancelled == 1
     window.bridge.search_finished.emit()
-    assert window.search_button.text() == "Cerca"
+    assert window.search_action.text() == "Cerca"
     assert window.bridge.settings.history[0] == "the"
 
 
 def test_new_search_clears_results(qtbot, window):
     window.bridge.packs_found.emit([pack()])
-    window.search_combo.setEditText("x"); window.search_button.click()
+    window.search_combo.setEditText("x"); window.search_action.trigger()
     assert window.model.rowCount() == 0
     assert window.queue_panel.objectName() == "queuePanel"
 
 
 def test_enter_restarts_search_while_running(qtbot, window):
-    window.search_combo.setEditText("one"); window.search_button.click()
+    window.search_combo.setEditText("one"); window.search_action.trigger()
     window.search_combo.setEditText("two")
     window.search_combo.lineEdit().returnPressed.emit()
     assert window.bridge.queries == ["one", "two"]
     assert window.bridge.cancelled == 1
-    assert window.search_button.text() == "Ferma"
+    assert window.search_action.text() == "Ferma"
 
 
 def test_filter_combos_follow_new_packs(qtbot, window):
@@ -153,7 +155,7 @@ def test_filter_combos_follow_new_packs(qtbot, window):
 def test_large_streaming_results_stay_fast_and_sorted(qtbot, window):
     import time
     window.results_view.horizontalHeader().setSortIndicator(3, Qt.DescendingOrder)
-    window.search_combo.setEditText("x"); window.search_button.click()
+    window.search_combo.setEditText("x"); window.search_action.trigger()
     t0 = time.time()
     for b in range(40):
         window.bridge.packs_found.emit(
@@ -176,7 +178,7 @@ def test_selection_follows_pack_when_batch_sorts_ahead(qtbot, window):
     rows = view.selectionModel().selectedRows()
     assert len(rows) == 1
     assert window.model.pack_at(window.proxy.mapToSource(rows[0]).row()) is mine
-    window.download_button.click()
+    window.download_action.trigger()
     assert window.bridge.manager.added == [mine]
 
 
@@ -198,12 +200,12 @@ def test_empty_state_initial(qtbot, window):
 
 
 def test_empty_state_searching(qtbot, window):
-    window.search_combo.setEditText("x"); window.search_button.click()
+    window.search_combo.setEditText("x"); window.search_action.trigger()
     assert window.empty_state() == "Ricerca in corso…"
 
 
 def test_empty_state_no_results_message(qtbot, window):
-    window.search_combo.setEditText("883 la serie"); window.search_button.click()
+    window.search_combo.setEditText("883 la serie"); window.search_action.trigger()
     window.bridge.list_outcome.emit(ListOutcome("n", "c", True, 0))
     window.bridge.list_outcome.emit(ListOutcome("n", "d", False, 0, "timeout"))
     window.bridge.search_finished.emit()
@@ -214,17 +216,17 @@ def test_empty_state_no_results_message(qtbot, window):
 
 
 def test_no_results_not_shown_while_searching(qtbot, window):
-    window.search_combo.setEditText("x"); window.search_button.click()
+    window.search_combo.setEditText("x"); window.search_action.trigger()
     window.bridge.list_outcome.emit(ListOutcome("n", "c", True, 0))
     assert "Nessun risultato" not in window.empty_state()
     window.bridge.search_finished.emit()
     assert "Nessun risultato" in window.empty_state()
-    window.search_button.click()          # new search: back to "in corso"
+    window.search_action.trigger()          # new search: back to "in corso"
     assert window.empty_state() == "Ricerca in corso…"
 
 
 def test_empty_state_hidden_with_results(qtbot, window):
-    window.search_combo.setEditText("x"); window.search_button.click()
+    window.search_combo.setEditText("x"); window.search_action.trigger()
     window.bridge.packs_found.emit([pack()])
     assert window.empty_state() == ""
     assert window.empty_label.isHidden()
@@ -285,3 +287,95 @@ def test_toolbar_actions_exist(qtbot, window):
     window.search_combo.setEditText("x"); window.toolbar_actions["search"].trigger()
     assert window.bridge.queries == ["x"]
     assert window.toolbar_actions["search"].text() == "Ferma"
+
+
+# ---------------------------------------------------------------- v1.1 task 3
+def test_no_inline_search_or_download_buttons(qtbot, window):
+    from PySide6.QtWidgets import QPushButton
+    assert window.centralWidget().findChildren(QPushButton) == []
+    assert window.search_action is window.toolbar_actions["search"]
+    assert window.download_action is window.toolbar_actions["download"]
+
+
+def test_manual_stop_with_no_rows_shows_interrupted(qtbot, window):
+    window.search_combo.setEditText("x"); window.search_action.trigger()
+    assert window.empty_state() == "Ricerca in corso…"
+    window.search_action.trigger()                    # Ferma
+    assert window.empty_state() == "Ricerca interrotta"
+    window.search_action.trigger()                    # new search resets it
+    assert window.empty_state() == "Ricerca in corso…"
+
+
+def test_start_search_resets_flags_before_clearing_model(qtbot, window):
+    window.search_combo.setEditText("x"); window.search_action.trigger()
+    window.bridge.search_finished.emit()              # finished, 0 rows: "Nessun risultato"
+    seen = []
+    window.model.modelReset.connect(lambda: seen.append(window._finished))
+    window.search_combo.setEditText("y"); window.search_action.trigger()
+    assert seen and seen == [False] * len(seen)
+
+
+def test_ask_each_time_cancel_adds_nothing(qtbot, window, monkeypatch):
+    window.bridge.settings.ask_each_time = True
+    window.bridge.settings.download_dir = "/tmp/start"
+    asked = []
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        lambda *a, **k: asked.append(a) or "")
+    window.bridge.packs_found.emit([pack()])
+    window.results_view.selectRow(0)
+    window.download_action.trigger()
+    assert asked and window.bridge.manager.added == []
+    assert "/tmp/start" in asked[0]
+
+
+def test_ask_each_time_uses_chosen_dir(qtbot, window, monkeypatch):
+    window.bridge.settings.ask_each_time = True
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a, **k: "/tmp/scelta")
+    p = pack()
+    window.bridge.packs_found.emit([p])
+    window.results_view.selectRow(0)
+    window.download_action.trigger()
+    assert window.bridge.manager.added == [p]
+    assert window.bridge.manager.dest_dirs == ["/tmp/scelta"]
+
+
+def test_ask_each_time_skips_dialog_for_queued_pack(qtbot, window, monkeypatch):
+    from xdccmule.core.downloads import DownloadItem, State
+    window.bridge.settings.ask_each_time = True
+    p = pack()
+    window.bridge.manager.items = lambda: [DownloadItem(id="a", pack=p, state=State.WAITING, total=0)]
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        lambda *a, **k: pytest.fail("dialog must not open"))
+    window.bridge.packs_found.emit([p])
+    window.results_view.selectRow(0)
+    window.download_action.trigger()
+    assert window.bridge.manager.added == [p]
+
+
+def test_item_done_notifies_and_beeps(qtbot, window, monkeypatch):
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+    from xdccmule.core.downloads import DownloadItem, State
+    shown, beeps = [], []
+    monkeypatch.setattr(QSystemTrayIcon, "showMessage",
+                        lambda self, *a, **k: shown.append(a))
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: True))
+    monkeypatch.setattr(QApplication, "beep", staticmethod(lambda: beeps.append(1)))
+    it = DownloadItem(id="a", pack=pack(name="file.mkv"), state=State.DONE, total=0)
+    s = window.bridge.settings
+    s.notify_done, s.sound_done = False, False
+    window.bridge.item_done.emit(it)
+    assert shown == [] and beeps == []
+    s.notify_done, s.sound_done = True, False
+    window.bridge.item_done.emit(it)
+    assert [a[:2] for a in shown] == [("Download completato", "file.mkv")] and beeps == []
+    s.notify_done, s.sound_done = False, True
+    window.bridge.item_done.emit(it)
+    assert len(shown) == 1 and beeps == [1]
+
+
+def test_item_done_without_tray_is_silent(qtbot, window, monkeypatch):
+    from PySide6.QtWidgets import QSystemTrayIcon
+    from xdccmule.core.downloads import DownloadItem, State
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", staticmethod(lambda: False))
+    window.bridge.settings.notify_done = True
+    window.bridge.item_done.emit(DownloadItem(id="a", pack=pack(), state=State.DONE, total=0))
