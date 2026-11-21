@@ -16,6 +16,7 @@ from xdccmule.core.downloads import State
 from xdccmule.core.settings import add_history
 from xdccmule.ui.icons import icon
 from xdccmule.ui.log_window import LogWindow
+from xdccmule.ui.sources_dialog import SourcesDialog
 from xdccmule.ui.queue_model import ProgressDelegate, QueueModel
 from xdccmule.ui.results_model import COLUMNS as RESULT_COLUMNS, ResultsFilter, ResultsModel
 from xdccmule.ui.theme import apply_theme
@@ -151,6 +152,8 @@ class MainWindow(QMainWindow):
         qh.setStretchLastSection(False)
         self.queue_view.setColumnWidth(2, 150)
         self.queue_view.setColumnWidth(5, 220)
+        self.queue_view.setColumnWidth(6, 110)
+        self._sources_dialogs: dict[str, SourcesDialog] = {}
         self.queue_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.queue_view.customContextMenuRequested.connect(self._queue_context_menu)
         self.queue_panel = QWidget()
@@ -354,7 +357,23 @@ class MainWindow(QMainWindow):
     def _on_item_changed(self, item) -> None:
         if any(i.id == item.id for i in self.bridge.manager.items()):
             self.queue_model.upsert(item)
+        dlg = self._sources_dialogs.get(item.id)
+        if dlg is not None:
+            dlg.item = item
+            dlg.refresh()
         self._update_queue_title()
+
+    def show_sources(self, item) -> SourcesDialog:
+        """Open (or bring forward) the non-modal sources dialog of ``item``."""
+        dlg = self._sources_dialogs.get(item.id)
+        if dlg is None:
+            dlg = SourcesDialog(item, self)
+            dlg.setAttribute(Qt.WA_DeleteOnClose, False)
+            self._sources_dialogs[item.id] = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        return dlg
 
     def _update_queue_title(self) -> None:
         states = [self.queue_model.item_at(r).state for r in range(self.queue_model.rowCount())]
@@ -399,6 +418,9 @@ class MainWindow(QMainWindow):
         add("Apri file", lambda i: i.state == State.DONE and i.final_file
             and Path(i.final_file).exists(), lambda i: self._open(Path(i.final_file)))
         add("Apri cartella", lambda i: True, lambda i: self._open(self._folder_of(i)))
+        menu.addSeparator()
+        add("Dettagli fonti…", lambda i: bool(i.segments) or len(i.sources) > 1,
+            self.show_sources)
         return menu
 
     def _remove(self, item, delete_partial: bool) -> None:

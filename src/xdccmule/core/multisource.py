@@ -575,6 +575,10 @@ class MultiSource:
         if item.segments:
             item.received = useful_bytes(item.segments)
         item.speed = sum(self.speeds.values())
+        for seg in item.segments:
+            seg.speed = 0
+        for key, seg in self.current.items():
+            seg.speed = self.speeds.get(key, 0)
         self.mgr._changed(item)
 
 

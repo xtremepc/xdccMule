@@ -20,8 +20,8 @@ def item(id="a", state=State.WAITING, total=0, received=0, speed=0.0, **kw):
 
 def test_queue_texts(qtbot):
     m = QueueModel(); m.upsert(item(state=State.BOT_QUEUE, queue_position=2))
-    assert [m.headerData(i, Qt.Horizontal) for i in range(6)] == [
-        "File", "Dimensione", "Avanzamento", "Velocità", "Tempo mancante", "Stato"]
+    assert [m.headerData(i, Qt.Horizontal) for i in range(7)] == [
+        "File", "Dimensione", "Avanzamento", "Velocità", "Tempo mancante", "Stato", "Fonti"]
     assert m.index(0, 5).data() == "in coda dal bot (posizione 2)"
     m.upsert(item(id="b", state=State.ERROR, error="bot assente"))
     assert m.index(1, 5).data() == "errore: bot assente"
@@ -221,3 +221,62 @@ def test_progress_delegate_text_legible_light_and_dark(qtbot):
                 assert max(lights) - min(lights) > 0.3, (theme, received)
         finally:
             apply_theme(app, "system")
+
+
+# ---------------------------------------------------------------- multi-source
+def multi_item(**kw):
+    from xdccmule.core.segments import Segment
+    p2 = Pack("Rete", "#altro", "Film", "Bot2", 7, "700M", 700_000_000, "file.mkv", False)
+    segs = [Segment(0, 0, 4_000_000, 4_000_000, "Rete/Bot/#1", "done"),
+            Segment(1, 4_000_000, 9_000_000, 1_000_000, "Rete/Bot2/#7", "active"),
+            Segment(2, 9_000_000, 12_000_000, 0, "Rete/Bot/#1", "active")]
+    segs[1].speed = 1_200_000
+    it = item(state=State.DOWNLOADING, total=12_000_000, received=5_000_000, **kw)
+    it.segments = segs
+    it.sources = [it.pack, p2]
+    return it
+
+
+def test_sources_column_text(qtbot):
+    m = QueueModel()
+    m.upsert(item(id="s"))
+    m.upsert(multi_item(id="m"))
+    assert m.headerData(6, Qt.Horizontal) == "Fonti"
+    assert m.index(0, 6).data() == "1"
+    assert m.index(1, 6).data() == "2 (2 attive)"
+
+
+def test_sources_tooltip_lists_segments(qtbot):
+    m = QueueModel()
+    m.upsert(multi_item(id="m"))
+    tip = m.index(0, 0).data(Qt.ToolTipRole)
+    lines = tip.splitlines()
+    assert len(lines) == 3
+    assert lines[0] == "0 B–3,8 MB · Bot su #c (Rete) · completato · —"
+    assert "Bot2 su #altro (Rete) · in corso · 1,1 MB/s" in lines[1]
+    assert m.index(0, 6).data(Qt.ToolTipRole) == tip
+    m.upsert(item(id="s"))
+    assert m.index(1, 0).data(Qt.ToolTipRole) is None
+
+
+def test_sources_dialog_updates(qtbot):
+    from xdccmule.ui.sources_dialog import SourcesDialog
+    it = multi_item(id="m")
+    it.failed_sources = ["Rete/Bot3/#9: bot assente"]
+    w = make_window(qtbot, [it])
+    menu = w.build_queue_menu([it])
+    assert enabled(menu)["Dettagli fonti…"]
+    assert not enabled(w.build_queue_menu([item(id="z")]))["Dettagli fonti…"]
+    dlg = w.show_sources(it)
+    assert isinstance(dlg, SourcesDialog) and not dlg.isModal()
+    assert w.show_sources(it) is dlg
+    assert dlg.table.rowCount() == 3
+    assert [dlg.table.horizontalHeaderItem(i).text() for i in range(9)] == [
+        "Pezzo", "Da", "A", "Fonte", "Canale", "Rete", "Stato", "Velocità", "Ricevuto"]
+    assert dlg.table.item(1, 3).text() == "Bot2"
+    assert dlg.table.item(1, 6).text() == "in corso"
+    assert dlg.failed.count() == 1 and "bot assente" in dlg.failed.item(0).text()
+    it.segments[1].state = "done"; it.segments[1].received = 5_000_000
+    w.bridge.item_changed.emit(it)
+    assert dlg.table.item(1, 6).text() == "completato"
+    assert dlg.close_btn.text() == "Chiudi"

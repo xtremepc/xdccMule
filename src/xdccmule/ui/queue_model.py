@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 from xdccmule.core.downloads import DownloadItem, State
 from xdccmule.ui.formatting import format_size
 
-COLUMNS = ["File", "Dimensione", "Avanzamento", "Velocità", "Tempo mancante", "Stato"]
+COLUMNS = ["File", "Dimensione", "Avanzamento", "Velocità", "Tempo mancante", "Stato", "Fonti"]
 UNKNOWN = "—"
 
 
@@ -45,6 +45,44 @@ def state_text(it: DownloadItem) -> str:
     if it.state == State.WAITING and it.error:          # automatic retry pending
         return f"{it.state.value}: {it.error}"
     return it.state.value
+
+
+SEGMENT_STATES = {"pending": "in attesa", "active": "in corso", "done": "completato",
+                  "verified": "verificato", "failed": "fallito"}
+
+
+def source_label(it: DownloadItem, key: str) -> tuple[str, str, str]:
+    """(bot, channel, network) of a source key, or (key, "", "") when it is unknown."""
+    for p in [it.pack, *it.sources]:
+        if f"{p.network}/{p.bot}/#{p.number}" == key:
+            return p.bot, p.channel, p.network
+    return key, "", ""
+
+
+def segment_line(it: DownloadItem, seg) -> str:
+    bot, channel, network = source_label(it, seg.source) if seg.source else ("—", "", "")
+    where = f"{bot} su {channel} ({network})" if channel else bot
+    return (f"{format_size(seg.start)}–{format_size(seg.end)} · {where} · "
+            f"{SEGMENT_STATES.get(seg.state, seg.state)} · {format_speed(seg.speed)}")
+
+
+def sources_count(it: DownloadItem) -> tuple[int, int]:
+    """(distinct sources with a piece assigned or written, pieces being received)."""
+    if not it.segments:
+        return 1, 0
+    keys = {f"{it.pack.network}/{it.pack.bot}/#{it.pack.number}"}
+    for s in it.segments:
+        if s.source:
+            keys.add(s.source)
+        keys.update(k for k, _ in s.writers)
+    return len(keys), sum(s.state == "active" for s in it.segments)
+
+
+def sources_text(it: DownloadItem) -> str:
+    if not it.segments:
+        return "1"
+    n, a = sources_count(it)
+    return f"{n} ({a} attive)"
 
 
 class QueueModel(QAbstractTableModel):
@@ -92,7 +130,11 @@ class QueueModel(QAbstractTableModel):
                 if it.state == State.DOWNLOADING and it.speed > 0 and it.total > 0:
                     eta = (it.total - it.received) / it.speed
                 return format_eta(eta)
+            if col == 6:
+                return sources_text(it)
             return state_text(it)
+        if role == Qt.ToolTipRole and it.segments:
+            return "\n".join(segment_line(it, s) for s in it.segments)
         if role == Qt.UserRole and col == 2:
             return percent(it)
         if role == Qt.TextAlignmentRole and col in (1, 3, 4):

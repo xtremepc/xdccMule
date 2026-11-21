@@ -19,6 +19,7 @@ class Segment:
     state: str = "pending"    # pending|active|done|verified|failed
     # who wrote the file, in order: (source key, absolute position it started writing at)
     writers: list[tuple[str, int]] = field(default_factory=list)
+    speed: float = 0          # bytes/s while active; display only, kept up to date by the run
 
 
 def segment_path(part0: Path, index: int) -> Path:

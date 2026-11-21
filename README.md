@@ -4,6 +4,29 @@ Client XDCC desktop (Python / PySide6) per cercare e scaricare pacchetti dai bot
 Gestisce un archivio di reti e canali, ricerca su tutte le liste dei bot, coda di download
 con ripresa dei trasferimenti interrotti.
 
+## Novità della 1.2
+
+- Download da più fonti (vedi sotto), colonna "Fonti" nella coda e finestra "Dettagli fonti…".
+
+## Download da più fonti
+
+Se lo stesso file (stesso nome e stessa dimensione) è offerto da più bot, xdccMule lo scarica da
+più bot insieme: ogni fonte riceve un pezzo diverso e alla fine i pezzi vengono uniti. È
+automatico: dopo l'inizio del download l'app cerca le altre fonti nelle liste già note e le
+aggiunge man mano (fino al numero scelto in Impostazioni → Download, da 1 a 5).
+
+- Controllo di sovrapposizione: i pezzi confinanti si sovrappongono di 64 KB e l'app confronta i
+  byte in comune. Se due fonti non concordano, la fonte colpevole viene scartata e il pezzo
+  riscaricato; a fine download il file è composto solo da dati verificati.
+- In coda c'è la colonna "Fonti" (quante fonti, quante attive); il tooltip della riga e
+  "Dettagli fonti…" nel menu della riga mostrano pezzo per pezzo bot, canale, stato e velocità.
+- Limiti: valgono solo fonti con stesso nome e stessa dimensione; i bot che non supportano la
+  ripresa (RESUME) non possono servire un pezzo a metà file e vengono saltati; molti bot limitano
+  i trasferimenti per utente, quindi una fonte può restare in attesa; conviene preferire gruppi
+  diversi (reti o canali diversi) per aggirare i limiti.
+- Per spegnerla: Impostazioni → Download → togli la spunta a "Scarica da più fonti" (oppure
+  imposta "Fonti per download" a 1). I download già divisi in pezzi si completano comunque.
+
 ## Novità della 1.1
 
 - Stati vuoti nella tabella dei risultati: "Scrivi un titolo e premi Invio", "Ricerca in corso…",
@@ -69,7 +92,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' && .venv/bin/python -
 bash packaging/build_mac.sh
 ```
 
-Produce `dist/xdccMule.app` e `dist/xdccMule-1.1.0-arm64.dmg` (con dentro l'app, il collegamento
+Produce `dist/xdccMule.app` e `dist/xdccMule-1.2.0-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
 `.venv/bin/python packaging/make_icons.py`.
 
@@ -90,7 +113,7 @@ del tuo Paese.
 Data: 21/11/2026, macOS Apple Silicon.
 
 - Suite di test automatici della 1.1: tutti verdi (`pytest -q -W error`).
-- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.1.0-arm64.dmg`.
+- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.2.0-arm64.dmg`.
 - Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
   traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
   stata avviata, per non toccare la coda reale dell'utente; l'avvio e la chiusura dei sorgenti sono

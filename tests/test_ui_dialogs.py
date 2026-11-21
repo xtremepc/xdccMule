@@ -312,3 +312,23 @@ def test_dialog_buttons_are_italian(qtbot, tmp_path):
         box = dlg.findChild(QDialogButtonBox)
         assert box.button(QDialogButtonBox.Cancel).text() == "Annulla"
         assert box.button(QDialogButtonBox.Ok).text() == "OK"
+
+
+def test_settings_multi_source_controls(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    s = b.settings
+    dlg = SettingsDialog(b); qtbot.addWidget(dlg)
+    assert dlg.multi_source.text() == "Scarica da più fonti"
+    assert dlg.multi_source.isChecked() and dlg.max_sources.isEnabled()
+    assert (dlg.max_sources.minimum(), dlg.max_sources.maximum()) == (1, 5)
+    assert dlg.tabs.widget(0).isAncestorOf(dlg.max_sources)
+    dlg.multi_source.setChecked(False)
+    assert not dlg.max_sources.isEnabled()
+    dlg.multi_source.setChecked(True)
+    dlg.max_sources.setValue(4)
+    dlg.accept()
+    assert b.settings is s and s.multi_source is True and s.max_sources == 4
+    dlg2 = SettingsDialog(b); qtbot.addWidget(dlg2)
+    dlg2.multi_source.setChecked(False)
+    dlg2.accept()
+    assert s.multi_source is False and s.max_sources == 4
