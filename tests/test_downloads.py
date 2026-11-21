@@ -1,6 +1,7 @@
 import asyncio
 import dataclasses
 import json
+from pathlib import Path
 
 import pytest
 
@@ -757,3 +758,207 @@ async def test_restart_without_autostart_clears_error(env):
     m = await env.manager()
     [loaded] = m.items()
     assert loaded.state == State.STOPPED and loaded.error == ""
+
+
+# ---------------------------------------------------------------- v1.1 settings
+
+
+def pack_in(bot: str, data: bytes, category: str, filename: str = "file.bin") -> Pack:
+    return dataclasses.replace(pack_for(bot, data, filename=filename), category=category)
+
+
+async def test_speed_limit_slows_transfer(env):
+    env.settings.speed_limit_kbps = 20                 # 20 KB/s: 1 s burst, then 20 KB more
+    data = payload_of(40 * 1024)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    loop = asyncio.get_running_loop()
+    item = m.add(pack_for("Bot", data))
+    await env.wait_state(item, State.DOWNLOADING)
+    t0 = loop.time()
+    await env.wait_state(item, State.DONE, timeout=5)
+    assert loop.time() - t0 >= 0.7
+    assert (env.dl / "file.bin").read_bytes() == data
+
+
+async def test_speed_limit_change_applies_during_transfer(env):
+    env.settings.speed_limit_kbps = 4                  # 400 KB would take ~100 s
+    data = payload_of(400 * 1024)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    item = m.add(pack_for("Bot", data))
+    await env.wait_state(item, State.DOWNLOADING)
+    await asyncio.sleep(0.3)
+    assert item.state == State.DOWNLOADING
+    env.settings.speed_limit_kbps = 0                  # limit removed: finishes right away
+    await env.wait_state(item, State.DONE, timeout=3)
+    assert (env.dl / "file.bin").read_bytes() == data
+
+
+async def test_dest_dir_per_item_persisted(env):
+    data = payload_of(20_000)
+    FakeXdccBot(env.server, "Bot", payload=data, queue_position=1)
+    other = env.tmp / "altrove"
+    m = await env.manager()
+    item = m.add(pack_for("Bot", data), dest_dir=str(other))
+    assert item.dest_dir == str(other)
+    await env.wait_state(item, State.BOT_QUEUE)
+    await m.shutdown()
+    saved = json.loads(env.queue_path.read_text(encoding="utf-8"))
+    assert saved["items"][0]["dest_dir"] == str(other)
+    m2 = await env.manager()
+    [loaded] = m2.items()
+    assert loaded.dest_dir == str(other)
+    await env.wait_state(loaded, State.BOT_QUEUE)
+    env.server.bots["bot"].release()
+    await env.wait_state(loaded, State.DONE)
+    assert (other / "file.bin").read_bytes() == data
+    assert loaded.final_file == str(other / "file.bin")
+    assert not (env.dl / "file.bin").exists()
+
+
+async def test_add_without_dest_dir_uses_settings(env):
+    data = payload_of(5_000)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    item = m.add(pack_for("Bot", data))
+    assert item.dest_dir == ""
+    await env.wait_state(item, State.DONE)
+    assert (env.dl / "file.bin").read_bytes() == data
+
+
+async def test_old_queue_without_dest_dir_loads(env):
+    env.settings.autostart_queue = False
+    item = DownloadItem(id="x1", pack=pack_for("Bot", b"abc"), state=State.STOPPED, total=3)
+    entry = {**dataclasses.asdict(item), "state": item.state.value}
+    del entry["dest_dir"]
+    env.queue_path.write_text(json.dumps({"version": 1, "items": [entry]}), encoding="utf-8")
+    m = await env.manager()
+    [loaded] = m.items()
+    assert loaded.id == "x1" and loaded.dest_dir == ""
+
+
+async def test_auto_retry_off_goes_to_error(env):
+    env.settings.auto_retry = False
+    data = payload_of(100_000)
+    bot = FakeXdccBot(env.server, "Bot", payload=data, drop_after=20_000)
+    m = await env.manager(retry_delays=(0.05, 0.05))
+    item = m.add(pack_for("Bot", data))
+    await env.wait_state(item, State.ERROR)
+    assert item.error == "trasferimento interrotto"
+    await asyncio.sleep(0.3)
+    assert item.state == State.ERROR and bot.requests == [1]
+
+
+async def test_offer_timeout_from_settings(env):
+    env.server.channel_nicks[CHAN] = ["Muto"]
+    opts = {k: v for k, v in FAST.items() if k != "offer_timeout"}
+    m = DownloadManager(env.archive, env.settings, env.queue_path, env.make_pool(),
+                        env.on_change, env.logs.append, **opts)
+    env.managers.append(m)
+    await m.start()
+    env.settings.offer_timeout = 0.2                   # read when the request is sent
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    item = m.add(pack_for("Muto", b"abc"))
+    await env.wait_state(item, State.ERROR, timeout=2)
+    assert item.error == "il bot non ha risposto"
+    assert loop.time() - t0 < 1.5
+
+
+async def test_category_subfolder_on_done(env):
+    env.settings.category_subfolders = True
+    data = payload_of(10_000)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    item = m.add(pack_in("Bot", data, "Serie Tv"))
+    await env.wait_state(item, State.DONE)
+    target = env.dl / "Serie Tv" / "file.bin"
+    assert target.read_bytes() == data
+    assert item.final_file == str(target)
+    assert not (env.dl / "file.bin").exists()
+    saved = json.loads(env.queue_path.read_text(encoding="utf-8"))
+    assert saved["items"][0]["final_file"] == str(target)
+
+
+async def test_category_subfolder_never_overwrites(env):
+    env.settings.category_subfolders = True
+    data = payload_of(10_000)
+    (env.dl / "Film").mkdir(parents=True)
+    (env.dl / "Film" / "file.bin").write_bytes(b"vecchio")
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    item = m.add(pack_in("Bot", data, "Film"))
+    await env.wait_state(item, State.DONE)
+    assert (env.dl / "Film" / "file.bin").read_bytes() == b"vecchio"
+    assert (env.dl / "Film" / "file (1).bin").read_bytes() == data
+    assert item.final_file == str(env.dl / "Film" / "file (1).bin")
+
+
+async def test_category_subfolders_off_keeps_flat(env):
+    data = payload_of(10_000)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    item = m.add(pack_in("Bot", data, "Serie Tv"))
+    await env.wait_state(item, State.DONE)
+    assert (env.dl / "file.bin").read_bytes() == data
+    assert not (env.dl / "Serie Tv").exists()
+
+
+async def test_category_subfolder_hostile_name_stays_inside(env):
+    env.settings.category_subfolders = True
+    d1, d2, d3 = payload_of(8_000, 1), payload_of(9_000, 2), payload_of(7_000, 3)
+    FakeXdccBot(env.server, "Uno", payload=d1, filename="a.bin")
+    FakeXdccBot(env.server, "Due", payload=d2, filename="b.bin")
+    FakeXdccBot(env.server, "Tre", payload=d3, filename="c.bin")
+    m = await env.manager()
+    i1 = m.add(pack_in("Uno", d1, "../x", filename="a.bin"))
+    i2 = m.add(pack_in("Due", d2, "", filename="b.bin"))
+    i3 = m.add(pack_in("Tre", d3, "..", filename="c.bin"))
+    for it in (i1, i2, i3):
+        await env.wait_state(it, State.DONE)
+    assert (env.dl / "x" / "a.bin").read_bytes() == d1
+    assert (env.dl / "b.bin").read_bytes() == d2
+    assert (env.dl / "c.bin").read_bytes() == d3
+    assert not (env.tmp / "x").exists()
+    for it in (i1, i2, i3):
+        assert Path(it.final_file).resolve().is_relative_to(env.dl.resolve())
+
+
+async def test_category_move_failure_keeps_file(env, monkeypatch):
+    env.settings.category_subfolders = True
+    data = payload_of(6_000)
+    env.dl.mkdir(parents=True)
+    (env.dl / "Film").write_text("non una cartella")    # mkdir fails: keep the file in place
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    item = m.add(pack_in("Bot", data, "Film"))
+    await env.wait_state(item, State.DONE)
+    assert (env.dl / "file.bin").read_bytes() == data
+    assert item.final_file == str(env.dl / "file.bin")
+
+
+async def test_on_done_called_once(env):
+    done: list[DownloadItem] = []
+    data = payload_of(10_000)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager(on_done=done.append)
+    item = m.add(pack_for("Bot", data))
+    await env.wait_state(item, State.DONE)
+    await asyncio.sleep(0.1)
+    assert done == [item]
+    assert done[0].state == State.DONE and done[0].final_file
+
+
+async def test_on_done_exception_does_not_break_manager(env):
+    def boom(_item):
+        raise RuntimeError("rotto")
+
+    d1, d2 = payload_of(5_000, 1), payload_of(6_000, 2)
+    FakeXdccBot(env.server, "Uno", payload=d1, filename="a.bin")
+    FakeXdccBot(env.server, "Due", payload=d2, filename="b.bin")
+    m = await env.manager(on_done=boom)
+    i1 = m.add(pack_for("Uno", d1, filename="a.bin"))
+    await env.wait_state(i1, State.DONE)
+    i2 = m.add(pack_for("Due", d2, filename="b.bin"))
+    await env.wait_state(i2, State.DONE)

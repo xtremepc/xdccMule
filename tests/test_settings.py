@@ -52,3 +52,54 @@ def test_add_history():
     assert s.history.count("q10") == 1
     add_history(s, "   ")
     assert s.history[0] == "q10"
+
+
+def test_settings_v1_file_loads_with_new_defaults(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"download_dir": "/x", "nick": "pippo", "max_parallel": 2,
+                                "search_timeout": 5.0, "autostart_queue": True,
+                                "history": ["a"]}), encoding="utf-8")
+    s = load_settings(path, tmp_path / "dl")
+    assert (s.nick, s.max_parallel, s.history) == ("pippo", 2, ["a"])
+    assert s.ask_each_time is False
+    assert s.speed_limit_kbps == 0
+    assert s.auto_retry is True
+    assert s.notify_done is True
+    assert s.sound_done is False
+    assert s.category_subfolders is False
+    assert s.offer_timeout == 120
+    assert s.theme == "system"
+    assert s.hidden_columns == []
+
+
+def test_settings_new_fields_roundtrip(tmp_path):
+    path = tmp_path / "settings.json"
+    s = Settings(download_dir="/x", nick="pippo", ask_each_time=True, speed_limit_kbps=500,
+                 auto_retry=False, notify_done=False, sound_done=True, category_subfolders=True,
+                 offer_timeout=300, theme="dark", hidden_columns=["Bot", "Rete"])
+    save_settings(path, s)
+    assert load_settings(path, tmp_path / "dl") == s
+
+
+def test_settings_invalid_values_clamped(tmp_path):
+    path = tmp_path / "settings.json"
+
+    def load(**values):
+        path.write_text(json.dumps({"nick": "io", **values}), encoding="utf-8")
+        return load_settings(path, tmp_path / "dl")
+
+    assert load(offer_timeout=5).offer_timeout == 30
+    assert load(offer_timeout=9999).offer_timeout == 600
+    assert load(offer_timeout="tanto").offer_timeout == 120
+    assert load(offer_timeout=True).offer_timeout == 120
+    assert load(theme="blu").theme == "system"
+    assert load(theme=3).theme == "system"
+    assert load(theme="light").theme == "light"
+    assert load(speed_limit_kbps=-3).speed_limit_kbps == 0
+    assert load(speed_limit_kbps="x").speed_limit_kbps == 0
+    assert load(hidden_columns="x").hidden_columns == []
+    assert load(hidden_columns=["a", 3, None, "b"]).hidden_columns == ["a", "b"]
+    s = load(ask_each_time="si", auto_retry=0, notify_done=None, sound_done=1,
+             category_subfolders="true")
+    assert (s.ask_each_time, s.auto_retry, s.notify_done, s.sound_done,
+            s.category_subfolders) == (False, True, True, False, False)

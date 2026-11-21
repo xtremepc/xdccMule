@@ -26,12 +26,12 @@ from xdccmule.core.irc.protocol import (
 )
 from xdccmule.core.models import Network
 from xdccmule.core.netpool import NetworkPool
+from xdccmule.core.ratelimit import RateLimiter
 from xdccmule.core.search import Pack
 from xdccmule.core.settings import Settings, write_json_atomic
 
 log = logging.getLogger(__name__)
 
-OFFER_TIMEOUT = 120.0        # wait for DCC SEND after "xdcc send" (until the bot queues us)
 BOT_QUEUE_TIMEOUT = 3 * 3600.0   # longest wait in a bot queue before giving up
 ACCEPT_TIMEOUT = 60.0        # wait for DCC ACCEPT after DCC RESUME
 JOIN_TIMEOUT = 20.0
@@ -73,6 +73,7 @@ class DownloadItem:
     error: str = ""
     part_file: str = ""
     final_file: str = ""
+    dest_dir: str = ""             # chosen folder ("" = the download folder in the settings)
 
 
 class _Fail(Exception):
@@ -130,17 +131,20 @@ class DownloadManager:
     def __init__(self, archive: ArchiveStore, settings: Settings, queue_path: Path,
                  pool: NetworkPool, on_change: Callable[[DownloadItem], None],
                  on_log: Callable[[str], None], *,
-                 offer_timeout: float = OFFER_TIMEOUT, accept_timeout: float = ACCEPT_TIMEOUT,
+                 offer_timeout: float | None = None, accept_timeout: float = ACCEPT_TIMEOUT,
                  join_timeout: float = JOIN_TIMEOUT, save_interval: float = SAVE_INTERVAL,
                  bot_queue_timeout: float = BOT_QUEUE_TIMEOUT,
-                 retry_delays: tuple[float, ...] = RETRY_DELAYS) -> None:
+                 retry_delays: tuple[float, ...] = RETRY_DELAYS,
+                 on_done: Callable[[DownloadItem], None] | None = None) -> None:
         self._archive = archive
         self._settings = settings
         self._queue_path = Path(queue_path)
         self._pool = pool
         self._on_change = on_change
         self._on_log = on_log
-        self._offer_timeout = offer_timeout
+        self._offer_timeout = offer_timeout   # None: settings.offer_timeout, read per request
+        self._on_done = on_done
+        self._limiter = RateLimiter(lambda: self._settings.speed_limit_kbps * 1024)
         self._accept_timeout = accept_timeout
         self._join_timeout = join_timeout
         self._save_interval = save_interval
@@ -163,7 +167,7 @@ class DownloadManager:
     def items(self) -> list[DownloadItem]:
         return list(self._items)
 
-    def add(self, pack: Pack) -> DownloadItem:
+    def add(self, pack: Pack, dest_dir: str | None = None) -> DownloadItem:
         for it in self._items:
             p = it.pack
             if (p.network.lower(), p.bot.lower(), p.number) == \
@@ -172,7 +176,7 @@ class DownloadManager:
                     self.resume(it.id)
                 return it
         item = DownloadItem(id=uuid.uuid4().hex[:12], pack=pack, state=State.WAITING,
-                            total=pack.size_bytes)
+                            total=pack.size_bytes, dest_dir=dest_dir or "")
         self._items.append(item)
         self._log(f"in coda: {pack.filename} (#{pack.number} da {pack.bot} su {pack.network})")
         self._changed(item, save=True)
@@ -387,6 +391,8 @@ class DownloadManager:
             except (KeyError, TypeError, ValueError, AttributeError) as e:
                 self._log(f"elemento della coda ignorato ({e})")
                 continue
+            if not isinstance(item.dest_dir, str):
+                item.dest_dir = ""
             if item.state not in (State.DONE, State.STOPPED):
                 item.state = State.WAITING if self._settings.autostart_queue else State.STOPPED
                 item.speed, item.queue_position, item.error = 0, None, ""
@@ -478,7 +484,8 @@ class DownloadManager:
         if item.part_file:
             item.received = _size(Path(item.part_file))
         used = self._attempts.get(item.id, 0)
-        if temporary and not self._shutting_down and used < len(self._retry_delays):
+        if temporary and self._settings.auto_retry and not self._shutting_down \
+                and used < len(self._retry_delays):
             delay = self._retry_delays[used]
             self._attempts[item.id] = used + 1
             # WAITING with the reason in the error text: the queue shows
@@ -513,7 +520,7 @@ class DownloadManager:
 
     async def _process(self, run: _Run, network: Network) -> None:
         item, pack = run.item, run.item.pack
-        dest = Path(self._settings.download_dir).expanduser()
+        dest = Path(item.dest_dir or self._settings.download_dir).expanduser()
         if item.part_file and Path(item.part_file).is_file():
             dest = Path(item.part_file).parent      # resume (and finish) where the .part is
         dest.mkdir(parents=True, exist_ok=True)
@@ -566,19 +573,51 @@ class DownloadManager:
             async def announce(port: int) -> None:
                 await conn.ctcp(pack.bot, format_dcc_send_reply(
                     offer.filename, _ip_int(conn.local_ip), port, offer.size, offer.token))
-            await receive_passive(offer, part, offset, on_progress, announce)
+            await receive_passive(offer, part, offset, on_progress, announce, limiter=self._limiter)
         else:
-            await receive_active(offer, part, offset, on_progress)
+            await receive_active(offer, part, offset, on_progress, limiter=self._limiter)
 
-        final = finalize(part)
+        final = self._into_category(finalize(part), pack)
         self._log(f"completato: {final.name}")
         self._set(item, State.DONE, received=item.total, speed=0, part_file="",
                   final_file=str(final))
+        self._done(item)
+
+    def _done(self, item: DownloadItem) -> None:
+        if self._on_done is None:
+            return
+        try:
+            self._on_done(item)
+        except Exception:
+            log.exception("on_done failed")
+
+    def _into_category(self, final: Path, pack: Pack) -> Path:
+        """With category_subfolders, move the finished file into ``<folder>/<category>/``
+        (never overwriting); on any error the file stays where it is."""
+        if not self._settings.category_subfolders:
+            return final
+        cat = safe_filename(pack.category or "")
+        if cat == "file":                 # empty or nothing left after cleaning
+            return final
+        folder = final.parent / cat
+        try:
+            folder.mkdir(exist_ok=True)
+            target = folder / final.name
+            n = 1
+            while target.exists():
+                target = folder / f"{final.stem} ({n}){final.suffix}"
+                n += 1
+            final.rename(target)
+        except OSError as e:
+            self._log(f"impossibile spostare {final.name} nella cartella {cat}: {e.strerror or e}")
+            return final
+        return target
 
     async def _wait_offer(self, run: _Run) -> DccOffer:
         item = run.item
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._offer_timeout
+        timeout = self._offer_timeout if self._offer_timeout is not None else self._settings.offer_timeout
+        deadline = loop.time() + float(timeout)
         queued = False
         while True:
             try:

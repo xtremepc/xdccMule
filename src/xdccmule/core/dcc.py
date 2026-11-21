@@ -9,9 +9,12 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Awaitable, BinaryIO, Callable
+from typing import TYPE_CHECKING, Awaitable, BinaryIO, Callable
 
 from xdccmule.core.irc.protocol import DccOffer, safe_filename
+
+if TYPE_CHECKING:
+    from xdccmule.core.ratelimit import RateLimiter
 
 PART_SUFFIX = ".part"
 READ_SIZE = 64 * 1024
@@ -135,7 +138,8 @@ async def _close_writer(writer: asyncio.StreamWriter) -> None:
 
 async def _transfer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                     offer: DccOffer, part: Path, offset: int,
-                    on_progress: ProgressCallback, idle_timeout: float) -> None:
+                    on_progress: ProgressCallback, idle_timeout: float,
+                    limiter: RateLimiter | None = None) -> None:
     """Receive into ``part`` from ``offset`` up to ``offer.size``; always closes socket and file."""
     try:
         f = _open_part(part, offset)
@@ -161,6 +165,8 @@ async def _transfer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
             with contextlib.suppress(ConnectionError):
                 writer.write(ack_bytes(received))
             reporter.update(received)
+            if limiter is not None:
+                await limiter.consume(len(chunk))
         f.flush()
         with contextlib.suppress(ConnectionError, TimeoutError):
             await asyncio.wait_for(writer.drain(), 1.0)   # let the final ack out
@@ -173,7 +179,8 @@ async def _transfer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
 async def receive_active(offer: DccOffer, part: Path, offset: int,
                          on_progress: ProgressCallback, *,
                          idle_timeout: float = IDLE_TIMEOUT,
-                         connect_timeout: float = CONNECT_TIMEOUT) -> None:
+                         connect_timeout: float = CONNECT_TIMEOUT,
+                         limiter: RateLimiter | None = None) -> None:
     if offer.size <= 0:
         raise DccError(ERR_ZERO_SIZE)
     if not valid_bot_address(offer.ip):
@@ -183,14 +190,15 @@ async def receive_active(offer: DccOffer, part: Path, offset: int,
             asyncio.open_connection(offer.ip, offer.port), connect_timeout)
     except (OSError, TimeoutError):
         raise DccError(ERR_CONNECT_FAILED) from None
-    await _transfer(reader, writer, offer, part, offset, on_progress, idle_timeout)
+    await _transfer(reader, writer, offer, part, offset, on_progress, idle_timeout, limiter)
 
 
 async def receive_passive(offer: DccOffer, part: Path, offset: int,
                           on_progress: ProgressCallback,
                           announce: Callable[[int], Awaitable[None]], *,
                           idle_timeout: float = IDLE_TIMEOUT,
-                          accept_timeout: float = ACCEPT_TIMEOUT) -> None:
+                          accept_timeout: float = ACCEPT_TIMEOUT,
+                          limiter: RateLimiter | None = None) -> None:
     if offer.size <= 0:
         raise DccError(ERR_ZERO_SIZE)
     loop = asyncio.get_running_loop()
@@ -218,4 +226,4 @@ async def receive_passive(offer: DccOffer, part: Path, offset: int,
         server.close()
         if not conn.done():
             conn.cancel()
-    await _transfer(reader, writer, offer, part, offset, on_progress, idle_timeout)
+    await _transfer(reader, writer, offer, part, offset, on_progress, idle_timeout, limiter)

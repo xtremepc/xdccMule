@@ -11,6 +11,10 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 HISTORY_SIZE = 20
+OFFER_TIMEOUT_DEFAULT = 120
+OFFER_TIMEOUT_MIN = 30
+OFFER_TIMEOUT_MAX = 600
+THEMES = ("system", "light", "dark")
 
 
 @dataclass
@@ -21,6 +25,15 @@ class Settings:
     search_timeout: float = 5.0
     autostart_queue: bool = True
     history: list[str] = field(default_factory=list)
+    ask_each_time: bool = False
+    speed_limit_kbps: int = 0              # KB/s, 0 = no limit
+    auto_retry: bool = True
+    notify_done: bool = True
+    sound_done: bool = False
+    category_subfolders: bool = False
+    offer_timeout: int = OFFER_TIMEOUT_DEFAULT   # seconds, OFFER_TIMEOUT_MIN..MAX
+    theme: str = "system"
+    hidden_columns: list[str] = field(default_factory=list)
 
 
 def random_nick() -> str:
@@ -55,6 +68,8 @@ def load_settings(path: Path, default_download_dir: Path) -> Settings:
     except (OSError, ValueError) as e:
         log.warning("impostazioni illeggibili (%s): uso i valori predefiniti", e)
     history = _typed(data, "history", list, [])
+    hidden = _typed(data, "hidden_columns", list, [])
+    theme = _typed(data, "theme", str, "system")
     s = Settings(
         download_dir=_typed(data, "download_dir", str, "") or str(default_download_dir),
         nick=_typed(data, "nick", str, "").strip(),
@@ -62,6 +77,16 @@ def load_settings(path: Path, default_download_dir: Path) -> Settings:
         search_timeout=float(_typed(data, "search_timeout", (int, float), 5.0)),
         autostart_queue=_typed(data, "autostart_queue", bool, True),
         history=[h for h in history if isinstance(h, str)][:HISTORY_SIZE],
+        ask_each_time=_typed(data, "ask_each_time", bool, False),
+        speed_limit_kbps=max(0, _typed(data, "speed_limit_kbps", int, 0)),
+        auto_retry=_typed(data, "auto_retry", bool, True),
+        notify_done=_typed(data, "notify_done", bool, True),
+        sound_done=_typed(data, "sound_done", bool, False),
+        category_subfolders=_typed(data, "category_subfolders", bool, False),
+        offer_timeout=min(OFFER_TIMEOUT_MAX, max(
+            OFFER_TIMEOUT_MIN, _typed(data, "offer_timeout", int, OFFER_TIMEOUT_DEFAULT))),
+        theme=theme if theme in THEMES else "system",
+        hidden_columns=[c for c in hidden if isinstance(c, str)],
     )
     if not s.nick:
         s.nick = random_nick()
