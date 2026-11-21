@@ -73,6 +73,7 @@ class FakeBridge(QObject):
     def start_search(self, q): self.queries.append(q)
     def cancel_search(self): self.cancelled += 1
     def save_settings(self): pass
+    def drain_log_backlog(self): return []
 
 
 @pytest.fixture

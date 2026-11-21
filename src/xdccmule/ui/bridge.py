@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
@@ -11,6 +12,8 @@ from xdccmule.core.downloads import DownloadManager
 from xdccmule.core.netpool import NetworkPool
 from xdccmule.core.search import search_all
 from xdccmule.core.settings import Settings, load_settings, save_settings
+
+LOG_BACKLOG = 500          # lines kept until the log window takes them
 
 
 def describe_event(network: str, kind: str, data: dict) -> str | None:
@@ -33,6 +36,9 @@ class EngineBridge(QObject):
     def __init__(self, data_dir: Path, default_download_dir: Path, parent=None, *,
                  search_fn=search_all) -> None:
         super().__init__(parent)
+        # Lines logged before anyone listens (e.g. during start()) are kept here
+        # until drain_log_backlog(); every line is also emitted as usual.
+        self._log_backlog: deque[str] | None = deque(maxlen=LOG_BACKLOG)
         data_dir = Path(data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
         self.settings_path = data_dir / "settings.json"
@@ -41,14 +47,25 @@ class EngineBridge(QObject):
         self.pool = NetworkPool(lambda: self.settings.nick, self._on_net_event)
         self.manager = DownloadManager(
             self.archive, self.settings, data_dir / "queue.json", self.pool,
-            self.item_changed.emit, self.log.emit)
+            self.item_changed.emit, self.emit_log)
         self._search_task: asyncio.Future | None = None
         self._search_fn = search_fn
 
     def _on_net_event(self, network: str, kind: str, data: dict) -> None:
         line = describe_event(network, kind, data)
         if line:
-            self.log.emit(line)
+            self.emit_log(line)
+
+    def emit_log(self, line: str) -> None:
+        if self._log_backlog is not None:
+            self._log_backlog.append(line)
+        self.log.emit(line)
+
+    def drain_log_backlog(self) -> list[str]:
+        """Lines logged so far, once: call it right after connecting to ``log``."""
+        lines = list(self._log_backlog or ())
+        self._log_backlog = None
+        return lines
 
     async def start(self) -> None:
         await self.manager.start()
@@ -84,7 +101,7 @@ class EngineBridge(QObject):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.log.emit(f"[Ricerca] errore: {exc}")
+            self.emit_log(f"[Ricerca] errore: {exc}")
         finally:
             # a cancelled/superseded search has already been detached: no signal
             if self._search_task is task:

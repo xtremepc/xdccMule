@@ -62,3 +62,23 @@ async def test_search_error_is_logged(tmp_path):
     b.log.connect(logs.append); b.search_finished.connect(lambda: fin.append(1))
     b.start_search("x"); await asyncio.sleep(0.05)
     assert logs == ["[Ricerca] errore: boom"] and fin == [1]
+
+
+async def test_log_lines_before_the_window_are_kept(tmp_path):
+    async def fn(*a):
+        pass
+    (tmp_path / "d").mkdir()
+    (tmp_path / "d" / "queue.json").write_text("{rotto", encoding="utf-8")
+    b = make(tmp_path, fn)
+    await b.start()                       # logs "coda salvata illeggibile" with nobody listening
+    try:
+        seen = []
+        b.log.connect(seen.append)
+        backlog = b.drain_log_backlog()
+        assert any("coda salvata illeggibile" in line for line in backlog)
+        assert seen == []
+        b.manager._log("dopo")            # later lines go straight to the signal
+        assert seen == ["dopo"]
+        assert b.drain_log_backlog() == []
+    finally:
+        await b.stop()

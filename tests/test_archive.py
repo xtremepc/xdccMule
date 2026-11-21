@@ -1,3 +1,5 @@
+import pytest
+
 from xdccmule.core.archive import (
     BUNDLED_DB,
     ArchiveStore,
@@ -49,3 +51,31 @@ def test_import_db_merges_without_duplicates(tmp_path):
     added = store.import_db(SAMPLE + "3=#Nuovo*http://n/s.php*1 Mix*public\n")
     assert added == 1
     assert sum(len(n.channels) for n in store.load()) == 4
+
+
+
+@pytest.mark.parametrize("broken", ["{rotto", '{"networks": [{"senza_nome": 1}]}', "[1, 2]"])
+def test_corrupt_archive_falls_back_to_bundled_and_keeps_backup(tmp_path, broken, caplog):
+    path = tmp_path / "archive.json"
+    path.write_text(broken, encoding="utf-8")
+    store = ArchiveStore(path)
+    nets = store.load()
+    assert nets and any(n.channels for n in nets)          # the bundled DataBase.db
+    assert (tmp_path / "archive.json.bak").read_text(encoding="utf-8") == broken
+    assert ArchiveStore(path).load() == nets                  # a valid archive again
+    assert any("archivio illeggibile" in r.getMessage() for r in caplog.records)
+
+
+def test_archive_save_is_atomic(tmp_path, monkeypatch):
+    import os
+    path = tmp_path / "archive.json"
+    store = ArchiveStore(path)
+    store.save(store.load())
+    before = path.read_text(encoding="utf-8")
+
+    def boom(*a, **kw):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        store.save([])
+    assert path.read_text(encoding="utf-8") == before

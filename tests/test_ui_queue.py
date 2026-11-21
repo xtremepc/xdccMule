@@ -78,9 +78,13 @@ class QFakeBridge(QObject):
         self.manager = QFakeManager(items)
         self.settings = Settings(download_dir=download_dir, history=[])
         self.settings_path = None
+        self.backlog: list[str] = []
     def start_search(self, q): pass
     def cancel_search(self): pass
     def save_settings(self): pass
+    def drain_log_backlog(self):
+        lines, self.backlog = self.backlog, []
+        return lines
 
 
 def make_window(qtbot, items=()):
@@ -164,6 +168,22 @@ def test_log_window_caps_lines(qtbot):
     assert lw.text.toPlainText().splitlines()[-1].startswith("[")
     lw.clear_button.click()
     assert lw.text.toPlainText() == ""
+
+
+def test_log_lines_from_before_the_window_are_shown(qtbot):
+    b = QFakeBridge()
+    b.backlog = ["coda salvata illeggibile"]
+    w = MainWindow(b); qtbot.addWidget(w)
+    assert "coda salvata illeggibile" in w.log_window.text.toPlainText()
+    assert b.backlog == []
+
+
+def test_waiting_with_retry_shows_the_reason(qtbot):
+    m = QueueModel()
+    m.upsert(item(state=State.WAITING, error="nuovo tentativo tra 30 s (1/3): trasferimento interrotto"))
+    assert m.index(0, 5).data() == "in attesa: nuovo tentativo tra 30 s (1/3): trasferimento interrotto"
+    m.upsert(item(id="b", state=State.WAITING))
+    assert m.index(1, 5).data() == "in attesa"
 
 
 def test_log_menu_enabled_and_buffers_before_open(qtbot):

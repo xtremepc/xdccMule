@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import shutil
 from dataclasses import asdict
 from pathlib import Path
 
 from .models import Channel, Network
+from .settings import write_json_atomic
+
+log = logging.getLogger(__name__)
 
 BUNDLED_DB = Path(__file__).parent.parent / "resources" / "DataBase.db"
 
@@ -110,18 +115,27 @@ class ArchiveStore:
 
     def load(self) -> list[Network]:
         if not self.path.exists():
-            networks = parse_database_db(read_text_tolerant(BUNDLED_DB.read_bytes()))
-            self.save(networks)
-            return networks
-        data = json.loads(self.path.read_text(encoding="utf-8"))
-        return [_network_from_dict(n) for n in data.get("networks", [])]
+            return self._from_bundled()
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return [_network_from_dict(n) for n in data.get("networks", [])]
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            backup = self.path.with_name(self.path.name + ".bak")
+            log.warning("archivio illeggibile (%s): copia in %s, riparto dall'archivio incluso",
+                        e, backup.name)
+            try:
+                shutil.copy2(self.path, backup)
+            except OSError as copy_err:
+                log.warning("impossibile salvare la copia dell'archivio: %s", copy_err)
+            return self._from_bundled()
+
+    def _from_bundled(self) -> list[Network]:
+        networks = parse_database_db(read_text_tolerant(BUNDLED_DB.read_bytes()))
+        self.save(networks)
+        return networks
 
     def save(self, networks: list[Network]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"networks": [asdict(n) for n in networks]}
-        self.path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
+        write_json_atomic(self.path, {"networks": [asdict(n) for n in networks]})
 
     def import_db(self, text: str) -> int:
         """Merge a DataBase.db text by name; returns the number of channels added."""

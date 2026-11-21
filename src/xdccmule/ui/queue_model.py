@@ -53,6 +53,8 @@ def state_text(it: DownloadItem) -> str:
         return f"{it.state.value} (posizione {it.queue_position})"
     if it.state == State.ERROR:
         return f"errore: {it.error}" if it.error else it.state.value
+    if it.state == State.WAITING and it.error:          # automatic retry pending
+        return f"{it.state.value}: {it.error}"
     return it.state.value
 
 

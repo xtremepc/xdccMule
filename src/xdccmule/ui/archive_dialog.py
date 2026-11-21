@@ -291,7 +291,7 @@ class ArchiveDialog(QDialog):
                     raise
                 except Exception as exc:
                     log.warning("verifica di %s fallita: %s", ch.name, exc, exc_info=True)
-                    self.bridge.log.emit(f"[Archivio] verifica di {ch.name} fallita: {exc}")
+                    self.bridge.emit_log(f"[Archivio] verifica di {ch.name} fallita: {exc}")
                     ok = False
             ch.last_ok = ok
             ch.last_check = datetime.now().isoformat(timespec="seconds")

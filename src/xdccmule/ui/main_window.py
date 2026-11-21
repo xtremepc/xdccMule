@@ -112,6 +112,8 @@ class MainWindow(QMainWindow):
 
         self.log_window = LogWindow(self)   # created hidden at startup: buffers every line
         bridge.log.connect(self.log_window.append)
+        for line in bridge.drain_log_backlog():    # logged during bridge.start()
+            self.log_window.append(line)
 
         self.splitter = QSplitter(Qt.Vertical)
         self.splitter.addWidget(top)
