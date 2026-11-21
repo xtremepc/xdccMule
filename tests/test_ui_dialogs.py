@@ -154,3 +154,62 @@ def test_settings_save(qtbot, tmp_path):
     assert (s.download_dir, s.nick, s.max_parallel, s.search_timeout, s.autostart_queue) == (
         str(target), "pippo", 5, 9, False)
     assert '"nick": "pippo"' in b.settings_path.read_text()
+
+
+def test_last_check_display(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    nets = b.archive.load()
+    nets[0].channels[0].last_check, nets[0].channels[0].last_ok = "2026-11-21T19:52:10", True
+    nets[0].channels[1].last_check, nets[0].channels[1].last_ok = "2026-11-21T19:52:10", False
+    b.archive.save(nets)
+    dlg = ArchiveDialog(b); qtbot.addWidget(dlg)
+    items = channel_items(dlg)
+    assert items[0].text(4) == "21/11/2026 19:52 ✓"
+    assert items[1].text(4) == "21/11/2026 19:52 ✗"
+    assert items[2].text(4) == "—"
+
+
+async def test_verify_progress_iso_and_logging(qtbot, tmp_path):
+    from datetime import datetime
+    b = make_bridge(tmp_path)
+    logs = []
+    b.log.connect(logs.append)
+    gate = asyncio.Event()
+
+    async def fake(channel, timeout, client=None):
+        if channel.name == "#a":
+            raise RuntimeError("boom")
+        await gate.wait()
+        return True
+    dlg = ArchiveDialog(b, check_fn=fake); qtbot.addWidget(dlg)
+    dlg.verify_btn.click()
+    await asyncio.sleep(0.05)
+    assert dlg.status.text() == "Verificate 1 di 3"
+    gate.set()
+    for _ in range(100):
+        if dlg.verify_btn.isEnabled():
+            break
+        await asyncio.sleep(0.01)
+    assert dlg.status.text().startswith("Verificate 3 di 3")
+    ch = dlg.networks[0].channels[0]
+    assert ch.last_ok is False
+    datetime.fromisoformat(ch.last_check)
+    assert any("#a" in line and "boom" in line for line in logs)
+
+
+async def test_cancel_does_not_touch_deleted_dialog(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    errors = []
+    asyncio.get_running_loop().set_exception_handler(lambda l, c: errors.append(c))
+
+    async def slow(channel, timeout, client=None):
+        await asyncio.sleep(10)
+        return True
+    dlg = ArchiveDialog(b, check_fn=slow)
+    dlg.verify_btn.click()
+    await asyncio.sleep(0.02)
+    task = dlg._verify_task
+    dlg.reject()
+    dlg.deleteLater()
+    await asyncio.sleep(0.05)
+    assert task.cancelled() and not errors

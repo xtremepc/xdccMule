@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 from datetime import datetime
 
 from PySide6.QtCore import Qt
@@ -16,6 +17,8 @@ from PySide6.QtWidgets import (
 from xdccmule.core.archive import merge_networks, parse_database_db, read_text_tolerant
 from xdccmule.core.models import Channel, Network
 from xdccmule.core.search import check_list
+
+log = logging.getLogger(__name__)
 
 _GREEN = QBrush(QColor("#1e8e3e"))
 _RED = QBrush(QColor("#c0392b"))
@@ -284,20 +287,23 @@ class ArchiveDialog(QDialog):
             async with sem:
                 try:
                     ok = bool(await self._check_fn(ch, timeout))
-                except Exception:
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning("verifica di %s fallita: %s", ch.name, exc, exc_info=True)
+                    self.bridge.log.emit(f"[Archivio] verifica di {ch.name} fallita: {exc}")
                     ok = False
             ch.last_ok = ok
             ch.last_check = datetime.now().isoformat(timespec="seconds")
             done += 1
             self.status.setText(f"Verificate {done} di {total}")
 
-        try:
-            await asyncio.gather(*(one(c) for c in channels))
-            self._rebuild()
-            bad = sum(1 for c in channels if c.last_ok is False)
-            self.status.setText(f"Verificate {total} di {total}: {bad} non rispondono")
-        finally:
-            self.verify_btn.setEnabled(True)
+        # On cancellation (dialog closed) CancelledError propagates and no widget is touched.
+        await asyncio.gather(*(one(c) for c in channels))
+        self._rebuild()
+        bad = sum(1 for c in channels if c.last_ok is False)
+        self.status.setText(f"Verificate {total} di {total}: {bad} non rispondono")
+        self.verify_btn.setEnabled(True)
 
     def _cancel_verify(self) -> None:
         task, self._verify_task = self._verify_task, None
