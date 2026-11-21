@@ -30,7 +30,8 @@ class EngineBridge(QObject):
     item_changed = Signal(object)
     log = Signal(str)
 
-    def __init__(self, data_dir: Path, default_download_dir: Path, parent=None) -> None:
+    def __init__(self, data_dir: Path, default_download_dir: Path, parent=None, *,
+                 search_fn=search_all) -> None:
         super().__init__(parent)
         data_dir = Path(data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -42,6 +43,7 @@ class EngineBridge(QObject):
             self.archive, self.settings, data_dir / "queue.json", self.pool,
             self.item_changed.emit, self.log.emit)
         self._search_task: asyncio.Future | None = None
+        self._search_fn = search_fn
 
     def _on_net_event(self, network: str, kind: str, data: dict) -> None:
         line = describe_event(network, kind, data)
@@ -72,8 +74,13 @@ class EngineBridge(QObject):
         task = asyncio.current_task()
         try:
             targets = self.archive.enabled_channels()
-            await search_all(targets, query, self.settings.search_timeout,
-                             self.packs_found.emit, self.list_outcome.emit)
+            def current() -> bool:
+                return self._search_task is task      # drop anything from a superseded search
+
+            await self._search_fn(
+                targets, query, self.settings.search_timeout,
+                lambda packs: current() and self.packs_found.emit(packs),
+                lambda o: current() and self.list_outcome.emit(o))
         except asyncio.CancelledError:
             raise
         except Exception as exc:

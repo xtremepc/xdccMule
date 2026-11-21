@@ -50,12 +50,6 @@ def test_filter_by_network_and_text(qtbot):
     m.clear(); assert f.rowCount() == 0
 
 
-def test_large_batch(qtbot):
-    m = ResultsModel()
-    m.append([pack(num=i, name=f"f{i}.mkv") for i in range(40000)])
-    assert m.rowCount() == 40000 and m.pack_at(39999).number == 39999
-
-
 class FakeManager:
     def __init__(self): self.added = []
     def add(self, p): self.added.append(p)
@@ -131,3 +125,39 @@ def test_new_search_clears_results(qtbot, window):
     window.search_combo.setEditText("x"); window.search_button.click()
     assert window.model.rowCount() == 0
     assert window.queue_panel.objectName() == "queuePanel"
+
+
+def test_enter_restarts_search_while_running(qtbot, window):
+    window.search_combo.setEditText("one"); window.search_button.click()
+    window.search_combo.setEditText("two")
+    window.search_combo.lineEdit().returnPressed.emit()
+    assert window.bridge.queries == ["one", "two"]
+    assert window.bridge.cancelled == 1
+    assert window.search_button.text() == "Ferma"
+
+
+def test_filter_combos_follow_new_packs(qtbot, window):
+    window.bridge.packs_found.emit([pack(net="A", cat="Film")])
+    window.bridge.packs_found.emit([pack(net="B", cat="Serie")])
+    items = lambda c: [c.itemText(i) for i in range(c.count())]
+    assert items(window.network_combo) == ["Tutte", "A", "B"]
+    assert items(window.category_combo) == ["Tutte", "Film", "Serie"]
+    window.network_combo.setCurrentText("B")
+    assert window.proxy.rowCount() == 1
+    window.bridge.packs_found.emit([pack(net="C")])
+    assert window.network_combo.currentText() == "B"
+
+
+def test_large_streaming_results_stay_fast_and_sorted(qtbot, window):
+    import time
+    window.results_view.horizontalHeader().setSortIndicator(3, Qt.DescendingOrder)
+    window.search_combo.setEditText("x"); window.search_button.click()
+    t0 = time.time()
+    for b in range(40):
+        window.bridge.packs_found.emit(
+            [pack(num=b * 1000 + i, name=f"f{b}-{i}.mkv") for i in range(1000)])
+    window.bridge.search_finished.emit()
+    assert time.time() - t0 < 3
+    f = window.proxy
+    assert f.rowCount() == 40000
+    assert f.index(0, 3).data() == "39999" and f.index(39999, 3).data() == "0"

@@ -16,6 +16,7 @@ class ResultsModel(QAbstractTableModel):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._packs: list[Pack] = []
+        self._sort: tuple[int, Qt.SortOrder] | None = None
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self._packs)
@@ -36,12 +37,12 @@ class ResultsModel(QAbstractTableModel):
         if role == Qt.DisplayRole:
             return (p.filename, p.size_text, p.bot, str(p.number),
                     (LOCK if p.restricted else "") + p.channel, p.network, p.category)[col]
-        if role == Qt.UserRole:
+        if role == Qt.UserRole:      # sort key: numeric for size/number, text otherwise
             if col == 1:
                 return p.size_bytes
             if col == 3:
                 return p.number
-            return None
+            return self.data(index, Qt.DisplayRole)
         if role == Qt.ToolTipRole and col == 4 and p.restricted:
             return RESTRICTED_TIP
         if role == Qt.TextAlignmentRole and col in (1, 3):
@@ -55,6 +56,22 @@ class ResultsModel(QAbstractTableModel):
         self.beginInsertRows(QModelIndex(), first, first + len(packs) - 1)
         self._packs.extend(packs)
         self.endInsertRows()
+        if self._sort is not None:
+            self.sort(*self._sort)
+
+    _KEYS = (lambda p: p.filename.lower(), lambda p: p.size_bytes, lambda p: p.bot.lower(),
+             lambda p: p.number, lambda p: p.channel.lower(), lambda p: p.network.lower(),
+             lambda p: p.category.lower())
+
+    def sort(self, column: int, order=Qt.AscendingOrder) -> None:
+        """Sort the packs themselves with a native key (a Python lessThan is far too slow)."""
+        if not 0 <= column < len(COLUMNS):
+            self._sort = None
+            return
+        self._sort = (column, order)
+        self.layoutAboutToBeChanged.emit()
+        self._packs.sort(key=self._KEYS[column], reverse=order == Qt.DescendingOrder)
+        self.layoutChanged.emit()
 
     def clear(self) -> None:
         self.beginResetModel()
@@ -72,11 +89,8 @@ class ResultsFilter(QSortFilterProxyModel):
         self._category: str | None = None
         self._text = ""
         self.setFilterCaseSensitivity(Qt.CaseInsensitive)
-
-    def lessThan(self, left, right) -> bool:
-        if left.column() in (1, 3):
-            return (left.data(Qt.UserRole) or 0) < (right.data(Qt.UserRole) or 0)
-        return super().lessThan(left, right)
+        self.setSortCaseSensitivity(Qt.CaseInsensitive)
+        self.setSortRole(Qt.UserRole)
 
     def set_network(self, name: str | None) -> None:
         self.beginFilterChange()

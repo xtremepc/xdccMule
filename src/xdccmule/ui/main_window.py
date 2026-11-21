@@ -15,9 +15,11 @@ ALL = "Tutte"
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, bridge) -> None:
+    def __init__(self, bridge, shutdown=None) -> None:
         super().__init__()
         self.bridge = bridge
+        self._shutdown = shutdown      # async callable run before the window really closes
+        self._closing = False
         self.setWindowTitle("xdccMule")
         self.resize(1100, 760)
         self._searching = False
@@ -36,7 +38,7 @@ class MainWindow(QMainWindow):
         self.search_combo.addItems(bridge.settings.history)
         self.search_combo.setEditText("")
         self.search_combo.lineEdit().setPlaceholderText("Cerca un file…")
-        self.search_combo.lineEdit().returnPressed.connect(self._toggle_search)
+        self.search_combo.lineEdit().returnPressed.connect(self._start_search)
         self.search_button = QPushButton("Cerca")
         self.search_button.clicked.connect(self._toggle_search)
         self.network_combo = QComboBox(); self.network_combo.addItem(ALL)
@@ -63,9 +65,12 @@ class MainWindow(QMainWindow):
         self.results_view.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.results_view.setSelectionMode(QAbstractItemView.SingleSelection)
         self.results_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.results_view.setSortingEnabled(True)
+        self.results_view.setSortingEnabled(False)   # the model sorts itself (fast native keys)
         self.results_view.verticalHeader().hide()
         hdr = self.results_view.horizontalHeader()
+        hdr.setSectionsClickable(True)
+        hdr.setSortIndicatorShown(True)
+        hdr.sortIndicatorChanged.connect(self.model.sort)
         hdr.setSectionResizeMode(QHeaderView.Interactive)
         hdr.setStretchLastSection(True)
         self.results_view.setColumnWidth(0, 420)
@@ -91,6 +96,16 @@ class MainWindow(QMainWindow):
         bridge.packs_found.connect(self._on_packs)
         bridge.list_outcome.connect(self._on_outcome)
         bridge.search_finished.connect(self._on_finished)
+
+    def closeEvent(self, event) -> None:
+        if self._shutdown is None or self._closing:
+            event.accept()
+            return
+        self._closing = True
+        event.ignore()
+        self.hide()
+        import asyncio
+        asyncio.ensure_future(self._shutdown())
 
     # ------------------------------------------------------------------ menus
     def _build_menus(self) -> None:
@@ -119,9 +134,15 @@ class MainWindow(QMainWindow):
             self.bridge.cancel_search()
             self._set_searching(False)
             return
+        self._start_search()
+
+    def _start_search(self) -> None:
+        """Start a search with the current text, cancelling any running one."""
         query = self.search_combo.currentText().strip()
         if not query:
             return
+        if self._searching:
+            self.bridge.cancel_search()
         add_history(self.bridge.settings, query)
         self.bridge.save_settings()
         self.search_combo.blockSignals(True)
@@ -150,9 +171,7 @@ class MainWindow(QMainWindow):
         self.proxy.set_network(None); self.proxy.set_category(None)
 
     def _on_packs(self, packs: list) -> None:
-        self.results_view.setSortingEnabled(False)   # keeps bulk inserts cheap
-        self.model.append(packs)
-        self.results_view.setSortingEnabled(True)
+        self.model.append(packs)     # the proxy insert-sorts each batch
         for combo, known, attr in ((self.network_combo, self._networks, "network"),
                                    (self.category_combo, self._categories, "category")):
             new = {getattr(p, attr) for p in packs} - known

@@ -17,28 +17,35 @@ def _location(kind: QStandardPaths.StandardLocation) -> Path:
     return Path(QStandardPaths.writableLocation(kind))
 
 
-async def _run(app: QApplication) -> None:
-    quit_event = asyncio.Event()
-    app.aboutToQuit.connect(quit_event.set)
-    data_dir = _location(QStandardPaths.AppDataLocation)
-    bridge = EngineBridge(data_dir, _location(QStandardPaths.DownloadLocation) / "xdccMule")
+async def run(bridge: EngineBridge, on_shown=None) -> None:
+    """Run the UI until the window is closed; shutdown happens while the loop is alive."""
+    done = asyncio.Event()
+
+    async def shutdown() -> None:
+        try:
+            await bridge.stop()
+        finally:
+            done.set()
+
     await bridge.start()
-    window = MainWindow(bridge)
+    window = MainWindow(bridge, shutdown)
     window.show()
-    try:
-        await quit_event.wait()
-    finally:
-        await bridge.stop()
+    if on_shown:
+        on_shown(window)
+    await done.wait()
 
 
 def main() -> None:
     app = QApplication(sys.argv)
     app.setApplicationName("xdccMule")
     app.setOrganizationName("xdccMule")
+    app.setQuitOnLastWindowClosed(False)    # we quit ourselves after the async shutdown
     loop = qasync.QEventLoop(app)
     asyncio.set_event_loop(loop)
+    bridge = EngineBridge(_location(QStandardPaths.AppDataLocation),
+                          _location(QStandardPaths.DownloadLocation) / "xdccMule")
     with loop:
-        loop.run_until_complete(_run(app))
+        loop.run_until_complete(run(bridge))
 
 
 if __name__ == "__main__":
