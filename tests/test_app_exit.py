@@ -1,0 +1,36 @@
+"""The real entry point must quit cleanly: rc 0 and no Qt teardown warnings/crash."""
+import os
+import subprocess
+import sys
+import textwrap
+
+SCRIPT = textwrap.dedent("""
+    import sys
+    from pathlib import Path
+    from PySide6.QtCore import QTimer
+    import xdccmule.__main__ as entry
+    from xdccmule.ui import main_window
+
+    base = Path(sys.argv[1])
+    # keep the user's real AppData/Downloads untouched
+    entry._location = lambda kind: base / str(kind.value)
+    show = main_window.MainWindow.show
+
+    def show_then_close(self):
+        show(self)
+        QTimer.singleShot(1000, self.close)
+    main_window.MainWindow.show = show_then_close
+    entry.main()
+    print("MAIN-RETURNED")
+""")
+
+
+def test_app_quits_cleanly(tmp_path):
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    proc = subprocess.run([sys.executable, "-c", SCRIPT, str(tmp_path)], env=env,
+                          capture_output=True, text=True, timeout=60)
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    assert "MAIN-RETURNED" in out
+    assert "shared QObject" not in out
+    assert list(tmp_path.rglob("queue.json")), out

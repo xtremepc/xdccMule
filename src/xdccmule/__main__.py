@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import qasync
-from PySide6.QtCore import QStandardPaths
+from PySide6.QtCore import QCoreApplication, QEvent, QStandardPaths
 from PySide6.QtWidgets import QApplication
 
 from xdccmule.ui.bridge import EngineBridge
@@ -29,10 +29,18 @@ async def run(bridge: EngineBridge, on_shown=None) -> None:
 
     await bridge.start()
     window = MainWindow(bridge, shutdown)
-    window.show()
-    if on_shown:
-        on_shown(window)
-    await done.wait()
+    try:
+        window.show()
+        if on_shown:
+            on_shown(window)
+        await done.wait()
+    finally:
+        # Destroy the widget tree now, while the QApplication and the loop are alive:
+        # Python lambdas connected to its signals keep it in a reference cycle, so it
+        # would otherwise survive until interpreter teardown and be freed there in
+        # arbitrary order with the QApplication ("shared QObject was deleted directly").
+        window.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
 def main() -> None:

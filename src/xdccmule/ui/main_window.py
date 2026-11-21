@@ -110,7 +110,7 @@ class MainWindow(QMainWindow):
             self.queue_model.upsert(it)
         bridge.item_changed.connect(self._on_item_changed)
 
-        self.log_window = LogWindow()       # created hidden at startup: buffers every line
+        self.log_window = LogWindow(self)   # created hidden at startup: buffers every line
         bridge.log.connect(self.log_window.append)
 
         self.splitter = QSplitter(Qt.Vertical)
