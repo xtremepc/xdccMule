@@ -441,21 +441,96 @@ async def test_fake_dcc_sender_offset_and_close():
     s.close()
 
 
+def _two_addresses(monkeypatch, dead: str, port: int):
+    """Patch the loop so the server name resolves to ``dead`` first, then 127.0.0.1;
+    connecting to ``dead`` hangs forever (a blackholed server). Returns the attempts."""
+    import socket
+    loop = asyncio.get_running_loop()
+    attempts: list[str] = []
+    real_connect = loop.sock_connect
+
+    async def fake_getaddrinfo(host, p, *a, **kw):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (dead, port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    async def fake_sock_connect(sock, address):
+        attempts.append(address[0])
+        if address[0] == dead:
+            await asyncio.Event().wait()          # never answers
+        return await real_connect(sock, address)
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(loop, "sock_connect", fake_sock_connect)
+    return attempts
+
+
 async def test_connect_tries_other_addresses_in_parallel(fake_server, monkeypatch):
     """A server name with a dead address among its records must not stall the connection:
-    open_connection is asked to race the addresses (happy eyeballs)."""
-    seen = {}
-    real = asyncio.open_connection
-
-    async def spy(*args, **kwargs):
-        seen.update(kwargs)
-        return await real(*args, **kwargs)
-
-    monkeypatch.setattr(connection_mod.asyncio, "open_connection", spy)
+    the addresses are raced, the next one tried after a short delay."""
+    attempts = _two_addresses(monkeypatch, "192.0.2.1", fake_server.port)
     c = IrcConnection(net_for(fake_server), "mule", lambda *a: None)
-    await c.connect()
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    await c.connect(timeout=5)
     try:
-        assert seen.get("happy_eyeballs_delay") is not None
-        assert 0 < seen["happy_eyeballs_delay"] <= 0.5
+        assert c.connected
+        assert attempts == ["192.0.2.1", "127.0.0.1"]
+        assert loop.time() - t0 < 2
     finally:
         await c.close()
+
+
+def _no_resource_warnings(caught) -> None:
+    import gc
+    gc.collect()
+    leaks = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert not leaks, [str(w.message) for w in leaks]
+
+
+@pytest.mark.parametrize("addresses", [1, 2])
+async def test_cancel_right_after_connect_leaves_no_socket(monkeypatch, addresses):
+    """Cancelled just after the server accepted (pool teardown, connect timeout): the
+    connected socket must be closed, not dropped to the garbage collector."""
+    import warnings
+    from xdccmule.core.models import Network
+    accepted = asyncio.Event()
+    writers = []
+
+    async def handle(reader, writer):
+        writers.append(writer)
+        accepted.set()
+
+    srv = await asyncio.start_server(handle, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    loop = asyncio.get_running_loop()
+    real_connect = loop.sock_connect
+    holder = {}
+
+    async def connect_then_cancel(sock, address):
+        await real_connect(sock, address)
+        await accepted.wait()
+        holder["task"].cancel()                  # cancelled the moment it connected
+
+    if addresses == 2:
+        _two_addresses(monkeypatch, "192.0.2.1", port)
+        inner = loop.sock_connect
+
+        async def connect_then_cancel(sock, address, inner=inner):  # noqa: F811
+            await inner(sock, address)
+            if address[0] == "127.0.0.1":
+                await accepted.wait()
+            holder["task"].cancel()
+    monkeypatch.setattr(loop, "sock_connect", connect_then_cancel)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        c = IrcConnection(Network(name="x", server="127.0.0.1", port=port), "mule",
+                          lambda *a: None)
+        holder["task"] = asyncio.create_task(c.connect(timeout=5))
+        with pytest.raises(asyncio.CancelledError):
+            await holder["task"]
+        await c.close()
+        for w in writers:
+            w.close()
+        srv.close()
+        await srv.wait_closed()
+        _no_resource_warnings(caught)

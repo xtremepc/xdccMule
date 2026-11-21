@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import logging
 import random
+import socket
 import ssl
 from typing import Callable
 
@@ -53,6 +54,78 @@ def ssl_context() -> ssl.SSLContext:
 
 def _clean(text: str) -> str:
     return text.replace("\r", "").replace("\n", "")
+
+
+async def open_stream(host: str, port: int, ctx: ssl.SSLContext | None,
+                      delay: float = HAPPY_EYEBALLS_DELAY
+                      ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Open the IRC stream, racing the server's addresses when it has several.
+
+    asyncio's own happy eyeballs (``staggered_race``) drops an already connected
+    socket unclosed when the caller is cancelled at the wrong moment: we resolve
+    first and race the addresses ourselves, closing every socket we do not return.
+    """
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"{host} non trovato")
+    hostname = host if ctx else None
+    if len(infos) == 1:
+        return await asyncio.open_connection(infos[0][4][0], port, ssl=ctx,
+                                             server_hostname=hostname)
+    sock = await _race_connect(infos, delay)
+    try:
+        return await asyncio.open_connection(sock=sock, ssl=ctx, server_hostname=hostname)
+    except BaseException:
+        sock.close()
+        raise
+
+
+async def _race_connect(infos: list, delay: float) -> socket.socket:
+    """Start one connection attempt per address, ``delay`` seconds apart (sooner when
+    an attempt fails); the first to connect wins, the others are cancelled."""
+    loop = asyncio.get_running_loop()
+    socks: list[socket.socket] = []
+
+    async def attempt(info) -> socket.socket:
+        family, type_, proto, _, address = info
+        sock = socket.socket(family, type_, proto)
+        socks.append(sock)
+        sock.setblocking(False)
+        await loop.sock_connect(sock, address)
+        return sock
+
+    todo, pending = list(infos), set()
+    winner: socket.socket | None = None
+    errors: list[BaseException] = []
+    returning = False
+    try:
+        while winner is None and (todo or pending):
+            if todo:
+                pending.add(asyncio.create_task(attempt(todo.pop(0))))
+            done, pending = await asyncio.wait(pending, timeout=delay if todo else None,
+                                               return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                if t.exception() is not None:
+                    errors.append(t.exception())
+                elif winner is None:
+                    winner = t.result()
+        if winner is None:
+            raise errors[-1]
+        returning = True
+        return winner
+    finally:
+        keep = False
+        try:
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.wait(pending)
+            keep = returning
+        finally:
+            for s in socks:
+                if not (keep and s is winner):
+                    s.close()
 
 
 class IrcConnection:
@@ -105,12 +178,7 @@ class IrcConnection:
             async with asyncio.timeout(timeout):
                 ctx = ssl_context() if net.ssl else None
                 try:
-                    # IRC names often resolve to several servers, some of them dead:
-                    # race the addresses instead of waiting out each one in turn.
-                    self._reader, self._writer = await asyncio.open_connection(
-                        net.server, net.port, ssl=ctx,
-                        server_hostname=net.server if ctx else None,
-                        happy_eyeballs_delay=HAPPY_EYEBALLS_DELAY)
+                    self._reader, self._writer = await open_stream(net.server, net.port, ctx)
                 except OSError as e:
                     raise IrcError(f"Impossibile connettersi a {net.server}:{net.port} ({e.strerror or e})",
                                    temporary=True) from e
