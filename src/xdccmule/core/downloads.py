@@ -6,6 +6,7 @@ import contextlib
 import ipaddress
 import json
 import logging
+import math
 import re
 import time
 import uuid
@@ -16,10 +17,10 @@ from typing import Callable
 
 from xdccmule.core.archive import ArchiveStore
 from xdccmule.core.dcc import (
-    DccError, Progress, finalize, part_path, receive_active, receive_passive,
+    ERR_ZERO_SIZE, DccError, Progress, finalize, part_path, receive_active, receive_passive,
 )
 from xdccmule.core.irc.botmsg import BotEvent, classify_bot_message
-from xdccmule.core.irc.connection import IrcConnection, IrcError
+from xdccmule.core.irc.connection import IrcConnection, IrcError, IrcJoinTimeout
 from xdccmule.core.irc.protocol import (
     DccOffer, format_dcc_resume, format_dcc_send_reply, safe_filename,
 )
@@ -30,14 +31,19 @@ from xdccmule.core.settings import Settings, write_json_atomic
 
 log = logging.getLogger(__name__)
 
-OFFER_TIMEOUT = 120.0        # wait for DCC SEND after "xdcc send" (suspended in the bot queue)
-ACCEPT_TIMEOUT = 15.0        # wait for DCC ACCEPT after DCC RESUME
+OFFER_TIMEOUT = 120.0        # wait for DCC SEND after "xdcc send" (until the bot queues us)
+BOT_QUEUE_TIMEOUT = 3 * 3600.0   # longest wait in a bot queue before giving up
+ACCEPT_TIMEOUT = 60.0        # wait for DCC ACCEPT after DCC RESUME
 JOIN_TIMEOUT = 20.0
 SAVE_INTERVAL = 1.0          # at most one queue save per second during transfers
+RETRY_DELAYS = (30.0, 60.0, 120.0)   # automatic retries after a temporary error
 
 ERR_NO_BOT = "bot non presente nel canale"
 ERR_NO_ANSWER = "il bot non ha risposto"
 ERR_LOST = "connessione al server persa"
+ERR_QUEUE_TOO_LONG = "in coda dal bot da troppo tempo"
+ERR_NO_RESUME = "il bot non accetta la ripresa"
+ERR_BAD_RESUME = "ripresa non valida dal bot"
 
 
 class State(StrEnum):
@@ -70,9 +76,18 @@ class DownloadItem:
 
 
 class _Fail(Exception):
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, temporary: bool = False) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.temporary = temporary          # worth an automatic retry
+
+
+class _PartInUse(Exception):
+    """The offered file would land on a .part another run is writing: wait for it."""
+
+    def __init__(self, part: Path) -> None:
+        super().__init__(str(part))
+        self.part = part
 
 
 @dataclass
@@ -82,7 +97,9 @@ class _Run:
     inbox: asyncio.Queue = field(default_factory=asyncio.Queue)
     task: asyncio.Task | None = None
     conn: IrcConnection | None = None
+    part: Path | None = None       # the .part this run writes (once the offer arrived)
     fail_reason: str = ""          # set before cancelling: the item goes to ERROR
+    fail_temporary: bool = False
 
 
 def _ip_int(ip: str) -> int:
@@ -114,7 +131,9 @@ class DownloadManager:
                  pool: NetworkPool, on_change: Callable[[DownloadItem], None],
                  on_log: Callable[[str], None], *,
                  offer_timeout: float = OFFER_TIMEOUT, accept_timeout: float = ACCEPT_TIMEOUT,
-                 join_timeout: float = JOIN_TIMEOUT, save_interval: float = SAVE_INTERVAL) -> None:
+                 join_timeout: float = JOIN_TIMEOUT, save_interval: float = SAVE_INTERVAL,
+                 bot_queue_timeout: float = BOT_QUEUE_TIMEOUT,
+                 retry_delays: tuple[float, ...] = RETRY_DELAYS) -> None:
         self._archive = archive
         self._settings = settings
         self._queue_path = Path(queue_path)
@@ -125,6 +144,11 @@ class DownloadManager:
         self._accept_timeout = accept_timeout
         self._join_timeout = join_timeout
         self._save_interval = save_interval
+        self._bot_queue_timeout = bot_queue_timeout
+        self._retry_delays = tuple(retry_delays)
+        self._attempts: dict[str, int] = {}                   # automatic retries used
+        self._retry_timers: dict[str, asyncio.TimerHandle] = {}
+        self._part_wait: dict[str, str] = {}                  # item id → .part it waits for
         self._items: list[DownloadItem] = []
         self._runs: dict[str, _Run] = {}
         self._join_failed: set[str] = set()       # networks whose last join timed out
@@ -159,14 +183,20 @@ class DownloadManager:
         item = self._find(id)
         if item is None or item.state in (State.DONE, State.STOPPED):
             return
+        self._forget_retry(item.id)
         self._cancel_run(item)
-        self._set(item, State.STOPPED, speed=0, queue_position=None)
+        self._set(item, State.STOPPED, speed=0, queue_position=None, error="")
         self.schedule()
 
     def resume(self, id: str) -> None:
+        """Manual Riprendi/Riprova (also starts a pending automatic retry right away)."""
         item = self._find(id)
-        if item is None or item.state not in (State.STOPPED, State.ERROR):
+        if item is None:
             return
+        retry_pending = item.state == State.WAITING and item.id in self._retry_timers
+        if item.state not in (State.STOPPED, State.ERROR) and not retry_pending:
+            return
+        self._forget_retry(item.id)
         self._set(item, State.WAITING, error="")
         self.schedule()
 
@@ -174,28 +204,39 @@ class DownloadManager:
         item = self._find(id)
         if item is None:
             return
+        self._forget_retry(item.id)
+        self._part_wait.pop(item.id, None)
         run = self._cancel_run(item)
         self._items.remove(item)
         if delete_partial and item.part_file:
             part = Path(item.part_file)
             if run is not None and run.task is not None and not run.task.done():
-                run.task.add_done_callback(lambda _t: self._unlink(part))
+                run.task.add_done_callback(lambda _t: self._unlink_part(part, item))
             else:
-                self._unlink(part)
+                self._unlink_part(part, item)
         self._save()
         self.schedule()
 
     def schedule(self) -> None:
-        """Start WAITING items while slots are free (one at a time per bot)."""
+        """Start WAITING items while slots are free: one at a time per bot, and never
+        two runs on the same file name (they would write the same .part)."""
         if not self._started or self._shutting_down:
             return
-        busy = {self._bot_key(r.item) for r in self._runs.values()}
+        runs = list(self._runs.values())
+        busy = {self._bot_key(r.item) for r in runs}
+        names = {norm_name(r.item.pack.filename) for r in runs}
+        parts = {str(r.part) for r in runs if r.part is not None}
         for item in self._items:
             if len(self._runs) >= max(1, self._settings.max_parallel):
                 break
-            if item.state != State.WAITING or self._bot_key(item) in busy:
+            if item.state != State.WAITING or item.id in self._retry_timers:
                 continue
+            name = norm_name(item.pack.filename)
+            if self._bot_key(item) in busy or name in names or self._part_wait.get(item.id) in parts:
+                continue
+            self._part_wait.pop(item.id, None)
             busy.add(self._bot_key(item))
+            names.add(name)
             run = _Run(item=item, network=item.pack.network.lower())
             self._runs[item.id] = run
             run.task = asyncio.create_task(self._run(run))
@@ -207,6 +248,9 @@ class DownloadManager:
 
     async def shutdown(self) -> None:
         self._shutting_down = True
+        for handle in self._retry_timers.values():
+            handle.cancel()
+        self._retry_timers.clear()
         runs = list(self._runs.values())
         for run in runs:
             if run.task is not None:
@@ -256,6 +300,25 @@ class DownloadManager:
             path.unlink(missing_ok=True)
         except OSError as e:
             self._log(f"impossibile cancellare {path.name}: {e}")
+
+    def _unlink_part(self, part: Path, owner: DownloadItem) -> None:
+        """Delete a removed item's .part unless another active run is writing it."""
+        if any(r.item is not owner and r.part == part for r in self._runs.values()):
+            self._log(f"{part.name} è in uso da un altro download: non cancellato")
+            return
+        self._unlink(part)
+
+    # ------------------------------------------------------------------ automatic retries
+    def _forget_retry(self, id: str) -> None:
+        """Cancel a pending automatic retry and reset the attempt counter."""
+        handle = self._retry_timers.pop(id, None)
+        if handle is not None:
+            handle.cancel()
+        self._attempts.pop(id, None)
+
+    def _retry_due(self, id: str) -> None:
+        self._retry_timers.pop(id, None)
+        self.schedule()
 
     def _cancel_run(self, item: DownloadItem) -> _Run | None:
         run = self._runs.get(item.id)
@@ -326,7 +389,7 @@ class DownloadManager:
                 continue
             if item.state not in (State.DONE, State.STOPPED):
                 item.state = State.WAITING if self._settings.autostart_queue else State.STOPPED
-                item.speed, item.queue_position = 0, None
+                item.speed, item.queue_position, item.error = 0, None, ""
                 if item.part_file:
                     item.received = _size(Path(item.part_file))
             self._items.append(item)
@@ -341,10 +404,13 @@ class DownloadManager:
     def _on_net_event(self, network: str, kind: str, data: dict) -> None:
         if kind == "disconnected":
             self._log(f"[{network}] disconnesso: {data.get('reason', '')}")
+            # A DCC transfer has its own socket: only runs still talking to the
+            # server (joining, requesting, in the bot queue) are lost.
             for run in list(self._runs.values()):
-                if run.network == network.lower() and run.item.state in (
-                        State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING):
-                    run.fail_reason = ERR_LOST
+                state = run.item.state
+                if run.network == network.lower() and (
+                        state in _ASKED_STATES or (state == State.CONNECTING and run.conn is not None)):
+                    run.fail_reason, run.fail_temporary = ERR_LOST, True
                     if run.task is not None:
                         run.task.cancel()
             return
@@ -379,15 +445,23 @@ class DownloadManager:
             self._pool.acquire(network.name)
             acquired = True
             await self._process(run, network)
+            if item.state == State.DONE:
+                self._attempts.pop(item.id, None)
         except asyncio.CancelledError:
-            if run.fail_reason and not self._shutting_down:
-                self._fail(item, run.fail_reason)
-            elif not self._shutting_down:
+            if self._shutting_down:
+                pass
+            elif item.state == State.STOPPED or self._find(item.id) is not item:
+                raise                     # stopped or removed meanwhile: nothing to report
+            elif run.fail_reason:
+                self._fail(item, run.fail_reason, temporary=run.fail_temporary)
+            else:
                 raise
-        except _Fail as e:
-            self._fail(item, e.reason)
-        except (IrcError, DccError) as e:
-            self._fail(item, e.reason)
+        except _PartInUse as e:
+            self._log(f"{e.part.name} è già in download da un altro bot: {item.pack.filename} attende")
+            self._part_wait[item.id] = str(e.part)
+            self._set(item, State.WAITING, speed=0, queue_position=None)
+        except (_Fail, IrcError, DccError) as e:
+            self._fail(item, e.reason, temporary=e.temporary)
         except OSError as e:
             self._fail(item, f"errore di scrittura: {e.strerror or e}")
         except Exception as e:
@@ -400,9 +474,22 @@ class DownloadManager:
                 del self._runs[item.id]
             self.schedule()
 
-    def _fail(self, item: DownloadItem, reason: str) -> None:
+    def _fail(self, item: DownloadItem, reason: str, *, temporary: bool = False) -> None:
         if item.part_file:
             item.received = _size(Path(item.part_file))
+        used = self._attempts.get(item.id, 0)
+        if temporary and not self._shutting_down and used < len(self._retry_delays):
+            delay = self._retry_delays[used]
+            self._attempts[item.id] = used + 1
+            # WAITING with the reason in the error text: the queue shows
+            # "in attesa: nuovo tentativo tra 30 s (1/3): trasferimento interrotto"
+            text = f"nuovo tentativo tra {max(1, math.ceil(delay))} s ({used + 1}/{len(self._retry_delays)}): {reason}"
+            self._log(f"errore su {item.pack.filename}: {reason} ({text.split(':')[0]})")
+            self._retry_timers[item.id] = asyncio.get_running_loop().call_later(
+                delay, self._retry_due, item.id)
+            self._set(item, State.WAITING, error=text, speed=0, queue_position=None)
+            return
+        self._attempts.pop(item.id, None)
         self._log(f"errore su {item.pack.filename}: {reason}")
         self._set(item, State.ERROR, error=reason, speed=0, queue_position=None)
 
@@ -427,6 +514,8 @@ class DownloadManager:
     async def _process(self, run: _Run, network: Network) -> None:
         item, pack = run.item, run.item.pack
         dest = Path(self._settings.download_dir).expanduser()
+        if item.part_file and Path(item.part_file).is_file():
+            dest = Path(item.part_file).parent      # resume (and finish) where the .part is
         dest.mkdir(parents=True, exist_ok=True)
         if self._already_done(item, dest / safe_filename(pack.filename), pack.size_bytes):
             return
@@ -440,9 +529,8 @@ class DownloadManager:
         run.conn = conn
         try:
             nicks = await conn.join(pack.channel, timeout=self._join_timeout)
-        except IrcError as e:
-            if e.reason.startswith("Timeout"):
-                self._join_failed.add(key)
+        except IrcJoinTimeout:
+            self._join_failed.add(key)
             raise
         self._join_failed.discard(key)
         if pack.bot.lower() not in {n.lower() for n in nicks}:
@@ -454,9 +542,13 @@ class DownloadManager:
         self._set(item, State.REQUESTED)
         offer = await self._wait_offer(run)
 
-        if offer.size > 0:
-            item.total = offer.size
+        if offer.size <= 0:
+            raise _Fail(ERR_ZERO_SIZE)          # nothing to resume against: keep the .part
+        item.total = offer.size
         part = part_path(dest, offer.filename)
+        if any(r is not run and r.part == part for r in self._runs.values()):
+            raise _PartInUse(part)
+        run.part = part
         item.part_file = str(part)
         if self._already_done(item, dest / safe_filename(offer.filename), offer.size):
             return
@@ -486,17 +578,17 @@ class DownloadManager:
     async def _wait_offer(self, run: _Run) -> DccOffer:
         item = run.item
         loop = asyncio.get_running_loop()
-        deadline: float | None = loop.time() + self._offer_timeout
+        deadline = loop.time() + self._offer_timeout
+        queued = False
         while True:
             try:
-                if deadline is None:
-                    kind, data = await run.inbox.get()
-                else:
-                    kind, data = await asyncio.wait_for(run.inbox.get(), max(0.0, deadline - loop.time()))
+                kind, data = await asyncio.wait_for(run.inbox.get(), max(0.0, deadline - loop.time()))
             except TimeoutError:
                 if run.conn is not None:          # a late answer would hit the next request
                     await self._send_remove(run.conn, item.pack)
-                raise _Fail(ERR_NO_ANSWER) from None
+                if queued:
+                    raise _Fail(ERR_QUEUE_TOO_LONG) from None
+                raise _Fail(ERR_NO_ANSWER, temporary=True) from None
             if kind == "offer":
                 if self._offer_is_ours(item, data):
                     return data
@@ -504,13 +596,15 @@ class DownloadManager:
             if kind != "text":
                 continue
             ev: BotEvent = data
-            if ev.kind in ("queued", "already_queued") and self._names_other_item(item, ev.text):
+            if ev.kind != "info" and self._names_other_item(item, ev.text):
                 self._log(f"messaggio ignorato: riguarda un altro pacchetto ({ev.text})")
                 continue
-            if ev.kind in ("invalid_pack", "denied"):
+            if ev.kind in ("invalid_pack", "denied", "removed"):
                 raise _Fail(ev.text)
             if ev.kind in ("queued", "already_queued"):
-                deadline = None                       # the bot will send it when our turn comes
+                if not queued:                        # the bot sends it when our turn comes
+                    queued = True
+                    deadline = loop.time() + self._bot_queue_timeout
                 position = ev.position if ev.position is not None else item.queue_position
                 self._set(item, State.BOT_QUEUE, queue_position=position)
 
@@ -539,8 +633,9 @@ class DownloadManager:
         size = _size(part)
         if size <= 0:
             return 0
-        if offer.size <= 0 or size >= offer.size:
-            self._unlink(part)          # unknown size, or bigger than the file: start over
+        if size >= offer.size:
+            self._log(f"{part.name} è più grande del file offerto: riparto da zero")
+            self._unlink(part)
             return 0
         # drop stale events, then ask the bot to continue from what is really on disk
         while not run.inbox.empty():
@@ -553,13 +648,11 @@ class DownloadManager:
             try:
                 kind, data = await asyncio.wait_for(run.inbox.get(), max(0.0, deadline - loop.time()))
             except TimeoutError:
-                self._log(f"{run.item.pack.bot} non accetta la ripresa: riparto da zero")
-                self._unlink(part)
-                return 0
+                raise _Fail(ERR_NO_RESUME) from None      # the .part stays for a later try
             if kind == "accept":
-                accepted = int(data.get("offset", 0))
-                if 0 < accepted <= _size(part):
+                accepted = data.get("offset")
+                if accepted == offset:
                     self._log(f"ripresa di {part.name} da {accepted} byte")
-                    return accepted
-                self._unlink(part)
-                return 0
+                    return offset
+                self._log(f"{run.item.pack.bot} accetta la ripresa da {accepted} invece che da {offset}")
+                raise _Fail(ERR_BAD_RESUME)

@@ -13,7 +13,7 @@ from xdccmule.core.search import Pack
 from xdccmule.core.settings import Settings
 
 CHAN = "#chan"
-FAST = dict(offer_timeout=2.0, accept_timeout=0.3, join_timeout=2.0)
+FAST = dict(offer_timeout=2.0, accept_timeout=0.3, join_timeout=2.0, retry_delays=())
 
 
 def payload_of(n: int, seed: int = 1) -> bytes:
@@ -225,16 +225,47 @@ async def test_drop_then_retry_resumes(env):
     assert not part.exists()
 
 
-async def test_resume_not_accepted_restarts_from_zero(env):
+async def test_resume_not_accepted_keeps_part(env):
     data = payload_of(80_000)
     env.dl.mkdir(parents=True)
-    (env.dl / "file.bin.part").write_bytes(b"\xff" * 30_000)     # garbage, must be discarded
-    FakeXdccBot(env.server, "Bot", payload=data, support_resume=False)
-    m = await env.manager()
+    part = env.dl / "file.bin.part"
+    part.write_bytes(b"\xff" * 30_000)
+    bot = FakeXdccBot(env.server, "Bot", payload=data, support_resume=False)
+    m = await env.manager(retry_delays=(0.05,))
     item = m.add(pack_for("Bot", data))
-    await env.wait_state(item, State.DONE)
+    await env.wait_state(item, State.ERROR)
+    assert item.error == "il bot non accetta la ripresa"
     assert any("DCC RESUME" in line for line in env.server.received)
-    assert (env.dl / "file.bin").read_bytes() == data
+    assert part.read_bytes() == b"\xff" * 30_000            # never thrown away
+    assert not (env.dl / "file.bin").exists()
+    await asyncio.sleep(0.2)
+    assert item.state == State.ERROR and bot.requests == [1]  # not retried automatically
+
+
+async def test_resume_accept_with_other_offset_is_error(env):
+    from fakes import LOCALHOST_INT, FakeDccSender
+    from xdccmule.core.irc.protocol import ctcp
+    env.server.channel_nicks[CHAN] = ["Bot"]
+    data = payload_of(80_000)
+    env.dl.mkdir(parents=True)
+    part = env.dl / "file.bin.part"
+    part.write_bytes(data[:30_000])
+    m = await env.manager(accept_timeout=2.0)
+    item = m.add(pack_for("Bot", data))
+    await env.wait_state(item, State.REQUESTED)
+    sender = FakeDccSender(data)
+    port = await sender.listen()
+    try:
+        await env.server.bot_say("Bot", "PRIVMSG", "tester",
+                                 ctcp(f"DCC SEND file.bin {LOCALHOST_INT} {port} {len(data)}"))
+        assert await env.server.wait_received(lambda line: "DCC RESUME file.bin" in line)
+        await env.server.bot_say("Bot", "PRIVMSG", "tester", ctcp(f"DCC ACCEPT file.bin {port} 50000"))
+        await env.wait_state(item, State.ERROR)
+    finally:
+        sender.close()
+    assert item.error == "ripresa non valida dal bot"
+    assert part.read_bytes() == data[:30_000]
+    assert sender.sent == 0
 
 
 async def test_passive_resume(env):
@@ -382,13 +413,14 @@ async def test_write_error_becomes_error_state(env, monkeypatch):
 
     async def broken(*a, **kw):
         raise OSError(28, "No space left on device")
+    original = downloads.receive_active
     monkeypatch.setattr(downloads, "receive_active", broken)
     m = await env.manager()
     item = m.add(pack_for("Bot", data))
     await env.wait_state(item, State.ERROR)
     assert item.error.startswith("errore di scrittura")
     # the scheduler survives: another download still runs
-    monkeypatch.undo()
+    monkeypatch.setattr(downloads, "receive_active", original)
     other = m.add(pack_for("Due", data, filename="b.bin"))
     await env.wait_state(other, State.DONE)
 
@@ -498,3 +530,230 @@ async def test_unattributed_different_offer_is_accepted_with_warning(env):
     await env.wait_state(item, State.DONE)
     assert any("il bot offre diverso.bin invece di atteso.bin" in line for line in env.logs)
     sender.close()
+
+
+
+# ---------------------------------------------------------------- bot queue texts
+
+
+async def _scripted(env, text, **kw):
+    """A hand-driven bot: request, then the bot answers ``text``."""
+    env.server.channel_nicks[CHAN] = ["Bot"]
+    m = await env.manager(**kw)
+    item = m.add(pack_for("Bot", b"abc"))
+    await env.wait_state(item, State.REQUESTED)
+    await env.server.bot_say("Bot", "NOTICE", "tester", text)
+    return m, item
+
+
+@pytest.mark.parametrize("text", [
+    "** All Slots Full, Main queue of size 20 is Full, Try Again Later",
+    "** Queue is full, try again later"])
+async def test_full_bot_queue_is_error(env, text):
+    m, item = await _scripted(env, text)
+    await env.wait_state(item, State.ERROR)
+    assert item.error == text
+
+
+async def test_removed_from_bot_queue_is_error(env):
+    bot = FakeXdccBot(env.server, "Bot", payload=b"abc", queue_position=2)
+    m = await env.manager()
+    item = m.add(pack_for("Bot", b"abc"))
+    await env.wait_state(item, State.BOT_QUEUE)
+    await env.server.bot_say("Bot", "NOTICE", "tester",
+                             "** You have been queued for 60 minutes, giving up")
+    await env.wait_state(item, State.ERROR)
+    assert "giving up" in item.error
+    bot.release()
+
+
+async def test_bot_queue_wait_is_capped(env):
+    bot = FakeXdccBot(env.server, "Bot", payload=b"abc", queue_position=5)
+    m = await env.manager(bot_queue_timeout=0.4)
+    item = m.add(pack_for("Bot", b"abc"))
+    await env.wait_state(item, State.BOT_QUEUE)
+    await env.wait_state(item, State.ERROR)
+    assert item.error == "in coda dal bot da troppo tempo"
+    assert await env.server.wait_received("PRIVMSG Bot :xdcc remove #1")
+    bot.release()
+
+
+# ---------------------------------------------------------------- same file, two bots
+
+
+async def test_same_filename_from_two_bots_waits(env):
+    data = payload_of(30_000)
+    uno = FakeXdccBot(env.server, "Uno", payload=data, filename="same.bin", queue_position=1)
+    FakeXdccBot(env.server, "Due", payload=data, filename="same.bin")
+    m = await env.manager()
+    i1 = m.add(pack_for("Uno", data, filename="same.bin"))
+    i2 = m.add(pack_for("Due", data, filename="Same_bin"))
+    await env.wait_state(i1, State.BOT_QUEUE)
+    await asyncio.sleep(0.2)
+    assert i2.state == State.WAITING                    # same name: no second run
+    uno.release()
+    await env.wait_state(i1, State.DONE)
+    await env.wait_state(i2, State.DONE)
+    assert (env.dl / "same.bin").read_bytes() == data
+    assert not list(env.dl.glob("*.part"))
+
+
+async def test_offer_on_a_part_in_use_goes_back_to_waiting(env):
+    d1, d2 = payload_of(200_000, 1), payload_of(50_000, 2)
+    uno = FakeXdccBot(env.server, "Uno", payload=d1, filename="same.bin", hold_after=40_000)
+    due = FakeXdccBot(env.server, "Due", payload=d2, filename="same.bin")
+    m = await env.manager()
+    i1 = m.add(pack_for("Uno", d1, filename="a.mkv"))
+    await env.wait_for(lambda: i1.state == State.DOWNLOADING and i1.received >= 40_000)
+    i2 = m.add(pack_for("Due", d2, filename="b.mkv"))
+    await env.wait_for(lambda: State.REQUESTED in env.history.get(i2.id, []) and i2.state == State.WAITING)
+    await asyncio.sleep(0.2)
+    assert i2.state == State.WAITING and len(due.requests) == 1      # not restarted in a loop
+    assert (env.dl / "same.bin.part").stat().st_size == 40_000      # untouched by the second run
+    uno.unhold()
+    await env.wait_state(i1, State.DONE)
+    await env.wait_state(i2, State.DONE)
+    assert (env.dl / "same.bin").read_bytes() == d1
+    assert (env.dl / "same (1).bin").read_bytes() == d2
+
+
+async def test_remove_keeps_a_part_another_run_uses(env):
+    data = payload_of(100_000)
+    uno = FakeXdccBot(env.server, "Uno", payload=data, filename="same.bin", hold_after=20_000)
+    FakeXdccBot(env.server, "Due", payload=data, channels=["#altro"])
+    m = await env.manager()
+    i1 = m.add(pack_for("Uno", data, filename="same.bin"))
+    await env.wait_for(lambda: i1.state == State.DOWNLOADING and i1.received >= 20_000)
+    i2 = m.add(pack_for("Due", data, filename="altro.bin"))
+    await env.wait_state(i2, State.ERROR)
+    i2.part_file = str(env.dl / "same.bin.part")       # an old attempt of the same file
+    m.remove(i2.id, delete_partial=True)
+    assert (env.dl / "same.bin.part").exists()
+    uno.unhold()
+    await env.wait_state(i1, State.DONE)
+    assert (env.dl / "same.bin").read_bytes() == data
+
+
+# ---------------------------------------------------------------- IRC drop during DCC
+
+
+async def test_irc_disconnect_does_not_stop_a_running_transfer(env):
+    data = payload_of(150_000)
+    bot = FakeXdccBot(env.server, "Bot", payload=data, hold_after=30_000)
+    m = await env.manager()
+    item = m.add(pack_for("Bot", data))
+    await env.wait_for(lambda: item.state == State.DOWNLOADING and item.received >= 30_000)
+    env.server.client("tester").writer.close()
+    async with asyncio.timeout(3):                    # logs do not wake wait_for: poll
+        while not any("disconnesso" in line for line in env.logs):
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+    assert item.state == State.DOWNLOADING
+    bot.unhold()
+    await env.wait_state(item, State.DONE)
+    assert (env.dl / "file.bin").read_bytes() == data
+
+
+async def test_stop_right_after_disconnect_stays_stopped(env):
+    FakeXdccBot(env.server, "Bot", payload=b"abc", queue_position=3)
+    m = await env.manager(retry_delays=(0.05,))
+    item = m.add(pack_for("Bot", b"abc"))
+    await env.wait_state(item, State.BOT_QUEUE)
+    m._on_net_event("Finta", "disconnected", {"reason": "prova"})   # fail_reason set, task cancelled
+    m.stop(item.id)                                                  # ...and the user stops it
+    await asyncio.sleep(0.3)
+    assert item.state == State.STOPPED and item.error == ""
+
+
+# ---------------------------------------------------------------- automatic retries
+
+
+async def test_temporary_error_is_retried_and_resumes(env):
+    data = payload_of(200_000)
+    bot = FakeXdccBot(env.server, "Bot", payload=data, drop_after=50_000, support_resume=True)
+    m = await env.manager(retry_delays=(0.2, 0.2, 0.2))
+    item = m.add(pack_for("Bot", data))
+    await env.wait_for(lambda: item.state == State.WAITING and item.error)
+    assert item.error == "nuovo tentativo tra 1 s (1/3): trasferimento interrotto"
+    await env.wait_state(item, State.DONE)
+    assert bot.requests == [1, 1]
+    assert (env.dl / "file.bin").read_bytes() == data
+    assert item.error == ""
+
+
+async def test_retries_give_up_after_the_last_attempt(env):
+    env.server.channel_nicks[CHAN] = ["Muto"]
+    m = await env.manager(offer_timeout=0.2, retry_delays=(0.05, 0.05))
+    item = m.add(pack_for("Muto", b"abc"))
+    await env.wait_for(lambda: item.state == State.ERROR, timeout=5)
+    assert item.error == "il bot non ha risposto"
+    assert env.server.received.count("PRIVMSG Muto :xdcc send #1") == 3
+    m.resume(item.id)                                  # manual retry: a fresh counter
+    await env.wait_for(lambda: env.server.received.count("PRIVMSG Muto :xdcc send #1") == 5, timeout=5)
+
+
+async def test_permanent_error_is_not_retried(env):
+    bot = FakeXdccBot(env.server, "Bot", packs={})
+    m = await env.manager(retry_delays=(0.05, 0.05, 0.05))
+    item = m.add(pack_for("Bot", b"x" * 10, number=7))
+    await env.wait_state(item, State.ERROR)
+    await asyncio.sleep(0.3)
+    assert item.state == State.ERROR and bot.requests == [7]
+
+
+async def test_stop_cancels_a_pending_retry(env):
+    data = payload_of(100_000)
+    bot = FakeXdccBot(env.server, "Bot", payload=data, drop_after=20_000)
+    m = await env.manager(retry_delays=(0.3,))
+    item = m.add(pack_for("Bot", data))
+    await env.wait_for(lambda: item.state == State.WAITING and item.error)
+    m.stop(item.id)
+    assert item.state == State.STOPPED and item.error == ""
+    await asyncio.sleep(0.5)
+    assert item.state == State.STOPPED and bot.requests == [1]
+
+
+# ---------------------------------------------------------------- folders and offers
+
+
+async def test_download_dir_change_keeps_resume_in_old_folder(env):
+    data = payload_of(200_000)
+    FakeXdccBot(env.server, "Bot", payload=data, drop_after=50_000, support_resume=True)
+    m = await env.manager()
+    item = m.add(pack_for("Bot", data))
+    await env.wait_state(item, State.ERROR)
+    env.settings.download_dir = str(env.tmp / "nuova")
+    m.resume(item.id)
+    await env.wait_state(item, State.DONE)
+    assert any("DCC RESUME file.bin" in line and " 50000" in line for line in env.server.received)
+    assert (env.dl / "file.bin").read_bytes() == data
+    assert item.final_file == str(env.dl / "file.bin")
+    assert not (env.tmp / "nuova" / "file.bin").exists()
+
+
+async def test_zero_size_offer_is_rejected(env):
+    from fakes import LOCALHOST_INT
+    from xdccmule.core.irc.protocol import ctcp
+    env.server.channel_nicks[CHAN] = ["Bot"]
+    env.dl.mkdir(parents=True)
+    part = env.dl / "file.bin.part"
+    part.write_bytes(b"y" * 5000)
+    m = await env.manager()
+    item = m.add(pack_for("Bot", b"z" * 9000))
+    await env.wait_state(item, State.REQUESTED)
+    await env.server.bot_say("Bot", "PRIVMSG", "tester", ctcp(f"DCC SEND file.bin {LOCALHOST_INT} 4000 0"))
+    await env.wait_state(item, State.ERROR)
+    assert item.error == "offerta non valida (dimensione 0)"
+    assert part.read_bytes() == b"y" * 5000
+    assert not (env.dl / "file.bin").exists()
+
+
+async def test_restart_without_autostart_clears_error(env):
+    env.settings.autostart_queue = False
+    item = DownloadItem(id="x1", pack=pack_for("Bot", b"abc"), state=State.ERROR, total=3,
+                        error="trasferimento interrotto")
+    env.queue_path.write_text(json.dumps({"version": 1, "items": [
+        {**dataclasses.asdict(item), "state": item.state.value}]}), encoding="utf-8")
+    m = await env.manager()
+    [loaded] = m.items()
+    assert loaded.state == State.STOPPED and loaded.error == ""
