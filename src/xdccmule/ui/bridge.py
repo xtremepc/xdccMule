@@ -1,0 +1,85 @@
+"""Bridge from the asyncio engine to Qt signals. Sole owner of the engine objects."""
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Signal
+
+from xdccmule.core.archive import ArchiveStore
+from xdccmule.core.downloads import DownloadManager
+from xdccmule.core.netpool import NetworkPool
+from xdccmule.core.search import search_all
+from xdccmule.core.settings import Settings, load_settings, save_settings
+
+
+def describe_event(network: str, kind: str, data: dict) -> str | None:
+    """Readable Italian log line for server/bot texts; None for other events."""
+    text = data.get("text") if isinstance(data, dict) else None
+    if not text:
+        return None
+    who = data.get("bot") or ""
+    prefix = f"{network}" + (f"/{who}" if who else "")
+    return f"[Rete] {prefix}: {text}"
+
+
+class EngineBridge(QObject):
+    packs_found = Signal(list)
+    list_outcome = Signal(object)
+    search_finished = Signal()
+    item_changed = Signal(object)
+    log = Signal(str)
+
+    def __init__(self, data_dir: Path, default_download_dir: Path, parent=None) -> None:
+        super().__init__(parent)
+        data_dir = Path(data_dir)
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self.settings_path = data_dir / "settings.json"
+        self.archive = ArchiveStore(data_dir / "archive.json")
+        self.settings: Settings = load_settings(self.settings_path, default_download_dir)
+        self.pool = NetworkPool(lambda: self.settings.nick, self._on_net_event)
+        self.manager = DownloadManager(
+            self.archive, self.settings, data_dir / "queue.json", self.pool,
+            self.item_changed.emit, self.log.emit)
+        self._search_task: asyncio.Future | None = None
+
+    def _on_net_event(self, network: str, kind: str, data: dict) -> None:
+        line = describe_event(network, kind, data)
+        if line:
+            self.log.emit(line)
+
+    async def start(self) -> None:
+        await self.manager.start()
+
+    async def stop(self) -> None:
+        self.cancel_search()
+        await self.manager.shutdown()
+        await self.pool.close_all()
+
+    def save_settings(self) -> None:
+        save_settings(self.settings_path, self.settings)
+
+    def start_search(self, query: str) -> None:
+        self.cancel_search()
+        self._search_task = asyncio.ensure_future(self._search(query))
+
+    def cancel_search(self) -> None:
+        task, self._search_task = self._search_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _search(self, query: str) -> None:
+        task = asyncio.current_task()
+        try:
+            targets = self.archive.enabled_channels()
+            await search_all(targets, query, self.settings.search_timeout,
+                             self.packs_found.emit, self.list_outcome.emit)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.log.emit(f"[Ricerca] errore: {exc}")
+        finally:
+            # a cancelled/superseded search has already been detached: no signal
+            if self._search_task is task:
+                self._search_task = None
+                self.search_finished.emit()

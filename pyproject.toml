@@ -13,6 +13,9 @@ dependencies = ["PySide6", "qasync", "httpx"]
 [project.optional-dependencies]
 dev = ["pytest", "pytest-asyncio", "pytest-qt", "pyinstaller"]
 
+[project.scripts]
+xdccmule = "xdccmule.__main__:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
