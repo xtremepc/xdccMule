@@ -21,6 +21,7 @@ log = logging.getLogger(__name__)
 VERSION_REPLY = "xdccMule 1.0"
 NICKSERV_TIMEOUT = 10.0
 MAX_NICK_RETRIES = 5
+HAPPY_EYEBALLS_DELAY = 0.25     # seconds before also trying the next address of the server
 JOIN_ERRORS = {"403", "405", "471", "473", "474", "475", "477", "520"}
 _NICK_PREFIXES = "~&@%+"
 
@@ -104,9 +105,12 @@ class IrcConnection:
             async with asyncio.timeout(timeout):
                 ctx = ssl_context() if net.ssl else None
                 try:
+                    # IRC names often resolve to several servers, some of them dead:
+                    # race the addresses instead of waiting out each one in turn.
                     self._reader, self._writer = await asyncio.open_connection(
                         net.server, net.port, ssl=ctx,
-                        server_hostname=net.server if ctx else None)
+                        server_hostname=net.server if ctx else None,
+                        happy_eyeballs_delay=HAPPY_EYEBALLS_DELAY)
                 except OSError as e:
                     raise IrcError(f"Impossibile connettersi a {net.server}:{net.port} ({e.strerror or e})",
                                    temporary=True) from e

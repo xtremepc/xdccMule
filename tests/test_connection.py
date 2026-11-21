@@ -439,3 +439,23 @@ async def test_fake_dcc_sender_offset_and_close():
     await s.wait_done()
     assert s.sent == 6
     s.close()
+
+
+async def test_connect_tries_other_addresses_in_parallel(fake_server, monkeypatch):
+    """A server name with a dead address among its records must not stall the connection:
+    open_connection is asked to race the addresses (happy eyeballs)."""
+    seen = {}
+    real = asyncio.open_connection
+
+    async def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(connection_mod.asyncio, "open_connection", spy)
+    c = IrcConnection(net_for(fake_server), "mule", lambda *a: None)
+    await c.connect()
+    try:
+        assert seen.get("happy_eyeballs_delay") is not None
+        assert 0 < seen["happy_eyeballs_delay"] <= 0.5
+    finally:
+        await c.close()
