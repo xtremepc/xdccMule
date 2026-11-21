@@ -301,3 +301,13 @@ def test_settings_open_folder_creates_and_opens(qtbot, tmp_path, monkeypatch):
     dlg.folder.setText(str(target))
     dlg.open_btn.click()
     assert target.is_dir() and opened == [str(target)]
+
+
+def test_dialog_buttons_are_italian(qtbot, tmp_path):
+    from PySide6.QtWidgets import QDialogButtonBox
+    b = make_bridge(tmp_path)
+    for dlg in (SettingsDialog(b), ArchiveDialog(b)):
+        qtbot.addWidget(dlg)
+        box = dlg.findChild(QDialogButtonBox)
+        assert box.button(QDialogButtonBox.Cancel).text() == "Annulla"
+        assert box.button(QDialogButtonBox.Ok).text() == "OK"

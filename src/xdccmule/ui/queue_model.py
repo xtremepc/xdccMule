@@ -138,7 +138,7 @@ class ProgressDelegate(QStyledItemDelegate):
                        round(contents.width() * opt.progress / 100), opt.rect.height())
         empty = QRect(filled.right() + 1, opt.rect.top(),
                       opt.rect.right() - filled.right(), opt.rect.height())
-        pal = QApplication.palette()
+        pal = option.palette
         for clip, role in ((filled, QPalette.HighlightedText), (empty, QPalette.Text)):
             painter.save()
             painter.setClipRect(clip)

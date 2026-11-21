@@ -34,6 +34,8 @@ class _Form(QDialog):
         self.error = QLabel("")
         self.error.setStyleSheet("color: #c0392b")
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("OK")
+        buttons.button(QDialogButtonBox.Cancel).setText("Annulla")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         lay = QVBoxLayout(self)
@@ -167,6 +169,8 @@ class ArchiveDialog(QDialog):
         bar2.addWidget(self.deactivate_btn)
         bar2.addStretch(1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("OK")
+        buttons.button(QDialogButtonBox.Cancel).setText("Annulla")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         lay = QVBoxLayout(self)
@@ -326,7 +330,10 @@ class ArchiveDialog(QDialog):
         try:
             self.bridge.archive.save(self.networks)
         except OSError as e:
-            QMessageBox.warning(self, "Archivio", f"Impossibile salvare l'archivio: {e}")
+            box = QMessageBox(QMessageBox.Warning, "Archivio",
+                              f"Impossibile salvare l'archivio: {e}", QMessageBox.NoButton, self)
+            box.addButton("OK", QMessageBox.AcceptRole)
+            box.exec()
             return
         super().accept()
 

@@ -6,7 +6,8 @@ import sys
 from pathlib import Path
 
 import qasync
-from PySide6.QtCore import QCoreApplication, QEvent, QStandardPaths
+from PySide6.QtCore import (QCoreApplication, QEvent, QLibraryInfo, QLocale, QStandardPaths,
+                            QTranslator)
 from PySide6.QtWidgets import QApplication
 
 from xdccmule.ui.bridge import EngineBridge
@@ -45,6 +46,10 @@ async def run(bridge: EngineBridge, on_shown=None) -> None:
 
 def main() -> None:
     app = QApplication(sys.argv)
+    translator = QTranslator()      # Qt's own Italian texts (the dialogs also set explicit labels)
+    if translator.load(QLocale("it"), "qtbase", "_",
+                       QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+        app.installTranslator(translator)
     app.setApplicationName("xdccMule")
     app.setOrganizationName("xdccMule")
     app.setQuitOnLastWindowClosed(False)    # we quit ourselves after the async shutdown
