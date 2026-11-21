@@ -50,6 +50,7 @@ class IrcConnection:
         self._registered = False
         self._closed = False
         self._disconnect_emitted = False
+        self._reader_shutting_down = False
         self._nick_retries = 0
         self._welcome: asyncio.Future | None = None
         self._nickserv_seen: asyncio.Event | None = None
@@ -99,10 +100,15 @@ class IrcConnection:
         except IrcError:
             await self._shutdown("Connessione fallita")
             raise
+        except asyncio.CancelledError:
+            await self._shutdown("Annullato")
+            raise
         if net.nickserv_password:
             await self._send(f"PRIVMSG NickServ :IDENTIFY {_clean(net.nickserv_password)}")
-            with contextlib.suppress(TimeoutError):
+            try:
                 await asyncio.wait_for(self._nickserv_seen.wait(), self._nickserv_timeout)
+            except TimeoutError:
+                self._emit("server_text", {"text": "Identificazione NickServ non confermata"})
 
     async def join(self, channel: str, timeout: float = 20) -> set[str]:
         self._require_connected()
@@ -158,8 +164,12 @@ class IrcConnection:
 
     async def _shutdown(self, reason: str) -> None:
         """Idempotent teardown; fires ``disconnected`` once if we were registered."""
-        was_closed = self._closed
         self._closed = True
+        # Claim the event before any await: a concurrent close() may cancel
+        # the read task while it is still tearing down.
+        if self._registered and not self._disconnect_emitted:
+            self._disconnect_emitted = True
+            self._emit("disconnected", {"reason": reason})
         err = IrcError(f"Connessione chiusa ({reason})")
         if self._welcome is not None and not self._welcome.done():
             self._welcome.set_exception(err)
@@ -170,17 +180,18 @@ class IrcConnection:
                 fut.exception()
         self._joining.clear()
         task, current = self._read_task, asyncio.current_task()
-        if task is not None and task is not current and not task.done():
-            task.cancel()
+        if task is current:
+            self._reader_shutting_down = True
+        elif task is not None and not task.done():
+            if not self._reader_shutting_down:
+                task.cancel()      # never cancel it mid-teardown: let it finish
             with contextlib.suppress(BaseException):
                 await task
         if self._writer is not None:
             self._writer.close()
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(self._writer.wait_closed(), 1)
-        if not was_closed and self._registered and not self._disconnect_emitted:
-            self._disconnect_emitted = True
-            self._emit("disconnected", {"reason": reason})
+                # shield: the close waiter future is shared by every wait_closed()
+                await asyncio.wait_for(asyncio.shield(self._writer.wait_closed()), 1)
 
     async def _read_loop(self) -> None:
         reason = "Connessione chiusa dal server"

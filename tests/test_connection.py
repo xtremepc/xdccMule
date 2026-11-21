@@ -226,11 +226,12 @@ async def test_nickserv_without_reply_returns_after_timeout(fake_server, client)
     fake_server.nickserv_reply = False
     net = net_for(fake_server)
     net.nickserv_password = "segreta"
-    c, _ = client(net=net, nickserv_timeout=0.2)
+    c, events = client(net=net, nickserv_timeout=0.2)
     loop = asyncio.get_running_loop()
     t0 = loop.time()
     await c.connect(timeout=1)
     assert c.connected and 0.15 <= loop.time() - t0 < 1
+    assert any(d["text"] == "Identificazione NickServ non confermata" for d in events.of("server_text"))
 
 
 async def test_disconnect_event(fake_server, client):
@@ -242,6 +243,40 @@ async def test_disconnect_event(fake_server, client):
     assert not c.connected
     await c.close()
     assert len(events.of("disconnected")) == 1
+
+
+async def test_close_racing_server_drop_fires_disconnected_once(fake_server, client):
+    c, events = client()
+    await c.connect(timeout=1)
+    real_wait_closed = c._writer.wait_closed
+
+    async def slow_wait_closed():
+        await asyncio.sleep(0.2)
+        await real_wait_closed()
+
+    c._writer.wait_closed = slow_wait_closed      # widen the read task's teardown window
+    fake_server.stop()
+    async with asyncio.timeout(1):
+        while c.connected:
+            await asyncio.sleep(0.005)
+    assert not c._read_task.done()                # read task is inside _shutdown
+    await c.close()
+    assert len(events.of("disconnected")) == 1
+
+
+async def test_cancelled_connect_tears_down(fake_server, client):
+    fake_server.silent = True
+    c, events = client()
+    task = asyncio.create_task(c.connect(timeout=5))
+    assert await fake_server.wait_received(lambda l: l.startswith("NICK"))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not c.connected and c._read_task.done()
+    async with asyncio.timeout(1):
+        while fake_server._clients:
+            await asyncio.sleep(0.005)
+    assert events.of("disconnected") == []
 
 
 async def test_close_fires_disconnected_once(fake_server, client):
