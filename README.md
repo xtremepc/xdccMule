@@ -24,6 +24,11 @@ aggiunge man mano (fino al numero scelto in Impostazioni → Download, da 1 a 5)
   ripresa (RESUME) non possono servire un pezzo a metà file e vengono saltati; molti bot limitano
   i trasferimenti per utente, quindi una fonte può restare in attesa; conviene preferire gruppi
   diversi (reti o canali diversi) per aggirare i limiti.
+- Unione dei pezzi: i pezzi vengono accodati al file `.part` stesso, in sottofondo (la finestra
+  resta utilizzabile) e senza bisogno di spazio libero per una seconda copia del file.
+- La tua coda viene prima: un bot da cui hai messo in coda un download non viene usato come fonte
+  aggiuntiva; se lo stava già usando, lo lascia subito e il suo pezzo passa alle altre fonti.
+- I file sotto i 16 MB non vengono divisi: per loro le altre fonti non vengono nemmeno cercate.
 - Per spegnerla: Impostazioni → Download → togli la spunta a "Scarica da più fonti" (oppure
   imposta "Fonti per download" a 1). I download già divisi in pezzi si completano comunque.
 
@@ -110,9 +115,15 @@ del tuo Paese.
 
 ## Prove eseguite
 
-Data: 21/11/2026, macOS Apple Silicon.
+Data: 22/11/2026, macOS Apple Silicon, versione 1.2.0.
 
-- Suite di test automatici della 1.1: tutti verdi (`pytest -q -W error`).
+- Suite di test automatici: 362 test, tutti verdi (`pytest -q -W error`), eseguita tre volte di
+  fila con esito sempre verde dopo la correzione di una connessione che, annullata nel momento
+  sbagliato, lasciava un socket aperto (prima la suite completa poteva fallire per questo).
+- Download da più fonti: provato **solo con bot simulati** nei test automatici (server IRC e bot
+  XDCC finti in locale: divisione in pezzi, controllo delle sovrapposizioni, fonti con contenuti
+  diversi, ripresa dopo il riavvio, unione). **Non è stato provato con bot reali**: va verificato
+  a mano (vedi sotto).
 - Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.2.0-arm64.dmg`.
 - Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
   traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
@@ -126,6 +137,8 @@ Data: 21/11/2026, macOS Apple Silicon.
   abbiamo scaricato contenuti di terzi.
 
 **Da verificare a mano:**
+- Download da più fonti con bot reali: scegli un file grande offerto da almeno due bot di gruppi
+  diversi, controlla in "Dettagli fonti…" che le fonti si aggiungano e che il file finito si apra.
 - Interrompi un download chiudendo l'app, riaprila e controlla che riprenda dal punto raggiunto;
   verifica che il pulsante "Apri" accanto alla cartella funzioni.
 - Aggiornando dalla 1.0: chiudi prima la 1.0 con Esci e aspetta che sia uscita, poi apri la 1.1.
