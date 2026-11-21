@@ -7,7 +7,6 @@ import ipaddress
 import json
 import logging
 import math
-import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field, fields
@@ -25,6 +24,8 @@ from xdccmule.core.irc.protocol import (
     DccOffer, format_dcc_resume, format_dcc_send_reply, safe_filename,
 )
 from xdccmule.core.models import Network
+from xdccmule.core.names import SEPARATORS as _SEPARATORS
+from xdccmule.core.names import norm_name  # noqa: F401  (re-exported)
 from xdccmule.core.netpool import NetworkPool
 from xdccmule.core.ratelimit import RateLimiter
 from xdccmule.core.search import Pack
@@ -110,14 +111,6 @@ def _ip_int(ip: str) -> int:
     if not isinstance(addr, ipaddress.IPv4Address):
         raise _Fail("indirizzo locale non IPv4: trasferimento passivo impossibile")
     return int(addr)
-
-
-_SEPARATORS = re.compile(r"[\s._\-]+")
-
-
-def norm_name(name: str) -> str:
-    """Compare file names loosely: lists truncate and swap spaces, dots, _ and -."""
-    return _SEPARATORS.sub(" ", safe_filename(name).casefold()).strip()
 
 
 def _size(path: Path) -> int:

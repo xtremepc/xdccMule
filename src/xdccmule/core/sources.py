@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Callable
 
-from .downloads import norm_name
+from .names import norm_name
 from .search import Pack, search_all
 
 _WORD_RE = re.compile(r"[^\W_]+")
