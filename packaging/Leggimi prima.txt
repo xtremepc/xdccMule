@@ -1,0 +1,19 @@
+xdccMule 1.0.0 per macOS (Apple Silicon)
+=========================================
+
+INSTALLAZIONE
+1. Trascina xdccMule nella cartella Applicazioni.
+
+PRIMO AVVIO (l'app non e' firmata)
+macOS blocca le app non firmate la prima volta. Per aprirla:
+1. Prova ad aprire xdccMule: comparira' un avviso e l'app non partira'.
+2. Apri Impostazioni di Sistema -> Privacy e sicurezza.
+3. In fondo alla pagina trovi "xdccMule e' stato bloccato": premi "Apri comunque".
+4. Conferma con la tua password o con Touch ID e premi "Apri".
+Serve una volta sola: dai prossimi avvii l'app si apre normalmente.
+
+RESPONSABILITA' SUI CONTENUTI SCARICATI
+xdccMule e' solo un client: non ospita ne' distribuisce alcun file. Cio' che scarichi
+dalle reti IRC e' sotto la tua esclusiva responsabilita': verifica di avere il diritto
+di scaricare e usare ogni contenuto, nel rispetto del diritto d'autore e delle leggi
+del tuo Paese. Gli autori del programma non rispondono dell'uso che ne fai.
