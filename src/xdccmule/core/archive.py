@@ -84,6 +84,26 @@ def _network_from_dict(d: dict) -> Network:
     )
 
 
+def merge_networks(networks: list[Network], incoming: list[Network]) -> int:
+    """Merge ``incoming`` into ``networks`` in place by name; returns channels added."""
+    by_name = {n.name.lower(): n for n in networks}
+    added = 0
+    for inc in incoming:
+        net = by_name.get(inc.name.lower())
+        if net is None:
+            networks.append(inc)
+            by_name[inc.name.lower()] = inc
+            added += len(inc.channels)
+            continue
+        known = {c.name.lower() for c in net.channels}
+        for ch in inc.channels:
+            if ch.name.lower() not in known:
+                net.channels.append(ch)
+                known.add(ch.name.lower())
+                added += 1
+    return added
+
+
 class ArchiveStore:
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -106,21 +126,7 @@ class ArchiveStore:
     def import_db(self, text: str) -> int:
         """Merge a DataBase.db text by name; returns the number of channels added."""
         networks = self.load()
-        by_name = {n.name.lower(): n for n in networks}
-        added = 0
-        for inc in parse_database_db(text):
-            net = by_name.get(inc.name.lower())
-            if net is None:
-                networks.append(inc)
-                by_name[inc.name.lower()] = inc
-                added += len(inc.channels)
-                continue
-            known = {c.name.lower() for c in net.channels}
-            for ch in inc.channels:
-                if ch.name.lower() not in known:
-                    net.channels.append(ch)
-                    known.add(ch.name.lower())
-                    added += 1
+        added = merge_networks(networks, parse_database_db(text))
         self.save(networks)
         return added
 

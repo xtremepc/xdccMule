@@ -150,12 +150,21 @@ class MainWindow(QMainWindow):
             act = QAction(name, self)
             if name == "Registro…":
                 act.triggered.connect(self._show_log)
+            elif name == "Archivio…":
+                act.triggered.connect(self._show_archive)
             else:
-                act.setEnabled(False)
-                act.setToolTip("Disponibile a breve")
+                act.triggered.connect(self._show_settings)
             tools.addAction(act)
             self.tool_actions[name] = act
         tools.setToolTipsVisible(True)
+
+    def _show_archive(self) -> None:
+        from xdccmule.ui.archive_dialog import ArchiveDialog
+        ArchiveDialog(self.bridge, self).exec()
+
+    def _show_settings(self) -> None:
+        from xdccmule.ui.settings_dialog import SettingsDialog
+        SettingsDialog(self.bridge, self).exec()
 
     def _show_log(self) -> None:
         self.log_window.show()

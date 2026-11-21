@@ -1,0 +1,156 @@
+import asyncio
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QFileDialog
+
+from xdccmule.core.models import Channel, Network
+from xdccmule.ui.archive_dialog import ArchiveDialog, ChannelForm, NetworkForm
+from xdccmule.ui.bridge import EngineBridge
+from xdccmule.ui.settings_dialog import SettingsDialog
+
+SAMPLE = """[Irc-Files]
+0=Irc-Files*irc.irc-files.org*http://x.org
+1=#Serie-TV*http://a/s.php*1 Serie Tv*public
+1=#Nuovo*http://a/n.php*1 Mix*public
+"""
+
+
+def make_bridge(tmp_path):
+    b = EngineBridge(tmp_path / "d", tmp_path / "dl", search_fn=None)
+    b.archive.save([
+        Network("Rete", "irc.r.org", channels=[
+            Channel("#a", "http://a/", "Film", False),
+            Channel("#b", "http://b/", "Film", False)]),
+        Network("Altra", "irc.o.org", channels=[Channel("#c", "http://c/", "Mix", True)]),
+    ])
+    return b
+
+
+def channel_items(dlg):
+    out = []
+    for i in range(dlg.tree.topLevelItemCount()):
+        net = dlg.tree.topLevelItem(i)
+        out += [net.child(j) for j in range(net.childCount())]
+    return out
+
+
+def test_toggle_channel_saved(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    dlg = ArchiveDialog(b); qtbot.addWidget(dlg)
+    assert [dlg.tree.headerItem().text(i) for i in range(5)] == [
+        "Nome", "Lista web", "Categoria", "Riservato", "Ultima verifica"]
+    channel_items(dlg)[0].setCheckState(0, Qt.Unchecked)
+    dlg.accept()
+    nets = b.archive.load()
+    assert nets[0].channels[0].enabled is False and nets[0].channels[1].enabled is True
+
+
+def test_cancel_discards(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    dlg = ArchiveDialog(b); qtbot.addWidget(dlg)
+    channel_items(dlg)[0].setCheckState(0, Qt.Unchecked)
+    dlg.reject()
+    assert b.archive.load()[0].channels[0].enabled is True
+
+
+async def test_verify_marks_without_disabling(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+
+    async def fake(channel, timeout, client=None):
+        return channel.name != "#b"
+    dlg = ArchiveDialog(b, check_fn=fake); qtbot.addWidget(dlg)
+    dlg.verify_btn.click()
+    assert not dlg.verify_btn.isEnabled()
+    for _ in range(100):
+        if dlg.verify_btn.isEnabled():
+            break
+        await asyncio.sleep(0.01)
+    assert dlg.verify_btn.isEnabled()
+    a, bb, c = dlg.networks[0].channels + dlg.networks[1].channels
+    assert (a.last_ok, bb.last_ok, c.last_ok) == (True, False, True)
+    assert a.enabled and bb.enabled and c.enabled
+    assert channel_items(dlg)[0].text(4).endswith("✓")
+    assert channel_items(dlg)[1].text(4).endswith("✗")
+    dlg.deactivate_btn.click()
+    assert [x.enabled for x in (a, bb, c)] == [True, False, True]
+
+
+async def test_close_cancels_verification(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    started = []
+
+    async def slow(channel, timeout, client=None):
+        started.append(1)
+        await asyncio.sleep(10)
+        return True
+    dlg = ArchiveDialog(b, check_fn=slow); qtbot.addWidget(dlg)
+    dlg.verify_btn.click()
+    await asyncio.sleep(0.05)
+    task = dlg._verify_task
+    dlg.reject()
+    await asyncio.sleep(0.05)
+    assert task.cancelled() and started
+
+
+def test_import_db(qtbot, tmp_path, monkeypatch):
+    b = make_bridge(tmp_path)
+    f = tmp_path / "DataBase.db"; f.write_bytes(SAMPLE.encode("latin-1"))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(f), ""))
+    dlg = ArchiveDialog(b); qtbot.addWidget(dlg)
+    dlg.import_db()
+    names = [c.text(0) for c in channel_items(dlg)]
+    assert "#Nuovo" in names and "#Serie-TV" in names
+    assert "Aggiunti 2 canali" in dlg.status.text()
+    assert b.archive.load()[0].name == "Rete" and len(b.archive.load()) == 2   # not saved until OK
+
+
+def test_network_form_validation(qtbot):
+    f = NetworkForm(); qtbot.addWidget(f)
+    f.name.setText("X"); f.accept()
+    assert f.error.text() and f.result() == 0       # server missing: stays open
+    f.server.setText("irc.x.org"); f.port.setValue(6697); f.ssl.setChecked(True)
+    f.accept()
+    n = f.network()
+    assert (n.name, n.server, n.port, n.ssl) == ("X", "irc.x.org", 6697, True)
+    from PySide6.QtWidgets import QLineEdit
+    assert f.password.echoMode() == QLineEdit.Password
+    assert f.port.minimum() == 1 and f.port.maximum() == 65535
+
+
+def test_channel_form_validation(qtbot):
+    f = ChannelForm(); qtbot.addWidget(f)
+    f.name.setText("Film"); f.url.setText("http://x/"); f.accept()
+    assert f.error.text() and f.result() == 0
+    f.name.setText("#Film"); f.url.setText("ftp://x"); f.accept()
+    assert f.error.text() and f.result() == 0
+    f.url.setText("https://x/"); f.accept()
+    assert f.error.text() == "" and f.result() == 1
+    assert f.channel().name == "#Film"
+
+
+def test_settings_validation(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    dlg = SettingsDialog(b); qtbot.addWidget(dlg)
+    assert (dlg.parallel.minimum(), dlg.parallel.maximum()) == (1, 10)
+    assert (dlg.timeout.minimum(), dlg.timeout.maximum()) == (2, 30)
+    old = b.settings.nick
+    dlg.nick.setText(""); dlg.accept()
+    assert dlg.result() == 0 and dlg.error.text() and b.settings.nick == old
+    dlg.nick.setText("two words"); dlg.accept()
+    assert dlg.result() == 0 and b.settings.nick == old
+
+
+def test_settings_save(qtbot, tmp_path):
+    b = make_bridge(tmp_path)
+    calls = []
+    b.manager.schedule = lambda: calls.append(1)
+    dlg = SettingsDialog(b); qtbot.addWidget(dlg)
+    target = tmp_path / "nuova" / "cartella"
+    dlg.folder.setText(str(target)); dlg.nick.setText("pippo")
+    dlg.parallel.setValue(5); dlg.timeout.setValue(9); dlg.autostart.setChecked(False)
+    dlg.accept()
+    assert dlg.result() == 1 and target.is_dir() and calls
+    s = b.settings
+    assert (s.download_dir, s.nick, s.max_parallel, s.search_timeout, s.autostart_queue) == (
+        str(target), "pippo", 5, 9, False)
+    assert '"nick": "pippo"' in b.settings_path.read_text()
