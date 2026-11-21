@@ -70,7 +70,15 @@ class ResultsModel(QAbstractTableModel):
             return
         self._sort = (column, order)
         self.layoutAboutToBeChanged.emit()
-        self._packs.sort(key=self._KEYS[column], reverse=order == Qt.DescendingOrder)
+        old = self._packs
+        order_idx = sorted(range(len(old)), key=lambda i: self._KEYS[column](old[i]),
+                           reverse=order == Qt.DescendingOrder)
+        new_row = [0] * len(old)
+        for new_pos, old_pos in enumerate(order_idx):
+            new_row[old_pos] = new_pos
+        self._packs = [old[i] for i in order_idx]
+        for idx in self.persistentIndexList():      # selection follows its pack
+            self.changePersistentIndex(idx, self.index(new_row[idx.row()], idx.column()))
         self.layoutChanged.emit()
 
     def clear(self) -> None:

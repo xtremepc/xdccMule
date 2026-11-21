@@ -161,3 +161,18 @@ def test_large_streaming_results_stay_fast_and_sorted(qtbot, window):
     f = window.proxy
     assert f.rowCount() == 40000
     assert f.index(0, 3).data() == "39999" and f.index(39999, 3).data() == "0"
+
+
+def test_selection_follows_pack_when_batch_sorts_ahead(qtbot, window):
+    window.results_view.horizontalHeader().setSortIndicator(3, Qt.AscendingOrder)
+    mine = pack(num=50, name="mine.mkv")
+    window.bridge.packs_found.emit([pack(num=40), mine, pack(num=60)])
+    view = window.results_view
+    view.selectRow(1)
+    assert window.proxy.mapToSource(view.currentIndex()).row() == 1
+    window.bridge.packs_found.emit([pack(num=1), pack(num=2), pack(num=3)])
+    rows = view.selectionModel().selectedRows()
+    assert len(rows) == 1
+    assert window.model.pack_at(window.proxy.mapToSource(rows[0]).row()) is mine
+    window.download_button.click()
+    assert window.bridge.manager.added == [mine]
