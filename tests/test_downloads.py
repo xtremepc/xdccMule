@@ -962,3 +962,16 @@ async def test_on_done_exception_does_not_break_manager(env):
     await env.wait_state(i1, State.DONE)
     i2 = m.add(pack_for("Due", d2, filename="b.bin"))
     await env.wait_state(i2, State.DONE)
+
+
+async def test_corrupt_segment_skips_only_that_item(env):
+    good = {"id": "ok", "pack": {**pack_for("Bot", b"x" * 1000).__dict__}, "state": "in attesa",
+            "total": 1000, "part_file": str(env.tmp / "a.part")}
+    bad = {"id": "ko", "pack": {**pack_for("Bot2", b"x" * 1000, filename="b.mkv").__dict__},
+           "state": "in attesa", "total": 1000, "part_file": str(env.tmp / "b.part"),
+           "segments": [{"index": 0, "start": 0, "end": "rotto"}]}
+    env.queue_path.write_text(json.dumps({"version": 1, "items": [bad, good]}), encoding="utf-8")
+    m = await env.manager(start=False)
+    m._load()
+    assert [i.id for i in m.items()] == ["ok"]
+    assert any("ignorato" in line for line in env.logs)

@@ -59,6 +59,18 @@ def source_label(it: DownloadItem, key: str) -> tuple[str, str, str]:
     return key, "", ""
 
 
+def failed_source_text(it: DownloadItem, entry: str) -> str:
+    """ "network/bot/#n: reason" → "bot su network (#n): reason" (as is when unreadable)."""
+    key, sep, reason = entry.partition(": ")
+    parts = key.rsplit("/", 2)
+    if not sep or len(parts) != 3 or not parts[2].startswith("#"):
+        return entry
+    bot, _, network = source_label(it, key)
+    if not network:                       # a source no longer listed: read the key
+        network, bot = parts[0], parts[1]
+    return f"{bot} su {network} ({parts[2]}): {reason}"
+
+
 def segment_line(it: DownloadItem, seg) -> str:
     bot, channel, network = source_label(it, seg.source) if seg.source else ("—", "", "")
     where = f"{bot} su {channel} ({network})" if channel else bot
@@ -82,7 +94,7 @@ def sources_text(it: DownloadItem) -> str:
     if not it.segments:
         return "1"
     n, a = sources_count(it)
-    return f"{n} ({a} attive)"
+    return f"{n} ({a} {'attiva' if a == 1 else 'attive'})"
 
 
 class QueueModel(QAbstractTableModel):

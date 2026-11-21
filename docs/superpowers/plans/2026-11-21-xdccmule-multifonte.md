@@ -18,7 +18,7 @@
 - Gruppo di una fonte: `(pack.network.casefold(), pack.bot.split("|")[0].casefold())`.
 - File dei pezzi: pezzo 0 = l'attuale `<nome>.part`; pezzo n ≥ 1 = `<nome>.part.<n>` nella stessa cartella.
 - Con `multi_source` spento, o senza altre fonti, il comportamento è identico alla v1.1.
-- Testi: errore fonte "contenuto diverso dalla fonte principale"; colonna "Fonti" `"{n} ({a} attive)"`; menu riga "Dettagli fonti…".
+- Testi: errore fonte "contenuto diverso dalla fonte principale"; colonna "Fonti" `"{n} ({a} attive)"` (al singolare "attiva" quando a = 1); menu riga "Dettagli fonti…".
 
 ## Review Focus
 1. Pezzi che si sovrappongono male o lasciano buchi dopo divisioni ripetute → il file finale deve avere esattamente `total` byte e contenuto identico all'originale (Task 1, Task 3).
@@ -76,7 +76,7 @@
 
 **Files:** Modify `ui/queue_model.py`, `ui/main_window.py`, `ui/settings_dialog.py`, `README.md`, `packaging/*` (versione 1.2.0), `pyproject.toml`; Create `ui/sources_dialog.py`; Tests `tests/test_ui_queue.py`, `tests/test_ui_dialogs.py`.
 
-- Coda: colonna "Fonti" dopo "Stato" con `"{n} ({a} attive)"` (n = fonti con almeno un pezzo assegnato o in uso, a = connessioni in ricezione); elementi a fonte singola mostrano "1"; tooltip della riga con una riga per pezzo `"{start}–{end} · {bot} su {canale} ({rete}) · {stato} · {velocità}"` (dimensioni con `format_size`).
+- Coda: colonna "Fonti" dopo "Stato" con `"{n} ({a} attive)"`, al singolare "attiva" quando a = 1 (n = fonti con almeno un pezzo assegnato o in uso, a = connessioni in ricezione); elementi a fonte singola mostrano "1"; tooltip della riga con una riga per pezzo `"{start}–{end} · {bot} su {canale} ({rete}) · {stato} · {velocità}"` (dimensioni con `format_size`).
 - Menu riga: "Dettagli fonti…" apre `SourcesDialog` (tabella pezzi con le stesse informazioni, si aggiorna su `item_changed`, pulsante "Chiudi").
 - Impostazioni → Download: casella "Scarica da più fonti" e "Fonti per download" 1–5 (disabilitato se la casella è spenta).
 - README: sezione "Download da più fonti" (come funziona, limiti, come spegnerlo). Versione 1.2.0 in pyproject/spec/build/Leggimi; `bash packaging/build_mac.sh` → `dist/xdccMule-1.2.0-arm64.dmg`. Non avviare l'app impacchettata.

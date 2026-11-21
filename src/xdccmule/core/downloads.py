@@ -275,7 +275,10 @@ class DownloadManager:
         """Multi-source helper of a run: when other sources can be searched (lists with
         an address) or the item already has pieces to finish."""
         targets = []
-        if self._settings.multi_source and self._settings.max_sources >= 2:
+        item = run.item
+        sizes = [n for n in (item.total, item.pack.size_bytes) if n > 0]
+        splittable = not any(n < 2 * self._min_split for n in sizes)
+        if self._settings.multi_source and self._settings.max_sources >= 2 and splittable:
             try:
                 targets = [(n, c) for n, c in self._archive.enabled_channels() if c.list_url]
             except (OSError, ValueError):
@@ -474,15 +477,15 @@ class DownloadManager:
                                    and isinstance(w[0], str) and isinstance(w[1], int)]
                 item.sources = [pack_of(d) for d in entry.get("sources") or []]
                 item.failed_sources = [f for f in item.failed_sources or [] if isinstance(f, str)]
-            except (KeyError, TypeError, ValueError, AttributeError) as e:
+                if not isinstance(item.dest_dir, str):
+                    item.dest_dir = ""
+                if item.state not in (State.DONE, State.STOPPED):
+                    item.state = State.WAITING if self._settings.autostart_queue else State.STOPPED
+                    item.speed, item.queue_position, item.error = 0, None, ""
+                    self._received_from_disk(item)    # a corrupt piece fails here
+            except (KeyError, TypeError, ValueError, AttributeError, OSError) as e:
                 self._log(f"elemento della coda ignorato ({e})")
                 continue
-            if not isinstance(item.dest_dir, str):
-                item.dest_dir = ""
-            if item.state not in (State.DONE, State.STOPPED):
-                item.state = State.WAITING if self._settings.autostart_queue else State.STOPPED
-                item.speed, item.queue_position, item.error = 0, None, ""
-                self._received_from_disk(item)
             self._items.append(item)
         for item in self._items:
             self._changed(item)

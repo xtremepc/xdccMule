@@ -35,7 +35,7 @@ stesso file su altri bot/canali e lo scarichi a pezzi da più fonti insieme, com
 - **Riavvio.** Pezzi, fonti e byte ricevuti sono salvati in `queue.json`; alla riapertura ogni
   pezzo riprende dal suo punto.
 - **Interfaccia.** Nella coda resta una riga per file con velocità totale e avanzamento totale;
-  nuova colonna "Fonti" ("3 (2 attive)"); il tooltip della riga e un comando "Dettagli fonti…"
+  nuova colonna "Fonti" ("3 (2 attive)", al singolare "2 (1 attiva)"); il tooltip della riga e un comando "Dettagli fonti…"
   nel menu della riga mostrano ogni pezzo: intervallo, fonte (bot, canale, rete), stato, velocità.
 - Il limite "Download contemporanei" conta i file, non le fonti. Il limite di velocità totale vale
   per tutte le connessioni insieme (già così).

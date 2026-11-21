@@ -426,6 +426,10 @@ class MainWindow(QMainWindow):
     def _remove(self, item, delete_partial: bool) -> None:
         self.bridge.manager.remove(item.id, delete_partial)
         self.queue_model.remove(item.id)
+        dlg = self._sources_dialogs.pop(item.id, None)
+        if dlg is not None:
+            dlg.close()
+            dlg.deleteLater()
         self._update_queue_title()
 
     def _folder_of(self, item) -> Path:

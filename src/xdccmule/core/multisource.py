@@ -23,7 +23,7 @@ from xdccmule.core.search import Pack
 from xdccmule.core.segments import (
     OVERLAP, Segment, join_in_place, overlap_matches, segment_path, split_for_new_source, stop_point,
 )
-from xdccmule.core.sources import find_sources, group_of, rank_sources
+from xdccmule.core.sources import find_sources, group_of, place_of, rank_sources
 
 if TYPE_CHECKING:
     from xdccmule.core.dcc import Progress
@@ -238,7 +238,8 @@ class MultiSource:
                       if source_key(p) not in self.dropped and source_key(p) not in self.workers
                       and source_key(p) != self.primary]
         used = {group_of(self.item.pack)} | {group_of(r.pack) for r in self.runs.values()}
-        for pack in rank_sources(self.item.pack, candidates, used):
+        places = {place_of(r.pack) for r in self.runs.values()}
+        for pack in rank_sources(self.item.pack, candidates, used, places):
             if active >= max(1, self.mgr._settings.max_sources) or not self._has_work():
                 return
             if self.mgr._bot_busy(pack):
@@ -271,6 +272,7 @@ class MultiSource:
                     raise _Fail(ERR_OTHER_SIZE)
                 seg = self._take(key)
                 if seg is None:
+                    self._decline(conn, srun.pack)
                     break
                 await self._serve(srun, conn, offer, seg, key)
         except asyncio.CancelledError:
@@ -328,6 +330,10 @@ class MultiSource:
             raise
         finally:
             run.req = None
+
+    def _decline(self, conn, pack: Pack) -> None:
+        """An offer arrived but there is no piece left for it: tell the bot to drop us."""
+        self.mgr._spawn(self.mgr._send_remove(conn, pack))
 
     def _source_failed(self, key: str, reason: str) -> None:
         self.dropped.add(key)
@@ -529,7 +535,9 @@ class MultiSource:
                         if offer.size != self.total:
                             raise _Fail(ERR_SIZE_CHANGED)
                         seg = self._take(self.primary)
-                        if seg is not None:
+                        if seg is None:
+                            self._decline(conn, run.pack)
+                        else:
                             try:
                                 await self._serve(run, conn, offer, seg, self.primary)
                             finally:

@@ -8,7 +8,9 @@ from PySide6.QtWidgets import (
 )
 
 from xdccmule.ui.formatting import format_size
-from xdccmule.ui.queue_model import SEGMENT_STATES, format_speed, source_label
+from xdccmule.ui.queue_model import (
+    SEGMENT_STATES, failed_source_text, format_speed, source_label,
+)
 
 HEADERS = ["Pezzo", "Da", "A", "Fonte", "Canale", "Rete", "Stato", "Velocità", "Ricevuto"]
 
@@ -25,8 +27,10 @@ class SourcesDialog(QDialog):
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.verticalHeader().setVisible(False)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(HEADERS.index("Fonte"), QHeaderView.Stretch)
+        header.setStretchLastSection(False)
         self.failed_label = QLabel("Fonti scartate")
         self.failed = QListWidget()
         self.failed.setMaximumHeight(90)
@@ -57,6 +61,6 @@ class SourcesDialog(QDialog):
                     cell.setData(Qt.TextAlignmentRole, int(Qt.AlignRight | Qt.AlignVCenter))
                 self.table.setItem(r, c, cell)
         self.failed.clear()
-        self.failed.addItems(list(it.failed_sources))
+        self.failed.addItems([failed_source_text(it, f) for f in it.failed_sources])
         self.failed_label.setVisible(bool(it.failed_sources))
         self.failed.setVisible(bool(it.failed_sources))

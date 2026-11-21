@@ -45,17 +45,24 @@ def matching_sources(pack: Pack, candidates: list[Pack]) -> list[Pack]:
     return result
 
 
-def rank_sources(pack: Pack, sources: list[Pack],
-                 used_groups: set[tuple[str, str]]) -> list[Pack]:
-    own_group = group_of(pack)
+def place_of(pack: Pack) -> tuple[str, str]:
+    return (pack.network.casefold(), pack.channel.casefold())
+
+
+def rank_sources(pack: Pack, sources: list[Pack], used_groups: set[tuple[str, str]],
+                 used_places: set[tuple[str, str]] = frozenset()) -> list[Pack]:
+    """New bot groups first; among them, those on a channel/network the primary and the
+    sources in use are not on (spread the load instead of leeching one channel)."""
+    own_group, own_place = group_of(pack), place_of(pack)
+    places = {own_place, *used_places}
 
     def tier(s: Pack) -> int:
         g = group_of(s)
         if g not in used_groups and g != own_group:
-            return 0
-        if (s.network, s.channel) != (pack.network, pack.channel):
-            return 1
-        return 2
+            return 0 if place_of(s) not in places else 1
+        if place_of(s) != own_place:
+            return 2
+        return 3
 
     return sorted(sources, key=tier)  # stable: original order within a tier
 

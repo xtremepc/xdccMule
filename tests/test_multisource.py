@@ -548,3 +548,36 @@ async def test_extra_source_gives_the_bot_back_when_the_user_queues_it(env):
     assert (env.dl / "altro.mkv").read_bytes() == altro
     assert item.failed_sources == []
     assert bot.requests[:2] == [1, 2]
+
+
+async def test_small_file_skips_source_search(env):
+    data = os.urandom(2 * SPLIT - 1)                 # too small to ever be split
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv")
+    extra = FakeXdccBot(env.server, "XX|Due", payload=data, filename="film.mkv", support_resume=True)
+    env.found = [pack_of("XX|Due", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=5)
+    assert env.searches == [] and extra.requests == []
+    assert (env.dl / "film.mkv").read_bytes() == data
+
+
+async def test_offer_without_a_piece_leaves_the_bot_queue(env, monkeypatch):
+    """The extra source got its offer but nothing is left to give it: xdcc remove."""
+    from xdccmule.core.multisource import MultiSource
+    real, refused = MultiSource._take, []
+
+    def take(self, key):
+        if key.startswith("Finta/XX|Due/") and not refused:
+            refused.append(key)
+            return None
+        return real(self, key)
+
+    monkeypatch.setattr(MultiSource, "_take", take)
+    data = os.urandom(2_000_000)
+    await _two_bots(env, data)
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    assert await env.server.wait_received("PRIVMSG XX|Due :xdcc remove #1", timeout=5)
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert refused and (env.dl / "film.mkv").read_bytes() == data

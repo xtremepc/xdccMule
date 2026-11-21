@@ -42,6 +42,18 @@ def test_rank_prefers_new_groups_then_other_networks():
     assert out == [other_net, new_same_net, used, same_group]
 
 
+def test_rank_new_groups_prefer_other_channels_and_networks():
+    """Anti-leech: among new groups, a place (network, channel) nobody uses yet comes first."""
+    p = P()
+    same_chan = P(bot="Nuovo|1")                          # channel of the primary
+    used_chan = P(net="N2", chan="#x", bot="Altro|1")     # channel of a source in use
+    other_chan = P(chan="#b", bot="Terzo|1")              # same network, other channel
+    other_net = P(net="N3", bot="Z|1")
+    out = rank_sources(p, [same_chan, used_chan, other_chan, other_net], {("n2", "u")},
+                       {("n2", "#x")})
+    assert out == [other_chan, other_net, same_chan, used_chan]
+
+
 async def test_find_sources_uses_search_fn():
     p = P()
     other = P(bot="Altro")

@@ -244,6 +244,10 @@ def test_sources_column_text(qtbot):
     assert m.headerData(6, Qt.Horizontal) == "Fonti"
     assert m.index(0, 6).data() == "1"
     assert m.index(1, 6).data() == "2 (2 attive)"
+    one = multi_item(id="u")
+    one.segments[2].state = "done"
+    m.upsert(one)
+    assert m.index(2, 6).data() == "2 (1 attiva)"
 
 
 def test_sources_tooltip_lists_segments(qtbot):
@@ -275,8 +279,30 @@ def test_sources_dialog_updates(qtbot):
         "Pezzo", "Da", "A", "Fonte", "Canale", "Rete", "Stato", "Velocità", "Ricevuto"]
     assert dlg.table.item(1, 3).text() == "Bot2"
     assert dlg.table.item(1, 6).text() == "in corso"
-    assert dlg.failed.count() == 1 and "bot assente" in dlg.failed.item(0).text()
+    assert dlg.failed.count() == 1
+    assert dlg.failed.item(0).text() == "Bot3 su Rete (#9): bot assente"
+    hdr = dlg.table.horizontalHeader()
+    from PySide6.QtWidgets import QHeaderView
+    assert hdr.sectionResizeMode(3) == QHeaderView.Stretch and not hdr.stretchLastSection()
     it.segments[1].state = "done"; it.segments[1].received = 5_000_000
     w.bridge.item_changed.emit(it)
     assert dlg.table.item(1, 6).text() == "completato"
     assert dlg.close_btn.text() == "Chiudi"
+
+
+def test_failed_source_text_uses_known_sources():
+    from xdccmule.ui.queue_model import failed_source_text
+    it = multi_item(id="m")
+    assert failed_source_text(it, "Rete/Bot2/#7: contenuto diverso") == \
+        "Bot2 su Rete (#7): contenuto diverso"
+    assert failed_source_text(it, "strano") == "strano"
+
+
+def test_removing_an_item_closes_its_sources_dialog(qtbot):
+    it = multi_item(id="m")
+    w = make_window(qtbot, [it])
+    dlg = w.show_sources(it)
+    assert dlg.isVisible()
+    w._remove(it, False)
+    assert not dlg.isVisible()
+    assert "m" not in w._sources_dialogs
