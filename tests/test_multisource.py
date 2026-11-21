@@ -1,0 +1,339 @@
+"""Multi-source downloads: pieces from several fake bots, checks, rebalancing, restart."""
+import asyncio
+import json
+import os
+
+import pytest
+
+from fakes import FakeXdccBot, net_for
+from test_downloads import Env
+from xdccmule.core.archive import ArchiveStore
+from xdccmule.core.downloads import ERR_NO_RESUME, State
+from xdccmule.core.models import Channel
+from xdccmule.core.multisource import ERR_MISMATCH, mismatch_victim, source_key
+from xdccmule.core.search import Pack
+from xdccmule.core.segments import Segment
+
+CHAN = "#chan"
+SPLIT = 128 * 1024                 # MIN_SPLIT for the tests (2 × SPLIT ≥ what can be split)
+SLOW = 0.004                       # seconds per 4 KB chunk: about 1 MB/s
+MS = dict(offer_timeout=2.0, accept_timeout=0.5, join_timeout=2.0, retry_delays=(),
+          min_split=SPLIT)
+
+
+def pack_of(bot: str, data: bytes, filename: str = "film.mkv", number: int = 1) -> Pack:
+    return Pack(network="Finta", channel=CHAN, category="", bot=bot, number=number,
+                size_text="2M", size_bytes=len(data), filename=filename, restricted=False)
+
+
+class MultiEnv(Env):
+    def __init__(self, server, tmp_path):
+        super().__init__(server, tmp_path)
+        net = net_for(server)
+        net.channels = [Channel(name=CHAN, list_url="http://liste.finte/", category="",
+                                restricted=False)]
+        self.archive = ArchiveStore(tmp_path / "archive.json")
+        self.archive.save([net])
+        self.found: list[Pack] = []
+        self.searches: list[str] = []
+
+    async def search(self, targets, query, timeout, on_packs, on_outcome):
+        self.searches.append(query)
+        on_packs(list(self.found))
+
+    async def manager(self, **kw):
+        opts = dict(MS, search_fn=self.search)
+        opts.update(kw)
+        return await super().manager(**opts)
+
+
+@pytest.fixture
+async def env(fake_server, tmp_path):
+    e = MultiEnv(fake_server, tmp_path)
+    yield e
+    await e.close()
+
+
+def parts_of(env) -> list[str]:
+    return sorted(p.name for p in env.dl.glob("*.part*"))
+
+
+async def test_two_sources_split_and_assemble(env):
+    data = os.urandom(2_000_000)
+    a = FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=SLOW)
+    b = FakeXdccBot(env.server, "XX|Due", payload=data, filename="film.mkv", chunk_delay=SLOW,
+                    support_resume=True)
+    env.found = [pack_of("XX|Due", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert a.senders[0].sent > 0 and b.senders[0].sent > 0
+    assert len(item.segments) >= 2
+    assert parts_of(env) == []                        # .part.1 joined and deleted
+    assert item.received == item.total == len(data)
+    assert [p.bot for p in item.sources] == ["WG|Uno", "XX|Due"]
+    assert any("DCC RESUME film.mkv" in line for line in env.server.received)
+    assert env.searches == ["film"]
+    saved = json.loads(env.queue_path.read_text(encoding="utf-8"))["items"][0]
+    assert saved["segments"] and saved["sources"][1]["bot"] == "XX|Due"
+
+
+async def test_three_sources_prefers_other_groups(env):
+    env.settings.max_sources = 3
+    data = os.urandom(3_000_000)
+    bots = {name: FakeXdccBot(env.server, name, payload=data, filename="film.mkv",
+                              chunk_delay=SLOW, support_resume=True)
+            for name in ("WG|Uno", "WG|Due", "XX|Tre", "YY|Quattro")}
+    env.found = [pack_of(n, data) for n in ("WG|Due", "XX|Tre", "YY|Quattro")]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert bots["WG|Due"].requests == []             # same group as the primary: not used
+    assert bots["XX|Tre"].requests and bots["YY|Quattro"].requests
+    assert parts_of(env) == []
+
+
+async def test_rebalance_when_source_finishes(env):
+    data = os.urandom(2_000_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=0.02)
+    fast = FakeXdccBot(env.server, "XX|Due", payload=data, filename="film.mkv",
+                       chunk_delay=0.0005, support_resume=True)
+    env.found = [pack_of("XX|Due", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert len(fast.requests) >= 2                   # took half of what the slow one had left
+    assert len(item.segments) >= 3
+    seg0 = next(s for s in item.segments if s.index == 0)
+    assert seg0.end < len(data) // 2                 # the slow primary's piece was split again
+
+
+async def test_source_with_different_content_is_dropped(env):
+    data = os.urandom(2_000_000)
+    other = os.urandom(len(data))
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=SLOW,
+                support_resume=True)
+    FakeXdccBot(env.server, "XX|Due", payload=other, filename="film.mkv", chunk_delay=SLOW,
+                support_resume=True)
+    env.found = [pack_of("XX|Due", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=15)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert item.failed_sources == [f"{source_key(pack_of('XX|Due', data))}: {ERR_MISMATCH}"]
+    assert parts_of(env) == []
+
+
+async def test_primary_never_dropped_on_mismatch(env):
+    """The primary sends other bytes than the extra source: the primary's file wins."""
+    data = os.urandom(2_000_000)
+    other = os.urandom(len(data))
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=SLOW,
+                support_resume=True)
+    FakeXdccBot(env.server, "XX|Due", payload=other, filename="film.mkv", chunk_delay=0.0005,
+                support_resume=True)
+    env.found = [pack_of("XX|Due", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=15)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert all("WG|Uno" not in f for f in item.failed_sources)
+    assert any("XX|Due" in f and ERR_MISMATCH in f for f in item.failed_sources)
+
+
+def test_mismatch_victim_spares_the_primary():
+    a = Segment(0, 0, 10, source="P")
+    b = Segment(1, 10, 20, source="X")
+    assert mismatch_victim(a, b, "P") is b
+    assert mismatch_victim(b, Segment(2, 20, 30, source="P"), "P") is b    # prev side dropped
+    c = Segment(3, 20, 30, source="Y")
+    assert mismatch_victim(b, c, "P") is c                                  # the following one
+
+
+async def test_source_without_resume_is_dropped_or_used_for_zero(env):
+    data = os.urandom(2_000_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=SLOW,
+                support_resume=True)
+    nores = FakeXdccBot(env.server, "XX|Due", payload=data, filename="film.mkv",
+                        support_resume=False)
+    env.found = [pack_of("XX|Due", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert nores.requests == [1]
+    assert item.failed_sources == [f"Finta/XX|Due/#1: {ERR_NO_RESUME}"]
+    assert parts_of(env) == []
+
+
+async def test_extra_source_in_bot_queue_does_not_block(env):
+    data = os.urandom(1_000_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=0.001)
+    FakeXdccBot(env.server, "XX|Due", payload=data, filename="film.mkv", queue_position=4,
+                support_resume=True)
+    env.found = [pack_of("XX|Due", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert State.BOT_QUEUE not in env.history[item.id]
+    assert await env.server.wait_received("PRIVMSG XX|Due :xdcc remove #1", timeout=2)
+
+
+async def test_primary_fails_others_finish(env):
+    data = os.urandom(2_000_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=SLOW,
+                drop_after=600_000)
+    FakeXdccBot(env.server, "XX|Due", payload=data, filename="film.mkv", chunk_delay=0.001,
+                support_resume=True)
+    env.found = [pack_of("XX|Due", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert any(f.startswith("Finta/WG|Uno/#1: ") for f in item.failed_sources)
+
+
+async def test_restart_resumes_all_segments(env):
+    env.settings.max_sources = 3
+    data = os.urandom(3_000_000)
+    for name in ("WG|Uno", "XX|Due", "YY|Tre"):
+        FakeXdccBot(env.server, name, payload=data, filename="film.mkv", chunk_delay=SLOW,
+                    support_resume=True)
+    env.found = [pack_of("XX|Due", data), pack_of("YY|Tre", data)]
+    m1 = await env.manager()
+    item = m1.add(pack_of("WG|Uno", data))
+
+    def running() -> bool:
+        segs = item.segments
+        return len(segs) >= 3 and all(s.received > 100_000 for s in segs)
+    await env.wait_for(running, timeout=10)
+    await m1.shutdown()
+    await env.pools[0].close_all()
+    sizes = {s.index: (env.dl / ("film.mkv.part" + (f".{s.index}" if s.index else ""))).stat().st_size
+             for s in item.segments}
+    starts = {s.index: s.start for s in item.segments}
+    assert all(0 < n < len(data) for n in sizes.values())
+    saved = json.loads(env.queue_path.read_text(encoding="utf-8"))["items"][0]
+    assert len(saved["segments"]) == len(sizes)
+    raw = json.loads(env.queue_path.read_text(encoding="utf-8"))
+    for seg in raw["items"][0]["segments"]:              # the saved counts may lag or lie:
+        seg["received"] += 50_000                        # the files on disk are the truth
+        seg["state"] = "active"
+    env.queue_path.write_text(json.dumps(raw), encoding="utf-8")
+    env.server.received.clear()
+
+    m2 = await env.manager()
+    [again] = m2.items()
+    assert {s.index: s.received for s in again.segments} == {
+        i: min(n, s.end - s.start + 64 * 1024) for i, n in sizes.items()
+        for s in again.segments if s.index == i}
+    await env.wait_state(again, State.DONE, timeout=10)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    resumed = " ".join(line for line in env.server.received if "DCC RESUME" in line)
+    for i, n in sizes.items():
+        assert f" {starts[i] + n}" in resumed          # every piece resumed from its own file
+    assert parts_of(env) == []
+
+
+async def test_stop_closes_all_and_delete_partial_removes_all_parts(env):
+    env.settings.max_sources = 3
+    data = os.urandom(3_000_000)
+    bots = [FakeXdccBot(env.server, name, payload=data, filename="film.mkv", chunk_delay=SLOW,
+                        support_resume=True) for name in ("WG|Uno", "XX|Due", "YY|Tre")]
+    env.found = [pack_of("XX|Due", data), pack_of("YY|Tre", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_for(lambda: len(item.segments) >= 3 and all(s.received > 0 for s in item.segments),
+                       timeout=10)
+    m.stop(item.id)
+    assert item.state == State.STOPPED
+    await asyncio.sleep(0.3)
+    sizes = {p.name: p.stat().st_size for p in env.dl.glob("*.part*")}
+    assert len(sizes) >= 3
+    await asyncio.sleep(0.3)
+    assert {p.name: p.stat().st_size for p in env.dl.glob("*.part*")} == sizes   # nothing arrives
+    assert m._extra == {}
+    for bot in bots:
+        for sender in bot.senders:
+            await asyncio.wait_for(sender.wait_done(), 2)
+    m.remove(item.id, delete_partial=True)
+    await asyncio.sleep(0.05)
+    assert parts_of(env) == []
+
+
+async def test_multi_source_off_behaves_like_single(env):
+    env.settings.multi_source = False
+    data = os.urandom(500_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv")
+    extra = FakeXdccBot(env.server, "XX|Due", payload=data, filename="film.mkv", support_resume=True)
+    env.found = [pack_of("XX|Due", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert env.searches == [] and extra.requests == []
+    assert item.segments == [] and item.sources == []
+    assert env.history[item.id] == [State.WAITING, State.CONNECTING, State.REQUESTED,
+                                    State.DOWNLOADING, State.DONE]
+
+
+async def test_no_other_sources_behaves_like_single(env):
+    data = os.urandom(1_000_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=0.001)
+    env.found = [pack_of("Altro", data, filename="altro.mkv")]     # not the same file
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert env.searches == ["film"]
+    assert item.segments == [] and item.failed_sources == []
+    assert env.history[item.id] == [State.WAITING, State.CONNECTING, State.REQUESTED,
+                                    State.DOWNLOADING, State.DONE]
+
+
+async def test_old_queue_without_multi_source_fields_loads(env):
+    data = b"x" * 1000
+    entry = {"id": "abc", "pack": {**pack_of("WG|Uno", data).__dict__}, "state": "fermato",
+             "total": 1000, "received": 0}
+    env.queue_path.write_text(json.dumps({"version": 1, "items": [entry]}), encoding="utf-8")
+    m = await env.manager()
+    [item] = m.items()
+    assert item.segments == [] and item.sources == [] and item.failed_sources == []
+
+
+async def test_extra_source_skips_a_bot_busy_with_another_item(env):
+    film, altro = os.urandom(1_000_000), os.urandom(2_000_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=film, filename="film.mkv", chunk_delay=0.002)
+    busy = FakeXdccBot(env.server, "XX|Due", packs={1: ("film.mkv", film), 2: ("altro.mkv", altro)},
+                       chunk_delay=SLOW, support_resume=True)
+    env.found = [pack_of("XX|Due", film)]
+    m = await env.manager()
+    other = m.add(pack_of("XX|Due", altro, filename="altro.mkv", number=2))
+    await env.wait_state(other, State.DOWNLOADING)
+    item = m.add(pack_of("WG|Uno", film))
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert other.state == State.DOWNLOADING           # still busy: never asked for film.mkv
+    assert busy.requests == [2]
+    assert (env.dl / "film.mkv").read_bytes() == film
+    await env.wait_state(other, State.DONE, timeout=10)
+    assert (env.dl / "altro.mkv").read_bytes() == altro
+
+
+async def test_mismatched_source_is_not_asked_again_on_retry(env):
+    data = os.urandom(1_000_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=0.002)
+    bad = FakeXdccBot(env.server, "XX|Due", payload=data, filename="film.mkv", support_resume=True)
+    env.found = [pack_of("XX|Due", data)]
+    key = source_key(pack_of("XX|Due", data))
+    entry = {"id": "abc", "pack": {**pack_of("WG|Uno", data).__dict__}, "state": "errore",
+             "total": len(data), "failed_sources": [f"{key}: {ERR_MISMATCH}"]}
+    env.queue_path.write_text(json.dumps({"version": 1, "items": [entry]}), encoding="utf-8")
+    m = await env.manager()
+    [item] = m.items()
+    await env.wait_state(item, State.DONE, timeout=10)
+    assert bad.requests == []
+    assert (env.dl / "film.mkv").read_bytes() == data

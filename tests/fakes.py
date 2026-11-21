@@ -214,8 +214,10 @@ class FakeDccSender:
     """Sends ``payload[offset:]`` over one DCC connection (active or passive)."""
 
     def __init__(self, payload: bytes, *, offset: int = 0, drop_after: int | None = None,
-                 ack_check: bool = False, hold_after: int | None = None) -> None:
+                 ack_check: bool = False, hold_after: int | None = None,
+                 chunk_delay: float = 0.0) -> None:
         self.payload = payload
+        self.chunk_delay = chunk_delay     # pause after every chunk (a slow bot)
         self.offset = offset
         self.drop_after = drop_after
         self.hold_after = hold_after       # pause there until unhold() (transfer stays open)
@@ -277,6 +279,8 @@ class FakeDccSender:
                 await writer.drain()
                 pos += len(chunk)
                 self.sent += len(chunk)
+                if self.chunk_delay:
+                    await asyncio.sleep(self.chunk_delay)
                 if self.hold_after is not None and pos >= self.hold_after:
                     await self.unheld.wait()
                     self.hold_after = None
@@ -322,8 +326,9 @@ class FakeXdccBot:
                  passive: bool = False, drop_after: int | None = None,
                  queue_position: int | None = None, support_resume: bool = False,
                  ack_check: bool = False, channels: list[str] | None = None,
-                 hold_after: int | None = None) -> None:
+                 hold_after: int | None = None, chunk_delay: float = 0.0) -> None:
         self.server = server
+        self.chunk_delay = chunk_delay        # seconds after each 4 KB chunk: a slow bot
         self.nick = nick
         self.packs = packs if packs is not None else {1: (filename, payload)}
         self.passive = passive
@@ -383,7 +388,8 @@ class FakeXdccBot:
             await self._released.wait()
         drop, self.drop_after = self.drop_after, None
         hold, self.hold_after = self.hold_after, None
-        sender = FakeDccSender(data, drop_after=drop, ack_check=self.ack_check, hold_after=hold)
+        sender = FakeDccSender(data, drop_after=drop, ack_check=self.ack_check, hold_after=hold,
+                               chunk_delay=self.chunk_delay)
         self.senders.append(sender)
         name = f'"{filename}"' if " " in filename else filename
         if self.passive:

@@ -24,11 +24,13 @@ from xdccmule.core.irc.protocol import (
     DccOffer, format_dcc_resume, format_dcc_send_reply, safe_filename,
 )
 from xdccmule.core.models import Network
+from xdccmule.core.multisource import MultiSource, clamp_to_files, useful_bytes
 from xdccmule.core.names import SEPARATORS as _SEPARATORS
 from xdccmule.core.names import norm_name  # noqa: F401  (re-exported)
 from xdccmule.core.netpool import NetworkPool
 from xdccmule.core.ratelimit import RateLimiter
-from xdccmule.core.search import Pack
+from xdccmule.core.search import Pack, search_all
+from xdccmule.core.segments import MIN_SPLIT, Segment, segment_path
 from xdccmule.core.settings import Settings, write_json_atomic
 
 log = logging.getLogger(__name__)
@@ -75,6 +77,9 @@ class DownloadItem:
     part_file: str = ""
     final_file: str = ""
     dest_dir: str = ""             # chosen folder ("" = the download folder in the settings)
+    segments: list[Segment] = field(default_factory=list)   # multi-source pieces ([] = one source)
+    sources: list[Pack] = field(default_factory=list)       # known sources, the chosen one first
+    failed_sources: list[str] = field(default_factory=list)  # "network/bot/#n: reason"
 
 
 class _Fail(Exception):
@@ -102,6 +107,16 @@ class _Run:
     part: Path | None = None       # the .part this run writes (once the offer arrived)
     fail_reason: str = ""          # set before cancelling: the item goes to ERROR
     fail_temporary: bool = False
+    pack: Pack | None = None       # the bot asked (another source of the item, or the item's)
+    report: bool = True            # this run's request phases are the item's state
+    asking: bool = False           # between connecting and the offer
+    receiving: bool = False
+    req: asyncio.Task | None = None          # a request to cancel instead of the whole task
+    multi: MultiSource | None = None
+
+    def __post_init__(self) -> None:
+        if self.pack is None:
+            self.pack = self.item.pack
 
 
 def _ip_int(ip: str) -> int:
@@ -128,7 +143,8 @@ class DownloadManager:
                  join_timeout: float = JOIN_TIMEOUT, save_interval: float = SAVE_INTERVAL,
                  bot_queue_timeout: float = BOT_QUEUE_TIMEOUT,
                  retry_delays: tuple[float, ...] = RETRY_DELAYS,
-                 on_done: Callable[[DownloadItem], None] | None = None) -> None:
+                 on_done: Callable[[DownloadItem], None] | None = None,
+                 search_fn: Callable | None = None, min_split: int = MIN_SPLIT) -> None:
         self._archive = archive
         self._settings = settings
         self._queue_path = Path(queue_path)
@@ -148,6 +164,9 @@ class DownloadManager:
         self._part_wait: dict[str, str] = {}                  # item id → .part it waits for
         self._items: list[DownloadItem] = []
         self._runs: dict[str, _Run] = {}
+        self._extra: dict[tuple[str, str], _Run] = {}   # bot → run of another item's extra source
+        self._search_fn = search_fn or search_all
+        self._min_split = min_split
         self._join_failed: set[str] = set()       # networks whose last join timed out
         self._background: set[asyncio.Task] = set()
         self._started = False
@@ -207,10 +226,16 @@ class DownloadManager:
         self._items.remove(item)
         if delete_partial and item.part_file:
             part = Path(item.part_file)
-            if run is not None and run.task is not None and not run.task.done():
-                run.task.add_done_callback(lambda _t: self._unlink_part(part, item))
-            else:
+
+            def unlink(_t=None) -> None:
                 self._unlink_part(part, item)
+                for seg in item.segments:
+                    if seg.index >= 1:
+                        self._unlink(segment_path(part, seg.index))
+            if run is not None and run.task is not None and not run.task.done():
+                run.task.add_done_callback(unlink)
+            else:
+                unlink()
         self._save()
         self.schedule()
 
@@ -220,7 +245,7 @@ class DownloadManager:
         if not self._started or self._shutting_down:
             return
         runs = list(self._runs.values())
-        busy = {self._bot_key(r.item) for r in runs}
+        busy = {self._bot_key(r.item) for r in runs} | set(self._extra)
         names = {norm_name(r.item.pack.filename) for r in runs}
         parts = {str(r.part) for r in runs if r.part is not None}
         for item in self._items:
@@ -235,8 +260,29 @@ class DownloadManager:
             busy.add(self._bot_key(item))
             names.add(name)
             run = _Run(item=item, network=item.pack.network.lower())
+            run.multi = self._multi_for(run)
             self._runs[item.id] = run
             run.task = asyncio.create_task(self._run(run))
+        for run in list(self._runs.values()):
+            if run.multi is not None:
+                run.multi.try_add()
+
+    def _multi_for(self, run: _Run) -> MultiSource | None:
+        """Multi-source helper of a run: when other sources can be searched (lists with
+        an address) or the item already has pieces to finish."""
+        targets = []
+        if self._settings.multi_source and self._settings.max_sources >= 2:
+            try:
+                targets = [(n, c) for n, c in self._archive.enabled_channels() if c.list_url]
+            except (OSError, ValueError):
+                targets = []
+        if not targets and not run.item.segments:
+            return None
+        return MultiSource(self, run, targets)
+
+    def _bot_busy(self, pack: Pack) -> bool:
+        key = (pack.network.lower(), pack.bot.lower())
+        return key in self._extra or any(self._bot_key(r.item) == key for r in self._runs.values())
 
     async def start(self) -> None:
         self._load()
@@ -321,8 +367,8 @@ class DownloadManager:
         run = self._runs.get(item.id)
         if run is None or run.task is None or run.task.done():
             return run
-        if item.state in _ASKED_STATES and run.conn is not None:
-            self._spawn(self._send_remove(run.conn, item.pack))
+        if (item.state in _ASKED_STATES or (not run.report and run.asking)) and run.conn is not None:
+            self._spawn(self._send_remove(run.conn, run.pack))
         run.task.cancel()
         return run
 
@@ -375,12 +421,20 @@ class DownloadManager:
             self._log(f"coda salvata illeggibile, riparto da una coda vuota ({e})")
             return
         pack_fields = {f.name for f in fields(Pack)}
-        item_fields = {f.name for f in fields(DownloadItem)}
+        seg_fields = {f.name for f in fields(Segment)}
+        item_fields = {f.name for f in fields(DownloadItem)} - {"pack", "segments", "sources"}
+
+        def pack_of(d: dict) -> Pack:
+            return Pack(**{k: v for k, v in d.items() if k in pack_fields})
         for entry in entries:
             try:
-                pack = Pack(**{k: v for k, v in entry["pack"].items() if k in pack_fields})
-                values = {k: v for k, v in entry.items() if k in item_fields and k != "pack"}
-                item = DownloadItem(**{**values, "pack": pack, "state": State(entry["state"])})
+                values = {k: v for k, v in entry.items() if k in item_fields}
+                item = DownloadItem(**{**values, "pack": pack_of(entry["pack"]),
+                                       "state": State(entry["state"])})
+                item.segments = [Segment(**{k: v for k, v in d.items() if k in seg_fields})
+                                 for d in entry.get("segments") or []]
+                item.sources = [pack_of(d) for d in entry.get("sources") or []]
+                item.failed_sources = [f for f in item.failed_sources or [] if isinstance(f, str)]
             except (KeyError, TypeError, ValueError, AttributeError) as e:
                 self._log(f"elemento della coda ignorato ({e})")
                 continue
@@ -389,29 +443,44 @@ class DownloadManager:
             if item.state not in (State.DONE, State.STOPPED):
                 item.state = State.WAITING if self._settings.autostart_queue else State.STOPPED
                 item.speed, item.queue_position, item.error = 0, None, ""
-                if item.part_file:
-                    item.received = _size(Path(item.part_file))
+                self._received_from_disk(item)
             self._items.append(item)
         for item in self._items:
             self._changed(item)
 
+    def _received_from_disk(self, item: DownloadItem) -> None:
+        """The files on disk are the truth: each piece resumes from its own file size."""
+        if item.segments and item.part_file:
+            clamp_to_files(item.segments, Path(item.part_file), item.total)
+            item.received = useful_bytes(item.segments)
+        elif item.part_file:
+            item.received = _size(Path(item.part_file))
+
     # ------------------------------------------------------------------ IRC events
     def _run_for(self, network: str, bot: str) -> _Run | None:
         key = (network.lower(), bot.lower())
-        return next((r for r in self._runs.values() if self._bot_key(r.item) == key), None)
+        run = next((r for r in self._runs.values() if self._bot_key(r.item) == key), None)
+        return run if run is not None else self._extra.get(key)
+
+    @staticmethod
+    def _talking(run: _Run) -> bool:
+        """True while the run depends on the IRC server (not yet in a DCC transfer)."""
+        if not run.report:
+            return run.asking
+        state = run.item.state
+        return state in _ASKED_STATES or (state == State.CONNECTING and run.conn is not None)
 
     def _on_net_event(self, network: str, kind: str, data: dict) -> None:
         if kind == "disconnected":
             self._log(f"[{network}] disconnesso: {data.get('reason', '')}")
             # A DCC transfer has its own socket: only runs still talking to the
             # server (joining, requesting, in the bot queue) are lost.
-            for run in list(self._runs.values()):
-                state = run.item.state
-                if run.network == network.lower() and (
-                        state in _ASKED_STATES or (state == State.CONNECTING and run.conn is not None)):
+            for run in list(self._runs.values()) + list(self._extra.values()):
+                if run.network == network.lower() and self._talking(run):
                     run.fail_reason, run.fail_temporary = ERR_LOST, True
-                    if run.task is not None:
-                        run.task.cancel()
+                    task = run.req if run.req is not None and not run.req.done() else run.task
+                    if task is not None:
+                        task.cancel()
             return
         if kind == "server_text":
             self._log(f"[{network}] {data.get('text', '')}")
@@ -467,6 +536,9 @@ class DownloadManager:
             log.exception("download %s failed", item.id)
             self._fail(item, f"errore imprevisto: {e}")
         finally:
+            if run.multi is not None:
+                with contextlib.suppress(asyncio.CancelledError):   # cancelled again meanwhile
+                    await run.multi.close()
             if acquired:
                 self._pool.release(item.pack.network)
             if self._runs.get(item.id) is run:
@@ -474,8 +546,7 @@ class DownloadManager:
             self.schedule()
 
     def _fail(self, item: DownloadItem, reason: str, *, temporary: bool = False) -> None:
-        if item.part_file:
-            item.received = _size(Path(item.part_file))
+        self._received_from_disk(item)
         used = self._attempts.get(item.id, 0)
         if temporary and self._settings.auto_retry and not self._shutting_down \
                 and used < len(self._retry_delays):
@@ -519,62 +590,101 @@ class DownloadManager:
         dest.mkdir(parents=True, exist_ok=True)
         if self._already_done(item, dest / safe_filename(pack.filename), pack.size_bytes):
             return
-
-        self._set(item, State.CONNECTING, error="", queue_position=None)
-        key = network.name.lower()
-        if key in self._join_failed and not any(
-                r is not run and r.network == key for r in self._runs.values()):
-            await self._pool.drop(network.name)        # we may be in the channel without knowing it
-        conn = await self._pool.get(network)
-        run.conn = conn
-        try:
-            nicks = await conn.join(pack.channel, timeout=self._join_timeout)
-        except IrcJoinTimeout:
-            self._join_failed.add(key)
-            raise
-        self._join_failed.discard(key)
-        if pack.bot.lower() not in {n.lower() for n in nicks}:
-            raise _Fail(ERR_NO_BOT)
-
-        while not run.inbox.empty():           # replies to an older request are not ours
-            run.inbox.get_nowait()
-        await conn.privmsg(pack.bot, f"xdcc send #{pack.number}")
-        self._set(item, State.REQUESTED)
-        offer = await self._wait_offer(run)
-
-        if offer.size <= 0:
-            raise _Fail(ERR_ZERO_SIZE)          # nothing to resume against: keep the .part
-        item.total = offer.size
-        part = part_path(dest, offer.filename)
-        if any(r is not run and r.part == part for r in self._runs.values()):
-            raise _PartInUse(part)
-        run.part = part
-        item.part_file = str(part)
-        if self._already_done(item, dest / safe_filename(offer.filename), offer.size):
-            return
-        offset = await self._resume_offset(run, conn, offer, part)
-
-        self._set(item, State.DOWNLOADING, received=offset, speed=0, queue_position=None)
-
-        def on_progress(p: Progress) -> None:
-            item.received, item.speed = p.received, p.speed
-            if p.total > 0:
-                item.total = p.total
-            self._changed(item)
-
-        if offer.passive:
-            async def announce(port: int) -> None:
-                await conn.ctcp(pack.bot, format_dcc_send_reply(
-                    offer.filename, _ip_int(conn.local_ip), port, offer.size, offer.token))
-            await receive_passive(offer, part, offset, on_progress, announce, limiter=self._limiter)
+        multi = run.multi
+        if multi is not None and item.segments:      # pieces from an earlier run
+            part = await multi.resume(run, network)
         else:
-            await receive_active(offer, part, offset, on_progress, limiter=self._limiter)
+            conn, offer = await self._request(run, network)
+            if offer.size <= 0:
+                raise _Fail(ERR_ZERO_SIZE)          # nothing to resume against: keep the .part
+            item.total = offer.size
+            part = part_path(dest, offer.filename)
+            if any(r is not run and r.part == part for r in self._runs.values()):
+                raise _PartInUse(part)
+            run.part = part
+            item.part_file = str(part)
+            if self._already_done(item, dest / safe_filename(offer.filename), offer.size):
+                return
+            offset = await self._resume_offset(run, conn, offer, part)
+
+            self._set(item, State.DOWNLOADING, received=offset, speed=0, queue_position=None)
+
+            def on_progress(p: Progress) -> None:
+                if multi is not None and multi.primary_progress(p):
+                    return
+                item.received, item.speed = p.received, p.speed
+                if p.total > 0:
+                    item.total = p.total
+                self._changed(item)
+
+            if multi is None:
+                await self._receive(run, conn, offer, part, offset, on_progress)
+            else:
+                multi.primary_receiving(part, offer.size, offset)
+                error: Exception | None = None
+                try:
+                    await self._receive(run, conn, offer, part, offset, on_progress,
+                                        stop_at=multi.primary_stop)
+                except (_Fail, IrcError, DccError, OSError) as e:
+                    if not item.segments:
+                        raise
+                    error = e                         # other sources may finish the file
+                if item.segments:
+                    part = await multi.finish(run, network, error)
 
         final = self._into_category(finalize(part), pack)
         self._log(f"completato: {final.name}")
         self._set(item, State.DONE, received=item.total, speed=0, part_file="",
                   final_file=str(final))
         self._done(item)
+
+    async def _request(self, run: _Run, network: Network) -> tuple[IrcConnection, DccOffer]:
+        """Connect, join, ask the bot for the pack, wait for its offer (bot queue included)."""
+        item, pack = run.item, run.pack
+        run.asking = True
+        try:
+            if run.report:
+                self._set(item, State.CONNECTING, error="", queue_position=None)
+            key = network.name.lower()
+            others = list(self._runs.values()) + list(self._extra.values())
+            if key in self._join_failed and not any(r is not run and r.network == key for r in others):
+                await self._pool.drop(network.name)    # we may be in the channel without knowing it
+            conn = await self._pool.get(network)
+            run.conn = conn
+            try:
+                nicks = await conn.join(pack.channel, timeout=self._join_timeout)
+            except IrcJoinTimeout:
+                self._join_failed.add(key)
+                raise
+            self._join_failed.discard(key)
+            if pack.bot.lower() not in {n.lower() for n in nicks}:
+                raise _Fail(ERR_NO_BOT)
+
+            while not run.inbox.empty():           # replies to an older request are not ours
+                run.inbox.get_nowait()
+            await conn.privmsg(pack.bot, f"xdcc send #{pack.number}")
+            if run.report:
+                self._set(item, State.REQUESTED)
+            return conn, await self._wait_offer(run)
+        finally:
+            run.asking = False
+
+    async def _receive(self, run: _Run, conn: IrcConnection, offer: DccOffer, part: Path,
+                       offset: int, on_progress: Callable[[Progress], None], *,
+                       stop_at=None, base: int = 0) -> None:
+        run.receiving = True
+        try:
+            if offer.passive:
+                async def announce(port: int) -> None:
+                    await conn.ctcp(run.pack.bot, format_dcc_send_reply(
+                        offer.filename, _ip_int(conn.local_ip), port, offer.size, offer.token))
+                await receive_passive(offer, part, offset, on_progress, announce,
+                                      limiter=self._limiter, stop_at=stop_at, base=base)
+            else:
+                await receive_active(offer, part, offset, on_progress, limiter=self._limiter,
+                                     stop_at=stop_at, base=base)
+        finally:
+            run.receiving = False
 
     def _done(self, item: DownloadItem) -> None:
         if self._on_done is None:
@@ -617,18 +727,18 @@ class DownloadManager:
                 kind, data = await asyncio.wait_for(run.inbox.get(), max(0.0, deadline - loop.time()))
             except TimeoutError:
                 if run.conn is not None:          # a late answer would hit the next request
-                    await self._send_remove(run.conn, item.pack)
+                    await self._send_remove(run.conn, run.pack)
                 if queued:
                     raise _Fail(ERR_QUEUE_TOO_LONG) from None
                 raise _Fail(ERR_NO_ANSWER, temporary=True) from None
             if kind == "offer":
-                if self._offer_is_ours(item, data):
+                if self._offer_is_ours(run, data):
                     return data
                 continue
             if kind != "text":
                 continue
             ev: BotEvent = data
-            if ev.kind != "info" and self._names_other_item(item, ev.text):
+            if ev.kind != "info" and self._names_other_item(run, ev.text):
                 self._log(f"messaggio ignorato: riguarda un altro pacchetto ({ev.text})")
                 continue
             if ev.kind in ("invalid_pack", "denied", "removed"):
@@ -637,29 +747,31 @@ class DownloadManager:
                 if not queued:                        # the bot sends it when our turn comes
                     queued = True
                     deadline = loop.time() + self._bot_queue_timeout
-                position = ev.position if ev.position is not None else item.queue_position
-                self._set(item, State.BOT_QUEUE, queue_position=position)
+                if run.report:
+                    position = ev.position if ev.position is not None else item.queue_position
+                    self._set(item, State.BOT_QUEUE, queue_position=position)
 
-    def _siblings(self, item: DownloadItem) -> list[DownloadItem]:
-        key = self._bot_key(item)
-        return [i for i in self._items if i is not item and self._bot_key(i) == key]
+    def _siblings(self, run: _Run) -> list[DownloadItem]:
+        """Our other items asking the bot of this run."""
+        key = (run.pack.network.lower(), run.pack.bot.lower())
+        return [i for i in self._items if i is not run.item and self._bot_key(i) == key]
 
-    def _offer_is_ours(self, item: DownloadItem, offer: DccOffer) -> bool:
-        offered, expected = norm_name(offer.filename), norm_name(item.pack.filename)
+    def _offer_is_ours(self, run: _Run, offer: DccOffer) -> bool:
+        offered, expected = norm_name(offer.filename), norm_name(run.pack.filename)
         if offered == expected:
             return True
-        if any(norm_name(o.pack.filename) == offered for o in self._siblings(item)):
+        if any(norm_name(o.pack.filename) == offered for o in self._siblings(run)):
             self._log(f"offerta ignorata: riguarda un altro pacchetto ({offer.filename})")
             return False
-        self._log(f"il bot offre {offer.filename} invece di {item.pack.filename}")
+        self._log(f"il bot offre {offer.filename} invece di {run.pack.filename}")
         return True
 
-    def _names_other_item(self, item: DownloadItem, text: str) -> bool:
+    def _names_other_item(self, run: _Run, text: str) -> bool:
         """True when a bot text names another pack of ours from this bot and not this one."""
         clean = _SEPARATORS.sub(" ", text.casefold())
-        if norm_name(item.pack.filename) in clean:
+        if norm_name(run.pack.filename) in clean:
             return False
-        return any(norm_name(o.pack.filename) in clean for o in self._siblings(item))
+        return any(norm_name(o.pack.filename) in clean for o in self._siblings(run))
 
     async def _resume_offset(self, run: _Run, conn: IrcConnection, offer: DccOffer, part: Path) -> int:
         size = _size(part)
@@ -672,8 +784,14 @@ class DownloadManager:
         # drop stale events, then ask the bot to continue from what is really on disk
         while not run.inbox.empty():
             run.inbox.get_nowait()
-        offset = _size(part)
-        await conn.ctcp(run.item.pack.bot, format_dcc_resume(offer.filename, offer.port, offset, offer.token))
+        return await self._ask_resume(run, conn, offer, _size(part), part.name)
+
+    async def _ask_resume(self, run: _Run, conn: IrcConnection, offer: DccOffer,
+                          offset: int, name: str) -> int:
+        """DCC RESUME from ``offset`` and wait for the bot's ACCEPT of that offset."""
+        while not run.inbox.empty():
+            run.inbox.get_nowait()
+        await conn.ctcp(run.pack.bot, format_dcc_resume(offer.filename, offer.port, offset, offer.token))
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._accept_timeout
         while True:
@@ -684,7 +802,7 @@ class DownloadManager:
             if kind == "accept":
                 accepted = data.get("offset")
                 if accepted == offset:
-                    self._log(f"ripresa di {part.name} da {accepted} byte")
+                    self._log(f"ripresa di {name} da {accepted} byte")
                     return offset
-                self._log(f"{run.item.pack.bot} accetta la ripresa da {accepted} invece che da {offset}")
+                self._log(f"{run.pack.bot} accetta la ripresa da {accepted} invece che da {offset}")
                 raise _Fail(ERR_BAD_RESUME)
