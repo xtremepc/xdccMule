@@ -38,6 +38,9 @@ ERR_OTHER_SIZE = "dimensione diversa dalla fonte principale"
 ERR_SIZE_CHANGED = "il bot offre il file con una dimensione diversa da quella dei pezzi"
 ERR_NO_SOURCE = "nessuna fonte disponibile per i pezzi mancanti"
 ERR_JOIN = "unione dei pezzi non riuscita"
+ERR_PRIMARY_CONFLICT = ("la fonte principale manda contenuti diversi per lo stesso file: "
+                        "download interrotto")
+PRIMARY_REDOWNLOADS = 2          # pieces of the primary alone that disagree: re-downloads allowed
 
 
 def source_key(pack: Pack) -> str:
@@ -71,10 +74,45 @@ def clamp_to_files(segments: list[Segment], part0: Path, total: int) -> None:
         s.state = "done" if complete(s, total) else "pending"
 
 
+def writers_of(seg: Segment) -> list[tuple[str, int]]:
+    """Who wrote the piece's file and from where (older queues only know the last one)."""
+    if seg.writers:
+        return [(k, int(at)) for k, at in seg.writers]
+    return [(seg.source, seg.start)] if seg.source else []
+
+
+def note_writer(seg: Segment, key: str, at: int) -> None:
+    """``key`` writes the piece's file from absolute position ``at`` (the file is cut there:
+    whoever started at or after ``at`` no longer owns any byte)."""
+    kept = [(k, s) for k, s in writers_of(seg) if s < at]
+    if not kept or kept[-1][0] != key:
+        kept.append((key, at))
+    seg.writers = kept
+
+
+def blame(seg: Segment, lo: int, hi: int) -> set[str]:
+    """Sources that wrote bytes of ``[lo, hi)`` into the piece's file."""
+    w = writers_of(seg)
+    found = set()
+    for i, (key, at) in enumerate(w):
+        until = w[i + 1][1] if i + 1 < len(w) else seg.start + max(seg.received, 0)
+        if at < hi and until > lo:
+            found.add(key)
+    return found or {k for k, _ in w}
+
+
+def _zone(next_: Segment) -> tuple[int, int]:
+    """The bytes two neighbouring pieces must agree on: the overlap after ``prev.end``."""
+    return next_.start, next_.start + OVERLAP
+
+
 def mismatch_victim(prev: Segment, next_: Segment, primary: str) -> Segment:
-    """The piece to throw away when two pieces disagree: the following one, unless it
-    comes from the primary source (never dropped for this)."""
-    return prev if next_.source == primary and prev.source != primary else next_
+    """The piece to throw away when two pieces disagree: the following one, unless only
+    the primary source wrote its compared bytes (the primary is never dropped for this)."""
+    lo, hi = _zone(next_)
+    if blame(next_, lo, hi) == {primary} and blame(prev, lo, hi) != {primary}:
+        return prev
+    return next_
 
 
 def _reason_of(e: BaseException) -> str:
@@ -105,6 +143,8 @@ class MultiSource:
                                   if f.endswith(ERR_MISMATCH)}
         self.primary_pos = 0
         self.closed = False
+        self.conflicts = 0             # re-downloads after two primary-only pieces disagreed
+        self.fatal = ""                # set: the item fails with this reason
         self._event = asyncio.Event()
         self._discovery: asyncio.Task | None = None
         if targets:
@@ -304,7 +344,7 @@ class MultiSource:
         if task is not None:
             task.cancel()
         for s in self.item.segments:
-            if s.source == key:
+            if any(k == key for k, _ in writers_of(s)):
                 self._reset(s)
 
     # ------------------------------------------------------------------ pieces
@@ -320,10 +360,10 @@ class MultiSource:
         if self.item.segments:
             return self.item.segments
         return [Segment(0, 0, self.total, received=self.primary_pos, source=self.primary,
-                        state="active")]
+                        state="active", writers=[(self.primary, 0)])]
 
     def _has_work(self) -> bool:
-        if self.closed or not self.total:
+        if self.closed or self.fatal or not self.total:
             return False
         segs = self._view()
         if any(s.state == "pending" for s in segs):
@@ -338,8 +378,7 @@ class MultiSource:
         segs = self.item.segments
         for s in sorted(segs, key=lambda s: s.start):
             if s.state == "pending":
-                s.state, s.source = "active", key
-                self.current[key] = s
+                self._assign(s, key)
                 return s
         if not segs:                     # first split: piece 0 is the primary's .part
             seg0 = self._view()[0]
@@ -353,10 +392,13 @@ class MultiSource:
             if new is None:
                 return None
             segs.append(new)
-        new.state, new.source = "active", key
-        self.current[key] = new
+        self._assign(new, key)
         self.mgr._log(f"{self.item.pack.filename}: nuovo pezzo {new.start}–{new.end}")
         return new
+
+    def _assign(self, seg: Segment, key: str) -> None:
+        seg.state, seg.source = "active", key
+        self.current[key] = seg
 
     def _release(self, seg: Segment) -> None:
         """A piece no source is working on: done if its file is complete, else pending."""
@@ -369,7 +411,7 @@ class MultiSource:
         # unlink, never truncate: a cancelled receiver may still flush into the old file
         with contextlib.suppress(OSError):
             self._file(seg).unlink(missing_ok=True)
-        seg.received, seg.state, seg.source = 0, "pending", ""
+        seg.received, seg.state, seg.source, seg.writers = 0, "pending", "", []
         for k, s in list(self.current.items()):
             if s is seg:
                 del self.current[k]
@@ -392,18 +434,27 @@ class MultiSource:
         for a, b in self._neighbours(seg):
             if a.state != "done" or b.state != "done":
                 continue
-            if self.primary not in (a.source, b.source) or self._matches(a, b):
+            lo, hi = _zone(b)
+            if {self.primary} not in (blame(a, lo, hi), blame(b, lo, hi)) or self._matches(a, b):
                 continue
             self._mismatch(a, b)
 
     def _mismatch(self, a: Segment, b: Segment) -> None:
+        """Throw the victim piece away and drop every non-primary source that wrote into it
+        (with several writers nobody knows which one was wrong: none of them is trusted)."""
         victim = mismatch_victim(a, b, self.primary)
+        guilty = blame(victim, *_zone(b)) - {self.primary}
         self.mgr._log(f"{self.item.pack.filename}: i pezzi {a.start}–{a.end} e {b.start}–{b.end} "
                       "non coincidono")
-        if victim.source and victim.source != self.primary:
-            self._drop_source(victim.source, ERR_MISMATCH)
-        else:
-            self._reset(victim)
+        if not guilty:                  # the primary disagrees with itself
+            if self.conflicts >= PRIMARY_REDOWNLOADS:
+                self.fatal = ERR_PRIMARY_CONFLICT
+                self._notify()
+                return
+            self.conflicts += 1
+        for key in sorted(guilty):
+            self._drop_source(key, ERR_MISMATCH)
+        self._reset(victim)
         self._notify()
 
     def _verify_all(self) -> bool:
@@ -428,6 +479,7 @@ class MultiSource:
         offset = seg.start + have
         if offset > 0:
             await self.mgr._ask_resume(run, conn, offer, offset, path.name)
+        note_writer(seg, key, offset)
         from xdccmule.core.downloads import State
         if self.item.state != State.DOWNLOADING:
             self.run.report = False
@@ -464,6 +516,8 @@ class MultiSource:
         every piece is done and checked; then the pieces are joined into the .part."""
         from xdccmule.core.downloads import _Fail
         while True:
+            if self.fatal:
+                raise _Fail(self.fatal)
             if self._all_done():
                 if self._verify_all():
                     break

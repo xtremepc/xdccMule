@@ -337,3 +337,75 @@ async def test_mismatched_source_is_not_asked_again_on_retry(env):
     await env.wait_state(item, State.DONE, timeout=10)
     assert bad.requests == []
     assert (env.dl / "film.mkv").read_bytes() == data
+
+
+def test_blame_by_position_inside_a_piece():
+    from xdccmule.core.multisource import blame, note_writer
+    seg = Segment(1, 1000, 5000, received=4064)
+    note_writer(seg, "X", 1000)
+    note_writer(seg, "Y", 1300)                      # X failed at 1300, Y resumed there
+    assert blame(seg, 1000, 1000 + 64) == {"X"}      # the head (compared with prev) is X's
+    assert blame(seg, 5000, 5064) == {"Y"}           # the tail overlap is Y's
+    note_writer(seg, "Z", 1200)                      # file cut at 1200: Y owns nothing now
+    assert [k for k, _ in seg.writers] == ["X", "Z"]
+    old = Segment(2, 0, 10, source="P")              # older queue: only the last source
+    assert blame(old, 0, 10) == {"P"}
+
+
+async def test_bad_source_half_piece_then_good_source_finishes(env):
+    """X (other bytes) writes the head of a piece and drops; Y finishes it: X is blamed."""
+    env.settings.max_sources = 2
+    data = os.urandom(2_000_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=SLOW,
+                support_resume=True)
+    FakeXdccBot(env.server, "XX|Due", payload=os.urandom(len(data)), filename="film.mkv",
+                chunk_delay=SLOW, support_resume=True, drop_after=1_300_000)
+    FakeXdccBot(env.server, "YY|Tre", payload=data, filename="film.mkv", chunk_delay=SLOW,
+                support_resume=True)
+    env.found = [pack_of("XX|Due", data), pack_of("YY|Tre", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=15)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert f"Finta/XX|Due/#1: {ERR_MISMATCH}" in item.failed_sources
+    assert not any(f.startswith("Finta/YY|Tre/") for f in item.failed_sources)
+    assert parts_of(env) == []
+
+
+async def test_bad_source_half_piece_then_primary_finishes(env):
+    data = os.urandom(2_000_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=data, filename="film.mkv", chunk_delay=SLOW,
+                support_resume=True)
+    FakeXdccBot(env.server, "XX|Due", payload=os.urandom(len(data)), filename="film.mkv",
+                chunk_delay=SLOW, support_resume=True, drop_after=1_300_000)
+    env.found = [pack_of("XX|Due", data)]
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", data))
+    await env.wait_state(item, State.DONE, timeout=15)
+    assert (env.dl / "film.mkv").read_bytes() == data
+    assert f"Finta/XX|Due/#1: {ERR_MISMATCH}" in item.failed_sources
+    assert not any(f.startswith("Finta/WG|Uno/") for f in item.failed_sources)
+
+
+async def test_primary_disagreeing_with_itself_is_bounded(env):
+    """Pieces from an earlier run hold other bytes than what the primary sends now."""
+    from xdccmule.core.multisource import ERR_PRIMARY_CONFLICT
+    old, new = os.urandom(1_000_000), os.urandom(1_000_000)
+    bot = FakeXdccBot(env.server, "WG|Uno", payload=new, filename="film.mkv", support_resume=True)
+    env.dl.mkdir(parents=True)
+    part = env.dl / "film.mkv.part"
+    part.write_bytes(old[:500_000 + 64 * 1024])         # piece 0 complete, other content
+    key = source_key(pack_of("WG|Uno", new))
+    segs = [{"index": 0, "start": 0, "end": 500_000, "received": 0, "source": key,
+             "state": "done", "writers": [[key, 0]]},
+            {"index": 1, "start": 500_000, "end": 1_000_000, "received": 0, "source": "",
+             "state": "pending", "writers": []}]
+    entry = {"id": "abc", "pack": {**pack_of("WG|Uno", new).__dict__}, "state": "in attesa",
+             "total": len(new), "part_file": str(part), "segments": segs}
+    env.queue_path.write_text(json.dumps({"version": 1, "items": [entry]}), encoding="utf-8")
+    m = await env.manager()
+    [item] = m.items()
+    await env.wait_state(item, State.ERROR, timeout=10)
+    assert item.error == ERR_PRIMARY_CONFLICT
+    assert len(bot.requests) == 3                      # first try + 2 re-downloads, then stop
+    assert item.failed_sources == []

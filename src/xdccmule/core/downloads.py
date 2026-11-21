@@ -433,6 +433,10 @@ class DownloadManager:
                                        "state": State(entry["state"])})
                 item.segments = [Segment(**{k: v for k, v in d.items() if k in seg_fields})
                                  for d in entry.get("segments") or []]
+                for seg in item.segments:          # [[key, position], ...] from the JSON
+                    raw_w = seg.writers if isinstance(seg.writers, list) else []
+                    seg.writers = [(w[0], w[1]) for w in raw_w if isinstance(w, list) and len(w) == 2
+                                   and isinstance(w[0], str) and isinstance(w[1], int)]
                 item.sources = [pack_of(d) for d in entry.get("sources") or []]
                 item.failed_sources = [f for f in item.failed_sources or [] if isinstance(f, str)]
             except (KeyError, TypeError, ValueError, AttributeError) as e:

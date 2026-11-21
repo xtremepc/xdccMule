@@ -1,7 +1,7 @@
 """File segments for multi-source downloads: pure helpers, no I/O loop, no Qt."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 OVERLAP = 64 * 1024
@@ -17,6 +17,8 @@ class Segment:
     received: int = 0         # bytes written to the segment's file (overlap included)
     source: str = ""          # source key "network/bot/#n"
     state: str = "pending"    # pending|active|done|verified|failed
+    # who wrote the file, in order: (source key, absolute position it started writing at)
+    writers: list[tuple[str, int]] = field(default_factory=list)
 
 
 def segment_path(part0: Path, index: int) -> Path:
