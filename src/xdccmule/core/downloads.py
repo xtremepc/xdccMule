@@ -6,6 +6,7 @@ import contextlib
 import ipaddress
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field, fields
@@ -91,6 +92,14 @@ def _ip_int(ip: str) -> int:
     if not isinstance(addr, ipaddress.IPv4Address):
         raise _Fail("indirizzo locale non IPv4: trasferimento passivo impossibile")
     return int(addr)
+
+
+_SEPARATORS = re.compile(r"[\s._\-]+")
+
+
+def norm_name(name: str) -> str:
+    """Compare file names loosely: lists truncate and swap spaces, dots, _ and -."""
+    return _SEPARATORS.sub(" ", safe_filename(name).casefold()).strip()
 
 
 def _size(path: Path) -> int:
@@ -439,6 +448,8 @@ class DownloadManager:
         if pack.bot.lower() not in {n.lower() for n in nicks}:
             raise _Fail(ERR_NO_BOT)
 
+        while not run.inbox.empty():           # replies to an older request are not ours
+            run.inbox.get_nowait()
         await conn.privmsg(pack.bot, f"xdcc send #{pack.number}")
         self._set(item, State.REQUESTED)
         offer = await self._wait_offer(run)
@@ -483,18 +494,46 @@ class DownloadManager:
                 else:
                     kind, data = await asyncio.wait_for(run.inbox.get(), max(0.0, deadline - loop.time()))
             except TimeoutError:
+                if run.conn is not None:          # a late answer would hit the next request
+                    await self._send_remove(run.conn, item.pack)
                 raise _Fail(ERR_NO_ANSWER) from None
             if kind == "offer":
-                return data
+                if self._offer_is_ours(item, data):
+                    return data
+                continue
             if kind != "text":
                 continue
             ev: BotEvent = data
+            if ev.kind in ("queued", "already_queued") and self._names_other_item(item, ev.text):
+                self._log(f"messaggio ignorato: riguarda un altro pacchetto ({ev.text})")
+                continue
             if ev.kind in ("invalid_pack", "denied"):
                 raise _Fail(ev.text)
             if ev.kind in ("queued", "already_queued"):
                 deadline = None                       # the bot will send it when our turn comes
                 position = ev.position if ev.position is not None else item.queue_position
                 self._set(item, State.BOT_QUEUE, queue_position=position)
+
+    def _siblings(self, item: DownloadItem) -> list[DownloadItem]:
+        key = self._bot_key(item)
+        return [i for i in self._items if i is not item and self._bot_key(i) == key]
+
+    def _offer_is_ours(self, item: DownloadItem, offer: DccOffer) -> bool:
+        offered, expected = norm_name(offer.filename), norm_name(item.pack.filename)
+        if offered == expected:
+            return True
+        if any(norm_name(o.pack.filename) == offered for o in self._siblings(item)):
+            self._log(f"offerta ignorata: riguarda un altro pacchetto ({offer.filename})")
+            return False
+        self._log(f"il bot offre {offer.filename} invece di {item.pack.filename}")
+        return True
+
+    def _names_other_item(self, item: DownloadItem, text: str) -> bool:
+        """True when a bot text names another pack of ours from this bot and not this one."""
+        clean = _SEPARATORS.sub(" ", text.casefold())
+        if norm_name(item.pack.filename) in clean:
+            return False
+        return any(norm_name(o.pack.filename) in clean for o in self._siblings(item))
 
     async def _resume_offset(self, run: _Run, conn: IrcConnection, offer: DccOffer, part: Path) -> int:
         size = _size(part)

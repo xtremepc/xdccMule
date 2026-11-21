@@ -442,3 +442,59 @@ async def test_pool_acquire_cancels_idle_timer(env):
     await asyncio.sleep(0.25)
     assert conn.connected
     pool.release(net.name)
+
+
+# ---------------------------------------------------------------- late replies
+
+
+async def test_late_offer_for_previous_pack_is_ignored(env):
+    from fakes import LOCALHOST_INT, FakeDccSender
+    from xdccmule.core.irc.protocol import ctcp
+    env.server.channel_nicks[CHAN] = ["Bot"]          # scripted by hand below
+    da, db = payload_of(30_000, 1), payload_of(40_000, 2)
+    m = await env.manager(offer_timeout=0.3)
+    a = m.add(pack_for("Bot", da, number=1, filename="Film A.mkv"))
+    await env.wait_state(a, State.ERROR)
+    assert a.error == "il bot non ha risposto"
+    assert await env.server.wait_received("PRIVMSG Bot :xdcc remove #1")
+
+    m._offer_timeout = 3.0
+    b = m.add(pack_for("Bot", db, number=2, filename="Film_B.mkv"))
+    await env.wait_state(b, State.REQUESTED)
+    # the bot finally answers the old request: queue text naming A, then A's offer
+    await env.server.bot_say("Bot", "NOTICE", "tester",
+                             '** Added you to the main queue for pack 1 ("Film A.mkv") in position 5')
+    stale = FakeDccSender(da)
+    port_a = await stale.listen()
+    await env.server.bot_say("Bot", "PRIVMSG", "tester",
+                             ctcp(f'DCC SEND "Film A.mkv" {LOCALHOST_INT} {port_a} {len(da)}'))
+    await env.wait_for(lambda: any("altro pacchetto" in line for line in env.logs))
+    assert b.state == State.REQUESTED and b.queue_position is None
+    # then B's real offer, with a slightly different name (spaces instead of underscores)
+    good = FakeDccSender(db)
+    port_b = await good.listen()
+    await env.server.bot_say("Bot", "PRIVMSG", "tester",
+                             ctcp(f'DCC SEND "Film B.mkv" {LOCALHOST_INT} {port_b} {len(db)}'))
+    await env.wait_state(b, State.DONE)
+    assert (env.dl / "Film B.mkv").read_bytes() == db
+    assert not (env.dl / "Film A.mkv").exists() and not (env.dl / "Film A.mkv.part").exists()
+    assert stale.sent == 0
+    stale.close()
+    good.close()
+
+
+async def test_unattributed_different_offer_is_accepted_with_warning(env):
+    from fakes import LOCALHOST_INT, FakeDccSender
+    from xdccmule.core.irc.protocol import ctcp
+    env.server.channel_nicks[CHAN] = ["Bot"]
+    data = payload_of(10_000)
+    m = await env.manager()
+    item = m.add(pack_for("Bot", data, filename="atteso.bin"))
+    await env.wait_state(item, State.REQUESTED)
+    sender = FakeDccSender(data)
+    port = await sender.listen()
+    await env.server.bot_say("Bot", "PRIVMSG", "tester",
+                             ctcp(f"DCC SEND diverso.bin {LOCALHOST_INT} {port} {len(data)}"))
+    await env.wait_state(item, State.DONE)
+    assert any("il bot offre diverso.bin invece di atteso.bin" in line for line in env.logs)
+    sender.close()
