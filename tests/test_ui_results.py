@@ -53,6 +53,7 @@ def test_filter_by_network_and_text(qtbot):
 class FakeManager:
     def __init__(self): self.added = []
     def add(self, p): self.added.append(p)
+    def items(self): return []
 
 
 class FakeBridge(QObject):

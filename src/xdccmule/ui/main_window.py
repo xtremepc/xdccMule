@@ -1,17 +1,23 @@
 """Main window: search box, filters, results table, queue area."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction
+from pathlib import Path
+
+from PySide6.QtCore import QPoint, QUrl, Qt
+from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QMainWindow,
-    QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget, QLineEdit, QLabel,
+    QMenu, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget, QLineEdit, QLabel,
 )
 
+from xdccmule.core.downloads import State
 from xdccmule.core.settings import add_history
+from xdccmule.ui.log_window import LogWindow
+from xdccmule.ui.queue_model import ProgressDelegate, QueueModel
 from xdccmule.ui.results_model import ResultsFilter, ResultsModel
 
 ALL = "Tutte"
+_STOPPABLE = {State.WAITING, State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
 
 
 class MainWindow(QMainWindow):
@@ -80,8 +86,32 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(top)
         lay.addLayout(row1); lay.addLayout(row2); lay.addWidget(self.results_view, 1)
 
+        self.queue_model = QueueModel(self)
+        self.queue_view = QTableView()
+        self.queue_view.setModel(self.queue_model)
+        self.queue_view.setItemDelegateForColumn(2, ProgressDelegate(self.queue_view))
+        self.queue_view.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.queue_view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.queue_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.queue_view.verticalHeader().hide()
+        qh = self.queue_view.horizontalHeader()
+        qh.setSectionResizeMode(QHeaderView.Interactive)
+        qh.setStretchLastSection(True)
+        self.queue_view.setColumnWidth(0, 380)
+        self.queue_view.setColumnWidth(2, 150)
+        self.queue_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.queue_view.customContextMenuRequested.connect(self._queue_context_menu)
         self.queue_panel = QWidget()
         self.queue_panel.setObjectName("queuePanel")
+        qlay = QVBoxLayout(self.queue_panel)
+        qlay.setContentsMargins(0, 0, 0, 0)
+        qlay.addWidget(self.queue_view)
+        for it in bridge.manager.items():
+            self.queue_model.upsert(it)
+        bridge.item_changed.connect(self._on_item_changed)
+
+        self.log_window = LogWindow()       # created hidden at startup: buffers every line
+        bridge.log.connect(self.log_window.append)
 
         self.splitter = QSplitter(Qt.Vertical)
         self.splitter.addWidget(top)
@@ -118,11 +148,76 @@ class MainWindow(QMainWindow):
         self.tool_actions = {}
         for name in ("Archivio…", "Impostazioni…", "Registro…"):
             act = QAction(name, self)
-            act.setEnabled(False)
-            act.setToolTip("Disponibile a breve")
+            if name == "Registro…":
+                act.triggered.connect(self._show_log)
+            else:
+                act.setEnabled(False)
+                act.setToolTip("Disponibile a breve")
             tools.addAction(act)
             self.tool_actions[name] = act
         tools.setToolTipsVisible(True)
+
+    def _show_log(self) -> None:
+        self.log_window.show()
+        self.log_window.raise_()
+        self.log_window.activateWindow()
+
+    # ------------------------------------------------------------------ queue
+    def _on_item_changed(self, item) -> None:
+        if any(i.id == item.id for i in self.bridge.manager.items()):
+            self.queue_model.upsert(item)
+
+    def _selected_items(self) -> list:
+        rows = sorted({i.row() for i in self.queue_view.selectionModel().selectedRows()})
+        return [self.queue_model.item_at(r) for r in rows]
+
+    def _queue_context_menu(self, pos: QPoint) -> None:
+        idx = self.queue_view.indexAt(pos)
+        if idx.isValid() and not self.queue_view.selectionModel().isRowSelected(idx.row()):
+            self.queue_view.selectRow(idx.row())
+        items = self._selected_items()
+        if items:
+            self.build_queue_menu(items).exec(self.queue_view.viewport().mapToGlobal(pos))
+
+    def build_queue_menu(self, items: list) -> QMenu:
+        """Context menu for the given items; each action applies to those where it is enabled."""
+        mgr = self.bridge.manager
+        menu = QMenu(self)
+
+        def add(text, applies, run):
+            targets = [i for i in items if applies(i)]
+            act = menu.addAction(text)
+            act.setEnabled(bool(targets))
+            act.triggered.connect(lambda _=False, t=targets: [run(i) for i in t])
+            return act
+
+        add("Ferma", lambda i: i.state in _STOPPABLE, lambda i: mgr.stop(i.id))
+        add("Riprendi", lambda i: i.state == State.STOPPED, lambda i: mgr.resume(i.id))
+        add("Riprova", lambda i: i.state == State.ERROR, lambda i: mgr.resume(i.id))
+        menu.addSeparator()
+        add("Rimuovi", lambda i: True, lambda i: self._remove(i, False))
+        add("Rimuovi ed elimina file parziale", lambda i: i.state != State.DONE,
+            lambda i: self._remove(i, True))
+        menu.addSeparator()
+        add("Apri file", lambda i: i.state == State.DONE and i.final_file
+            and Path(i.final_file).exists(), lambda i: self._open(Path(i.final_file)))
+        add("Apri cartella", lambda i: True, lambda i: self._open(self._folder_of(i)))
+        return menu
+
+    def _remove(self, item, delete_partial: bool) -> None:
+        self.bridge.manager.remove(item.id, delete_partial)
+        self.queue_model.remove(item.id)
+
+    def _folder_of(self, item) -> Path:
+        if item.state == State.DONE and item.final_file:
+            return Path(item.final_file).parent
+        if item.part_file:
+            return Path(item.part_file).parent
+        return Path(self.bridge.settings.download_dir)
+
+    @staticmethod
+    def _open(path: Path) -> None:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     # ------------------------------------------------------------------ search
     @staticmethod

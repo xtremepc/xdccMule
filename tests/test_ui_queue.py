@@ -1,0 +1,178 @@
+from pathlib import Path
+
+import pytest
+from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtGui import QDesktopServices
+
+from xdccmule.core.downloads import DownloadItem, State
+from xdccmule.core.search import Pack
+from xdccmule.core.settings import Settings
+from xdccmule.ui.log_window import LogWindow
+from xdccmule.ui.main_window import MainWindow
+from xdccmule.ui.queue_model import QueueModel, format_eta, format_size, format_speed
+
+
+def item(id="a", state=State.WAITING, total=0, received=0, speed=0.0, **kw):
+    p = Pack("Rete", "#c", "Film", "Bot", 1, "700M", 700_000_000, "file.mkv", False)
+    return DownloadItem(id=id, pack=p, state=state, total=total, received=received,
+                        speed=speed, **kw)
+
+
+def test_queue_texts(qtbot):
+    m = QueueModel(); m.upsert(item(state=State.BOT_QUEUE, queue_position=2))
+    assert [m.headerData(i, Qt.Horizontal) for i in range(6)] == [
+        "File", "Dimensione", "Avanzamento", "Velocità", "Tempo mancante", "Stato"]
+    assert m.index(0, 5).data() == "in coda dal bot (posizione 2)"
+    m.upsert(item(id="b", state=State.ERROR, error="bot assente"))
+    assert m.index(1, 5).data() == "errore: bot assente"
+    m.upsert(item(id="c", state=State.DOWNLOADING, total=1000, received=420))
+    assert m.index(2, 2).data() == "42%"
+    assert m.index(2, 0).data() == "file.mkv"
+
+
+def test_upsert_updates_same_row(qtbot):
+    m = QueueModel(); m.upsert(item(state=State.WAITING))
+    m.upsert(item(state=State.DOWNLOADING, total=100, received=50))
+    assert m.rowCount() == 1
+    assert m.index(0, 2).data() == "50%"
+    assert m.item_at(0).state == State.DOWNLOADING
+
+
+def test_remove_row(qtbot):
+    m = QueueModel(); m.upsert(item(id="a")); m.upsert(item(id="b"))
+    m.remove("a"); m.remove("zzz")
+    assert m.rowCount() == 1 and m.item_at(0).id == "b"
+
+
+def test_formatting():
+    assert format_speed(1_200_000) == "1,2 MB/s"
+    assert format_speed(0) == "—"
+    assert format_size(1_500_000_000) == "1,5 GB"
+    assert format_eta(200) == "3 min 20 s"
+    assert format_eta(45) == "45 s"
+    assert format_eta(3900) == "1 h 05 min"
+    assert format_eta(None) == "—"
+
+
+class QFakeManager:
+    def __init__(self, items=()):
+        self._items = list(items); self.calls = []; self.added = []
+    def items(self): return list(self._items)
+    def add(self, p): self.added.append(p)
+    def stop(self, id): self.calls.append(("stop", id))
+    def resume(self, id): self.calls.append(("resume", id))
+    def remove(self, id, delete_partial=False):
+        self.calls.append(("remove", id, delete_partial))
+        self._items = [i for i in self._items if i.id != id]
+
+
+class QFakeBridge(QObject):
+    packs_found = Signal(list)
+    list_outcome = Signal(object)
+    search_finished = Signal()
+    item_changed = Signal(object)
+    log = Signal(str)
+
+    def __init__(self, items=(), download_dir="/tmp/dl"):
+        super().__init__()
+        self.manager = QFakeManager(items)
+        self.settings = Settings(download_dir=download_dir, history=[])
+        self.settings_path = None
+    def start_search(self, q): pass
+    def cancel_search(self): pass
+    def save_settings(self): pass
+
+
+def make_window(qtbot, items=()):
+    w = MainWindow(QFakeBridge(items)); qtbot.addWidget(w); w.show()
+    return w
+
+
+def enabled(menu):
+    return {a.text(): a.isEnabled() for a in menu.actions() if a.text()}
+
+
+def test_populates_and_follows_item_changed(qtbot):
+    w = make_window(qtbot, [item(id="a")])
+    assert w.queue_model.rowCount() == 1
+    w.bridge.manager._items.append(item(id="b"))
+    w.bridge.item_changed.emit(item(id="b", state=State.DOWNLOADING))
+    assert w.queue_model.rowCount() == 2
+    # unknown (removed) id is not re-added
+    w.bridge.item_changed.emit(item(id="gone"))
+    assert w.queue_model.rowCount() == 2
+
+
+def test_menu_actions_by_state(qtbot, tmp_path):
+    final = tmp_path / "f.mkv"; final.write_text("x")
+    done = item(id="d", state=State.DONE, final_file=str(final))
+    err = item(id="e", state=State.ERROR)
+    w = make_window(qtbot, [done, err])
+    m = enabled(w.build_queue_menu([done]))
+    assert m["Apri file"] and not m["Ferma"] and not m["Riprendi"] and not m["Riprova"]
+    assert not m["Rimuovi ed elimina file parziale"]
+    m = enabled(w.build_queue_menu([err]))
+    assert m["Riprova"] and not m["Ferma"] and not m["Apri file"]
+    assert m["Rimuovi ed elimina file parziale"]
+    dl = item(id="x", state=State.DOWNLOADING)
+    m = enabled(w.build_queue_menu([dl]))
+    assert m["Ferma"] and not m["Riprendi"]
+    st = item(id="s", state=State.STOPPED)
+    assert enabled(w.build_queue_menu([st]))["Riprendi"]
+
+
+def test_actions_apply_and_remove_row(qtbot):
+    a = item(id="a", state=State.DOWNLOADING); b = item(id="b", state=State.STOPPED)
+    w = make_window(qtbot, [a, b])
+    menu = w.build_queue_menu([a, b])
+    for act in menu.actions():
+        if act.text() in ("Ferma", "Riprendi") and act.isEnabled():
+            act.trigger()
+    assert w.bridge.manager.calls == [("stop", "a"), ("resume", "b")]
+    for act in w.build_queue_menu([a]).actions():
+        if act.text() == "Rimuovi ed elimina file parziale":
+            act.trigger()
+    assert w.bridge.manager.calls[-1] == ("remove", "a", True)
+    assert w.queue_model.rowCount() == 1
+    w.bridge.item_changed.emit(a)           # late event: stays removed
+    assert w.queue_model.rowCount() == 1
+
+
+def test_open_file_and_folder(qtbot, tmp_path, monkeypatch):
+    urls = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda u: urls.append(u.toLocalFile()) or True)
+    final = tmp_path / "f.mkv"; final.write_text("x")
+    done = item(id="d", state=State.DONE, final_file=str(final))
+    part = item(id="p", state=State.STOPPED, part_file=str(tmp_path / "sub" / "p.part"))
+    none = item(id="n", state=State.WAITING)
+    w = make_window(qtbot, [done, part, none])
+    def trigger(it, text):
+        for act in w.build_queue_menu([it]).actions():
+            if act.text() == text:
+                act.trigger()
+    trigger(done, "Apri file"); trigger(done, "Apri cartella")
+    trigger(part, "Apri cartella"); trigger(none, "Apri cartella")
+    assert urls == [str(final), str(tmp_path), str(tmp_path / "sub"), "/tmp/dl"]
+
+
+def test_log_window_caps_lines(qtbot):
+    lw = LogWindow(); qtbot.addWidget(lw)
+    for i in range(5100):
+        lw.append(f"riga {i}")
+    assert lw.text.document().blockCount() == 5000
+    assert lw.text.toPlainText().splitlines()[-1].endswith("riga 5099")
+    assert lw.text.toPlainText().splitlines()[-1].startswith("[")
+    lw.clear_button.click()
+    assert lw.text.toPlainText() == ""
+
+
+def test_log_menu_enabled_and_buffers_before_open(qtbot):
+    w = make_window(qtbot)
+    w.bridge.log.emit("ciao")
+    act = w.tool_actions["Registro…"]
+    assert act.isEnabled()
+    act.trigger()
+    assert w.log_window.isVisible() and "ciao" in w.log_window.text.toPlainText()
+    first = w.log_window
+    act.trigger()
+    assert w.log_window is first
