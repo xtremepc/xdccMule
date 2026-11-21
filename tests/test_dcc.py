@@ -313,3 +313,31 @@ def test_bot_address_loopback_allowed_explicitly():
     import xdccmule.core.dcc as dcc
     assert dcc.valid_bot_address("127.0.0.1", allow_loopback=True)
     assert not dcc.valid_bot_address("0.0.0.0", allow_loopback=True)
+
+
+async def test_receive_stops_at_point(tmp_path):
+    sender = FakeDccSender(PAYLOAD)
+    port = await sender.listen()
+    part = tmp_path / "file.bin.part"
+    stop = 100_000 + 64 * 1024
+    progress: list[Progress] = []
+    try:
+        await receive_active(offer_for(port), part, 0, progress.append, stop_at=stop)
+    finally:
+        sender.close()
+    assert part.stat().st_size == stop
+    assert part.read_bytes() == PAYLOAD[:stop]
+    assert progress[-1].received == stop
+    assert progress[-1].total == len(PAYLOAD)
+
+
+async def test_receive_stop_at_from_offset(tmp_path):
+    part = tmp_path / "file.bin.part"
+    part.write_bytes(PAYLOAD[:100_000])
+    sender = FakeDccSender(PAYLOAD, offset=100_000)
+    port = await sender.listen()
+    try:
+        await receive_active(offer_for(port), part, 100_000, lambda p: None, stop_at=200_000)
+    finally:
+        sender.close()
+    assert part.read_bytes() == PAYLOAD[:200_000]
