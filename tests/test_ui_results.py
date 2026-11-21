@@ -20,7 +20,7 @@ def test_model_columns_and_sort(qtbot):
     assert [m.headerData(i, Qt.Horizontal) for i in range(7)] == [
         "File", "Dimensione", "Bot", "Pacchetto", "Canale", "Rete", "Categoria"]
     f = ResultsFilter(); f.setSourceModel(m); f.sort(1, Qt.DescendingOrder)
-    assert f.index(0, 1).data() == "2.3G"
+    assert f.index(0, 1).data() == "2,3 GB"
 
 
 def test_numeric_sort_on_pack_number(qtbot):
@@ -178,3 +178,110 @@ def test_selection_follows_pack_when_batch_sorts_ahead(qtbot, window):
     assert window.model.pack_at(window.proxy.mapToSource(rows[0]).row()) is mine
     window.download_button.click()
     assert window.bridge.manager.added == [mine]
+
+
+# ---------------------------------------------------------------- v1.1 task 2
+def test_size_column_readable_and_sorted_numerically(qtbot):
+    m = ResultsModel(); m.append([pack(size="309M"), pack(size="2.3G"), pack(size="9M")])
+    assert m.index(0, 1).data() == "309 MB"
+    f = ResultsFilter(); f.setSourceModel(m); f.sort(1, Qt.AscendingOrder)
+    assert [f.index(i, 1).data() for i in range(3)] == ["9,0 MB", "309 MB", "2,3 GB"]
+
+
+def test_size_column_falls_back_to_list_text(qtbot):
+    m = ResultsModel(); m.append([pack(size="???")])
+    assert m.index(0, 1).data() == "???"
+
+
+def test_empty_state_initial(qtbot, window):
+    assert window.empty_state() == "Scrivi un titolo e premi Invio"
+
+
+def test_empty_state_searching(qtbot, window):
+    window.search_combo.setEditText("x"); window.search_button.click()
+    assert window.empty_state() == "Ricerca in corso…"
+
+
+def test_empty_state_no_results_message(qtbot, window):
+    window.search_combo.setEditText("883 la serie"); window.search_button.click()
+    window.bridge.list_outcome.emit(ListOutcome("n", "c", True, 0))
+    window.bridge.list_outcome.emit(ListOutcome("n", "d", False, 0, "timeout"))
+    window.bridge.search_finished.emit()
+    assert window.empty_state() == (
+        "Nessun risultato per «883 la serie». Prova con meno parole o parole diverse.")
+    assert window.statusBar().currentMessage() == (
+        "Nessun risultato — liste: 1 risposte, 1 in errore")
+
+
+def test_no_results_not_shown_while_searching(qtbot, window):
+    window.search_combo.setEditText("x"); window.search_button.click()
+    window.bridge.list_outcome.emit(ListOutcome("n", "c", True, 0))
+    assert "Nessun risultato" not in window.empty_state()
+    window.bridge.search_finished.emit()
+    assert "Nessun risultato" in window.empty_state()
+    window.search_button.click()          # new search: back to "in corso"
+    assert window.empty_state() == "Ricerca in corso…"
+
+
+def test_empty_state_hidden_with_results(qtbot, window):
+    window.search_combo.setEditText("x"); window.search_button.click()
+    window.bridge.packs_found.emit([pack()])
+    assert window.empty_state() == ""
+    assert window.empty_label.isHidden()
+    window.bridge.search_finished.emit()
+    assert window.empty_state() == ""
+
+
+def test_empty_state_filters(qtbot, window):
+    window.bridge.packs_found.emit([pack(name="alpha.mkv")])
+    window.text_filter.setText("zzz")
+    assert window.empty_state() == "Nessun risultato con questi filtri"
+    window.text_filter.setText("")
+    assert window.empty_state() == ""
+
+
+def test_queue_title_counts(qtbot, window):
+    from xdccmule.core.downloads import DownloadItem, State
+    assert window.queue_title.text() == "Download — 0 attivi · 0 in coda · 0 completati"
+    items = []
+    for i, st in enumerate([State.DOWNLOADING, State.WAITING, State.BOT_QUEUE,
+                            State.DONE, State.DONE]):
+        it = DownloadItem(id=str(i), pack=pack(num=i), state=st, total=0)
+        items.append(it)
+    window.bridge.manager.items = lambda: items
+    for it in items:
+        window.bridge.item_changed.emit(it)
+    assert window.queue_title.text() == "Download — 1 attivi · 2 in coda · 2 completati"
+
+
+def test_columns_hide_and_persist(qtbot, window):
+    saved = []
+    window.bridge.save_settings = lambda: saved.append(list(window.bridge.settings.hidden_columns))
+    hidden_list = window.bridge.settings.hidden_columns
+    menu = window.build_columns_menu()
+    acts = {a.text(): a for a in menu.actions()}
+    assert not acts["File"].isEnabled()
+    acts["Bot"].trigger()
+    assert window.results_view.isColumnHidden(2)
+    assert window.bridge.settings.hidden_columns is hidden_list
+    assert hidden_list == ["Bot"] and saved == [["Bot"]]
+    window.build_columns_menu().actions()[2].trigger()      # toggle back
+    assert not window.results_view.isColumnHidden(2) and hidden_list == []
+
+
+def test_apply_columns_ignores_file_and_unknown(qtbot, window):
+    window.apply_columns(["File", "Rete", "Boh"])
+    assert not window.results_view.isColumnHidden(0)
+    assert window.results_view.isColumnHidden(5)
+
+
+def test_toolbar_actions_exist(qtbot, window):
+    from PySide6.QtWidgets import QToolBar
+    tb = window.findChild(QToolBar)
+    assert tb is not None and not tb.isMovable()
+    assert {k for k in window.toolbar_actions} == {"search", "download", "settings",
+                                                   "archive", "log"}
+    assert all(not a.icon().isNull() for a in window.toolbar_actions.values())
+    window.search_combo.setEditText("x"); window.toolbar_actions["search"].trigger()
+    assert window.bridge.queries == ["x"]
+    assert window.toolbar_actions["search"].text() == "Ferma"

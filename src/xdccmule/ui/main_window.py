@@ -3,20 +3,28 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QUrl, Qt
-from PySide6.QtGui import QAction, QDesktopServices
+from PySide6.QtCore import QEvent, QPoint, QSize, QUrl, Qt
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QHBoxLayout, QHeaderView, QMainWindow,
-    QMenu, QPushButton, QSplitter, QTableView, QVBoxLayout, QWidget, QLineEdit, QLabel,
+    QApplication, QMenu, QPushButton, QSplitter, QTableView, QToolBar,
+    QVBoxLayout, QWidget, QLineEdit, QLabel,
 )
 
 from xdccmule.core.downloads import State
 from xdccmule.core.settings import add_history
+from xdccmule.ui.icons import icon
 from xdccmule.ui.log_window import LogWindow
 from xdccmule.ui.queue_model import ProgressDelegate, QueueModel
-from xdccmule.ui.results_model import ResultsFilter, ResultsModel
+from xdccmule.ui.results_model import COLUMNS as RESULT_COLUMNS, ResultsFilter, ResultsModel
+from xdccmule.ui.theme import apply_theme
 
 ALL = "Tutte"
+EMPTY_INITIAL = "Scrivi un titolo e premi Invio"
+EMPTY_SEARCHING = "Ricerca in corso…"
+EMPTY_FILTERS = "Nessun risultato con questi filtri"
+_ACTIVE = {State.CONNECTING, State.REQUESTED, State.DOWNLOADING}
+_QUEUED = {State.WAITING, State.BOT_QUEUE}
 _STOPPABLE = {State.WAITING, State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
 
 
@@ -29,6 +37,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("xdccMule")
         self.resize(1100, 760)
         self._searching = False
+        self._finished = False      # the last search ran to its end
+        self._query = ""
         self._ok = 0
         self._err = 0
         self._networks: set[str] = set()
@@ -45,6 +55,8 @@ class MainWindow(QMainWindow):
         self.search_combo.setEditText("")
         self.search_combo.lineEdit().setPlaceholderText("Cerca un file…")
         self.search_combo.lineEdit().returnPressed.connect(self._start_search)
+        self._search_icon_action = self.search_combo.lineEdit().addAction(
+            icon("search"), QLineEdit.LeadingPosition)
         self.search_button = QPushButton("Cerca")
         self.search_button.clicked.connect(self._toggle_search)
         self.network_combo = QComboBox(); self.network_combo.addItem(ALL)
@@ -72,15 +84,30 @@ class MainWindow(QMainWindow):
         self.results_view.setSelectionMode(QAbstractItemView.SingleSelection)
         self.results_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.results_view.setSortingEnabled(False)   # the model sorts itself (fast native keys)
-        self.results_view.verticalHeader().hide()
+        self._style_table(self.results_view)
         hdr = self.results_view.horizontalHeader()
         hdr.setSectionsClickable(True)
         hdr.setSortIndicatorShown(True)
         hdr.sortIndicatorChanged.connect(self.model.sort)
         hdr.setSectionResizeMode(QHeaderView.Interactive)
-        hdr.setStretchLastSection(True)
-        self.results_view.setColumnWidth(0, 420)
+        hdr.setSectionResizeMode(0, QHeaderView.Stretch)      # File takes the free space
+        hdr.setStretchLastSection(False)
+        hdr.setContextMenuPolicy(Qt.CustomContextMenu)
+        hdr.customContextMenuRequested.connect(self._columns_context_menu)
         self.results_view.doubleClicked.connect(self._download_index)
+
+        # empty-state message centred over the results
+        self.empty_label = QLabel(self.results_view.viewport())
+        self.empty_label.setWordWrap(True)
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setForegroundRole(QPalette.PlaceholderText)
+        self.empty_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        font = QFont(self.empty_label.font()); font.setPointSizeF(font.pointSizeF() * 1.25)
+        self.empty_label.setFont(font)
+        self.results_view.viewport().installEventFilter(self)
+        for sig in (self.proxy.rowsInserted, self.proxy.rowsRemoved, self.proxy.modelReset,
+                    self.proxy.layoutChanged, self.model.rowsInserted, self.model.modelReset):
+            sig.connect(self._update_empty_state)
 
         top = QWidget()
         lay = QVBoxLayout(top)
@@ -93,22 +120,29 @@ class MainWindow(QMainWindow):
         self.queue_view.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.queue_view.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.queue_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.queue_view.verticalHeader().hide()
+        self._style_table(self.queue_view)
         qh = self.queue_view.horizontalHeader()
         qh.setSectionResizeMode(QHeaderView.Interactive)
-        qh.setStretchLastSection(True)
-        self.queue_view.setColumnWidth(0, 380)
+        qh.setSectionResizeMode(0, QHeaderView.Stretch)
+        qh.setStretchLastSection(False)
         self.queue_view.setColumnWidth(2, 150)
+        self.queue_view.setColumnWidth(5, 220)
         self.queue_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.queue_view.customContextMenuRequested.connect(self._queue_context_menu)
         self.queue_panel = QWidget()
         self.queue_panel.setObjectName("queuePanel")
         qlay = QVBoxLayout(self.queue_panel)
         qlay.setContentsMargins(0, 0, 0, 0)
+        self.queue_title = QLabel()
+        tf = QFont(self.queue_title.font()); tf.setBold(True)
+        self.queue_title.setFont(tf)
+        self.queue_title.setContentsMargins(4, 4, 4, 0)
+        qlay.addWidget(self.queue_title)
         qlay.addWidget(self.queue_view)
         for it in bridge.manager.items():
             self.queue_model.upsert(it)
         bridge.item_changed.connect(self._on_item_changed)
+        self._update_queue_title()
 
         self.log_window = LogWindow(self)   # created hidden at startup: buffers every line
         bridge.log.connect(self.log_window.append)
@@ -123,11 +157,33 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.splitter)
 
         self._build_menus()
+        self._build_toolbar()
         self._update_status()
+        self._update_empty_state()
+        apply_theme(QApplication.instance(), bridge.settings.theme)
+        self.apply_columns(bridge.settings.hidden_columns)
 
         bridge.packs_found.connect(self._on_packs)
         bridge.list_outcome.connect(self._on_outcome)
         bridge.search_finished.connect(self._on_finished)
+
+    @staticmethod
+    def _style_table(view: QTableView) -> None:
+        view.verticalHeader().hide()
+        view.verticalHeader().setDefaultSectionSize(26)
+        view.setAlternatingRowColors(True)
+        view.setShowGrid(False)
+        view.setWordWrap(False)
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self.results_view.viewport() and event.type() == QEvent.Resize:
+            self._place_empty_label()
+        return super().eventFilter(obj, event)
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.ApplicationPaletteChange:
+            self._refresh_icons()
+        super().changeEvent(event)
 
     def closeEvent(self, event) -> None:
         if self._shutdown is None or self._closing:
@@ -160,6 +216,37 @@ class MainWindow(QMainWindow):
             self.tool_actions[name] = act
         tools.setToolTipsVisible(True)
 
+    def _build_toolbar(self) -> None:
+        self.toolbar = QToolBar("Principale", self)
+        self.toolbar.setMovable(False)
+        self.toolbar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        self.toolbar.setIconSize(QSize(22, 22))
+        self.addToolBar(self.toolbar)
+        spec = (("search", "Cerca", "search", self._toggle_search),
+                ("download", "Scarica", "download", self._download_selected),
+                ("settings", "Impostazioni", "settings", self._show_settings),
+                ("archive", "Archivio", "archive", self._show_archive),
+                ("log", "Registro", "log", self._show_log))
+        self.toolbar_actions: dict[str, QAction] = {}
+        for key, text, icon_name, slot in spec:
+            act = QAction(icon(icon_name), text, self)
+            act.setToolTip(text)
+            act.triggered.connect(lambda _=False, f=slot: f())
+            if key == "settings":
+                act.setShortcut(QKeySequence(QKeySequence.Preferences))
+                self.toolbar.addSeparator()
+            self.toolbar.addAction(act)
+            self.toolbar_actions[key] = act
+
+    def _refresh_icons(self) -> None:
+        if not hasattr(self, "toolbar_actions"):
+            return
+        names = {"search": "stop" if self._searching else "search", "download": "download",
+                 "settings": "settings", "archive": "archive", "log": "log"}
+        for key, act in self.toolbar_actions.items():
+            act.setIcon(icon(names[key]))
+        self._search_icon_action.setIcon(icon("search"))
+
     def _show_archive(self) -> None:
         from xdccmule.ui.archive_dialog import ArchiveDialog
         ArchiveDialog(self.bridge, self).exec()
@@ -173,10 +260,75 @@ class MainWindow(QMainWindow):
         self.log_window.raise_()
         self.log_window.activateWindow()
 
+    # ------------------------------------------------------------------ columns
+    def apply_columns(self, hidden: list[str]) -> None:
+        """Hide the results columns named in ``hidden`` ("File" can never be hidden)."""
+        for i, name in enumerate(RESULT_COLUMNS):
+            self.results_view.setColumnHidden(i, name != "File" and name in hidden)
+
+    def build_columns_menu(self) -> QMenu:
+        menu = QMenu(self)
+        hidden = self.bridge.settings.hidden_columns
+        for i, name in enumerate(RESULT_COLUMNS):
+            act = menu.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(name not in hidden)
+            act.setEnabled(name != "File")
+            act.toggled.connect(lambda on, n=name: self._toggle_column(n, on))
+        return menu
+
+    def _toggle_column(self, name: str, visible: bool) -> None:
+        hidden = self.bridge.settings.hidden_columns
+        if visible and name in hidden:
+            hidden.remove(name)
+        elif not visible and name not in hidden and name != "File":
+            hidden.append(name)
+        self.apply_columns(hidden)
+        self.bridge.save_settings()
+
+    def _columns_context_menu(self, pos: QPoint) -> None:
+        hdr = self.results_view.horizontalHeader()
+        self.build_columns_menu().exec(hdr.mapToGlobal(pos))
+
+    # ------------------------------------------------------------------ empty state
+    def empty_state(self) -> str:
+        """The message currently shown over the results ("" when hidden)."""
+        return "" if self.empty_label.isHidden() else self.empty_label.text()
+
+    def _update_empty_state(self) -> None:
+        if self.proxy.rowCount() > 0:
+            text = ""
+        elif self.model.rowCount() > 0:
+            text = EMPTY_FILTERS
+        elif self._searching:
+            text = EMPTY_SEARCHING
+        elif self._finished and self._query:
+            text = (f"Nessun risultato per «{self._query}». "
+                    "Prova con meno parole o parole diverse.")
+        else:
+            text = EMPTY_INITIAL
+        self.empty_label.setText(text)
+        self.empty_label.setHidden(not text)
+        self._place_empty_label()
+
+    def _place_empty_label(self) -> None:
+        vp = self.results_view.viewport()
+        self.empty_label.setGeometry(vp.rect().adjusted(24, 24, -24, -24))
+        self.empty_label.raise_()
+
     # ------------------------------------------------------------------ queue
     def _on_item_changed(self, item) -> None:
         if any(i.id == item.id for i in self.bridge.manager.items()):
             self.queue_model.upsert(item)
+        self._update_queue_title()
+
+    def _update_queue_title(self) -> None:
+        states = [self.queue_model.item_at(r).state for r in range(self.queue_model.rowCount())]
+        active = sum(s in _ACTIVE for s in states)
+        queued = sum(s in _QUEUED for s in states)
+        done = sum(s == State.DONE for s in states)
+        self.queue_title.setText(
+            f"Download — {active} attivi · {queued} in coda · {done} completati")
 
     def _selected_items(self) -> list:
         rows = sorted({i.row() for i in self.queue_view.selectionModel().selectedRows()})
@@ -218,6 +370,7 @@ class MainWindow(QMainWindow):
     def _remove(self, item, delete_partial: bool) -> None:
         self.bridge.manager.remove(item.id, delete_partial)
         self.queue_model.remove(item.id)
+        self._update_queue_title()
 
     def _folder_of(self, item) -> Path:
         if item.state == State.DONE and item.final_file:
@@ -258,6 +411,8 @@ class MainWindow(QMainWindow):
         self.search_combo.blockSignals(False)
         self.model.clear()
         self._ok = self._err = 0
+        self._query = query
+        self._finished = False
         self._reset_filter_combos()
         self._update_status()
         self._set_searching(True)
@@ -266,6 +421,10 @@ class MainWindow(QMainWindow):
     def _set_searching(self, on: bool) -> None:
         self._searching = on
         self.search_button.setText("Ferma" if on else "Cerca")
+        if hasattr(self, "toolbar_actions"):
+            self.toolbar_actions["search"].setText("Ferma" if on else "Cerca")
+            self.toolbar_actions["search"].setIcon(icon("stop" if on else "search"))
+        self._update_empty_state()
 
     def _reset_filter_combos(self) -> None:
         for combo, known in ((self.network_combo, self._networks),
@@ -298,9 +457,15 @@ class MainWindow(QMainWindow):
         self._update_status()
 
     def _on_finished(self) -> None:
+        self._finished = True
         self._set_searching(False)
+        self._update_status()
 
     def _update_status(self) -> None:
+        if self._finished and self.model.rowCount() == 0:
+            self.statusBar().showMessage(
+                f"Nessun risultato — liste: {self._ok} risposte, {self._err} in errore")
+            return
         self.statusBar().showMessage(
             f"Liste: {self._ok} risposte, {self._err} in errore — "
             f"{self.model.rowCount()} risultati")

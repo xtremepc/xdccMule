@@ -45,9 +45,9 @@ def test_remove_row(qtbot):
 
 
 def test_formatting():
-    assert format_speed(1_200_000) == "1,2 MB/s"
+    assert format_speed(1_200_000) == "1,1 MB/s"
     assert format_speed(0) == "—"
-    assert format_size(1_500_000_000) == "1,5 GB"
+    assert format_size(1_500_000_000) == "1,4 GB"
     assert format_eta(200) == "3 min 20 s"
     assert format_eta(45) == "45 s"
     assert format_eta(3900) == "1 h 05 min"

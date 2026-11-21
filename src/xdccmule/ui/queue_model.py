@@ -7,22 +7,10 @@ from PySide6.QtWidgets import (
 )
 
 from xdccmule.core.downloads import DownloadItem, State
+from xdccmule.ui.formatting import format_size
 
 COLUMNS = ["File", "Dimensione", "Avanzamento", "Velocità", "Tempo mancante", "Stato"]
 UNKNOWN = "—"
-
-
-def _num(value: float) -> str:
-    return f"{value:.1f}".replace(".", ",")
-
-
-def format_size(n: float) -> str:
-    if n <= 0:
-        return UNKNOWN
-    for unit, div in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
-        if n >= div:
-            return f"{_num(n / div)} {unit}"
-    return f"{int(n)} B"
 
 
 def format_speed(bps: float) -> str:
