@@ -26,11 +26,15 @@ SCRIPT = textwrap.dedent("""
 
 
 def test_app_quits_cleanly(tmp_path):
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
-    proc = subprocess.run([sys.executable, "-c", SCRIPT, str(tmp_path)], env=env,
+    # the original exit crash was ~30% non-deterministic: one run is probabilistic coverage
+    home = tmp_path / "home"
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", HOME=str(home),
+               XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
+               XDG_CACHE_HOME=str(home / ".cache"))
+    proc = subprocess.run([sys.executable, "-c", SCRIPT, str(tmp_path / "app")], env=env,
                           capture_output=True, text=True, timeout=60)
     out = proc.stdout + proc.stderr
     assert proc.returncode == 0, out
     assert "MAIN-RETURNED" in out
     assert "shared QObject" not in out
-    assert list(tmp_path.rglob("queue.json")), out
+    assert list((tmp_path / "app").rglob("queue.json")), out
