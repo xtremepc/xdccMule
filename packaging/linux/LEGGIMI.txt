@@ -23,8 +23,9 @@ Installare
 
 Opzioni:
   --cartella DIR   dove salvare i download (predefinita /srv/xdccmule; senza l'opzione la
-                   prima installazione la chiede)
-  --porta N        porta web (predefinita 9999)
+                   prima installazione la chiede). Non in /usr, /boot, /efi o /etc: per il
+                   servizio sono di sola lettura.
+  --porta N        porta web, da 1024 a 65535 (predefinita 9999)
   --nome NOME      altro nome con cui apri la pagina, es. raspberry.fritz.box (ripetibile).
                    IP, localhost, il nome del computer e <nome>.local vanno già bene.
 
@@ -35,6 +36,8 @@ Aggiornare
 ----------
 Estrai il pacchetto nuovo e rilancia «sudo bash install.sh» dalla sua cartella.
 Dati, password, coda e impostazioni restano; il servizio riparte con la versione nuova.
+Il programma nuovo si prepara accanto a quello in uso: se l'aggiornamento non riesce (per
+esempio manca internet), resta in funzione la versione di prima.
 
 
 Comandi
@@ -55,6 +58,11 @@ Dove sono le cose
   /srv/xdccmule              download (se non hai scelto un'altra cartella)
   /etc/xdccmule.conf         porta, cartella e nomi (PORTA, CARTELLA, NOMI)
 
+/etc/xdccmule.conf si può modificare a mano (poi: sudo xdccmule-servizio riavvia). Quando
+install.sh lo riscrive (con --porta, --cartella, --nome, o se cambia il nome del computer)
+tiene solo PORTA, CARTELLA e NOMI: le righe aggiunte a mano si perdono. --nome aggiunge un
+nome a quelli già presenti; per toglierne uno modifica NOMI nel file.
+
 Il servizio gira come utente «xdccmule». Se nelle Impostazioni scegli un'altra cartella dei
 download, deve essere scrivibile da quell'utente:
   sudo mkdir -p /percorso/cartella && sudo chown xdccmule: /percorso/cartella
@@ -68,6 +76,9 @@ In alternativa usa le destinazioni «Copia su» (SMB o SFTP) dalle Impostazioni 
 
 Se alla fine dell'installazione compare «Non disponibile su questo sistema», manca una parte
 che su questo processore non si è potuta installare (per esempio SFTP): il resto funziona.
+Caso tipico: Debian 12 a 32 bit senza parti già pronte (Raspberry Pi OS le prende da piwheels).
+Lì cryptography non si compila e lo script usa quella del sistema, che va bene per SMB ma è
+troppo vecchia per l'asyncssh recente: SFTP può restare non disponibile, SMB funziona.
 
 
 Disinstallare

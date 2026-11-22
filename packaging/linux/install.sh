@@ -35,15 +35,35 @@ Installazione di xdccMule web come servizio (Raspberry Pi OS, Debian 12 o più r
 Uso: sudo bash install.sh [opzioni]
 
   --cartella DIR   cartella dei download (predefinita /srv/xdccmule o quella già scelta)
-  --porta N        porta dell'interfaccia web (predefinita 9999 o quella già scelta)
+  --porta N        porta dell'interfaccia web, da 1024 a 65535
+                   (predefinita 9999 o quella già scelta)
   --nome NOME      altro nome con cui raggiungi il computer, es. raspberry.fritz.box
                    (ripetibile; <nome del computer>.local è sempre accettato)
   --disinstalla    toglie servizio, programma e utente; lascia dati e download
-  --elimina-dati   con --disinstalla toglie anche /var/lib/xdccmule (mai i download)
+  --elimina-dati   con --disinstalla toglie anche /var/lib/xdccmule e /etc/xdccmule.conf
+                   (mai i download)
   -h, --help       questo aiuto
 
 Rilanciare lo script con un pacchetto nuovo aggiorna xdccMule e conserva dati e impostazioni.
 FINE
+}
+
+# la cartella dei download: percorso completo, non / e non dove il servizio non può scrivere
+# (ProtectSystem=full rende /usr, /boot, /efi e /etc di sola lettura). Risultato in CARTELLA_OK.
+controlla_cartella() {
+    local c="$1"
+    if [[ "$c" != /* ]]; then
+        errore "la cartella va indicata con il percorso completo (es. /srv/xdccmule)."
+    fi
+    while [[ "$c" == */ && "$c" != / ]]; do c="${c%/}"; done
+    if [[ "$c" == / ]]; then
+        errore "la cartella dei download non può essere / (es. /srv/xdccmule)."
+    fi
+    case "$c/" in
+        /usr/*|/boot/*|/efi/*|/etc/*)
+            errore "la cartella dei download non può stare in /usr, /boot, /efi o /etc: per il servizio sono di sola lettura (es. /srv/xdccmule)." ;;
+    esac
+    CARTELLA_OK="$c"
 }
 
 # ---------------------------------------------------------------- opzioni
@@ -70,20 +90,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -n "$OPT_PORTA" ]]; then
-    if [[ ! "$OPT_PORTA" =~ ^[0-9]{1,5}$ ]] || (( 10#$OPT_PORTA < 1 || 10#$OPT_PORTA > 65535 ))
+    if [[ ! "$OPT_PORTA" =~ ^[0-9]{1,5}$ ]] || (( 10#$OPT_PORTA < 1024 || 10#$OPT_PORTA > 65535 ))
     then
-        errore "porta non valida: $OPT_PORTA (un numero da 1 a 65535)."
+        errore "porta non valida: $OPT_PORTA (un numero da 1024 a 65535; le porte più basse sono riservate al sistema)."
     fi
     OPT_PORTA="$((10#$OPT_PORTA))"
 fi
 if [[ -n "$OPT_CARTELLA" ]]; then
-    if [[ "$OPT_CARTELLA" != /* ]]; then
-        errore "la cartella va indicata con il percorso completo (es. /srv/xdccmule)."
-    fi
-    OPT_CARTELLA="${OPT_CARTELLA%/}"
-    if [[ -z "$OPT_CARTELLA" ]]; then
-        errore "la cartella dei download non può essere /."
-    fi
+    controlla_cartella "$OPT_CARTELLA"
+    OPT_CARTELLA="$CARTELLA_OK"
 fi
 for n in ${OPT_NOMI[@]+"${OPT_NOMI[@]}"}; do
     if [[ ! "$n" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
@@ -204,9 +219,8 @@ elif [[ -n "$CONF_CARTELLA" ]]; then
     CARTELLA="$CONF_CARTELLA"
 elif [[ -t 0 ]]; then
     read -r -p "Cartella dei download [$CARTELLA_PREDEFINITA]: " risposta || risposta=""
-    CARTELLA="${risposta:-$CARTELLA_PREDEFINITA}"
-    [[ "$CARTELLA" == /* ]] || errore "la cartella va indicata con il percorso completo."
-    CARTELLA="${CARTELLA%/}"
+    controlla_cartella "${risposta:-$CARTELLA_PREDEFINITA}"
+    CARTELLA="$CARTELLA_OK"
 else
     CARTELLA="$CARTELLA_PREDEFINITA"
 fi
@@ -299,23 +313,48 @@ passo "Programma in $PROGRAMMA (può volerci qualche minuto)"
 install -d -m 0755 "$PROGRAMMA"
 export PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_ROOT_USER_ACTION=ignore
 
-crea_venv() {
-    rm -rf "$VENV"
-    python3 -m venv "$@" "$VENV" || errore "non riesco a creare l'ambiente Python in $VENV."
+# il programma nuovo si prepara accanto a quello in uso ($VENV è un collegamento) e prende il
+# suo posto solo se è completo: un aggiornamento non riuscito lascia la versione precedente
+NUOVO="$PROGRAMMA/venv-$(date +%Y%m%d%H%M%S)"
+PRECEDENTE=""
+SCAMBIATO=0
+REGISTRO_PIP="$(mktemp)"
+pulisci() {
+    rm -f "$REGISTRO_PIP"
+    if [[ "$SCAMBIATO" == 0 ]]; then
+        rm -rf "$NUOVO"
+    fi
 }
-venv_di_sistema() { grep -qi '^include-system-site-packages *= *true' "$VENV/pyvenv.cfg" 2>/dev/null; }
-pip() { "$VENV/bin/python" -m pip "$@"; }
-importa() { "$VENV/bin/python" -c "import $1" >/dev/null 2>&1; }
+trap pulisci EXIT
+IN_USO="$(readlink -f "$VENV" 2>/dev/null || true)"
+for d in "$PROGRAMMA"/venv-*; do          # resti di installazioni interrotte
+    if [[ -d "$d" && "$d" != "$IN_USO" ]]; then
+        rm -rf "$d"
+    fi
+done
 
-if [[ ! -x "$VENV/bin/python" ]] || ! "$VENV/bin/python" -c 'import pip' >/dev/null 2>&1; then
+venv_di_sistema() { grep -qi '^include-system-site-packages *= *true' "$1/pyvenv.cfg" 2>/dev/null; }
+crea_venv() {
+    rm -rf "$NUOVO"
+    python3 -m venv "$@" "$NUOVO" || errore "non riesco a creare l'ambiente Python in $NUOVO."
+}
+pip() { "$NUOVO/bin/python" -m pip "$@"; }
+importa() { "$NUOVO/bin/python" -c "import $1" >/dev/null 2>&1; }
+installa_web() { pip install "$RUOTA[web]" 2>&1 | tee "$REGISTRO_PIP"; }
+# pip è fallito proprio su cryptography (niente wheel pronta, compilazione non riuscita)?
+colpa_di_cryptography() {
+    grep -Eqi '(failed to build|failed building wheel for|could not build wheels for|no matching distribution found for|satisfies the requirement)[[:space:]]+cryptography|based projects \(.*cryptography' \
+        "$REGISTRO_PIP"
+}
+
+# un ambiente che usava già cryptography del sistema riparte uguale
+if [[ -f "$VENV/pyvenv.cfg" ]] && venv_di_sistema "$VENV"; then
+    crea_venv --system-site-packages
+else
     crea_venv
 fi
-
-installa_web() {
-    pip install --upgrade "$RUOTA[web]"
-}
 if ! installa_web; then
-    if ! importa cryptography && ! venv_di_sistema; then
+    if colpa_di_cryptography && ! venv_di_sistema "$NUOVO"; then
         avviso "cryptography non si installa: uso quella del sistema (python3-cryptography)."
         apt_installa python3-cryptography || avviso "python3-cryptography non disponibile con apt."
         crea_venv --system-site-packages
@@ -324,18 +363,15 @@ if ! installa_web; then
 fi
 # quello che non è entrato tutto insieme si installa un pezzo per volta: mai a metà
 if ! importa aiohttp || ! importa asyncssh || ! importa smbclient; then
-    if ! pip install --upgrade --no-deps "$RUOTA" || ! pip install --upgrade httpx certifi; then
+    if ! pip install --no-deps "$RUOTA" || ! pip install httpx certifi; then
         errore "non riesco a installare il programma (httpx, certifi): controlla la connessione a internet."
     fi
     importa aiohttp || pip install "aiohttp>=3.9" || true
     importa smbclient || pip install "smbprotocol>=1.13" || true
     importa asyncssh || pip install "asyncssh>=2.14" || true
 fi
-# la wheel stessa sempre al posto giusto (anche con lo stesso numero di versione)
-pip install --force-reinstall --no-deps -q "$RUOTA" \
-    || errore "non riesco a installare xdccMule nell'ambiente Python."
 # bcrypt per le chiavi OpenSSH cifrate: tentato a parte, senza è solo una mancanza minore
-pip install --upgrade "$RUOTA[sshkeys]" >/dev/null 2>&1 || true
+pip install "$RUOTA[sshkeys]" >/dev/null 2>&1 || true
 
 MANCA=()
 importa aiohttp \
@@ -366,31 +402,21 @@ if [[ ! -f "$CONF" || "$PORTA" != "$CONF_PORTA" || "$CARTELLA" != "$CONF_CARTELL
     mv -f "$CONF.nuovo" "$CONF"
 fi
 
-if servizio_systemd; then
-    UNITA_C_ERA=0
-    if [[ -f "$UNITA" ]]; then
-        UNITA_C_ERA=1
-    fi
-    install -m 0644 "$QUI/xdccmule.service" "$UNITA"
-    systemctl daemon-reload
-    if [[ "$UNITA_C_ERA" == 1 || "$AGGIORNAMENTO" == 1 ]]; then
-        systemctl enable xdccmule.service >/dev/null 2>&1 || true
-        systemctl reset-failed xdccmule.service >/dev/null 2>&1 || true
-        systemctl restart xdccmule.service \
-            || errore "il servizio non riparte: guarda «sudo xdccmule-servizio registro»."
+avvia_servizio() {
+    if servizio_systemd; then
+        if [[ "$UNITA_C_ERA" == 1 || "$AGGIORNAMENTO" == 1 ]]; then
+            systemctl enable xdccmule.service >/dev/null 2>&1 || true
+            systemctl reset-failed xdccmule.service >/dev/null 2>&1 || true
+            systemctl restart xdccmule.service
+        else
+            systemctl enable --now xdccmule.service
+        fi
     else
-        systemctl enable --now xdccmule.service \
-            || errore "il servizio non parte: guarda «sudo xdccmule-servizio registro»."
+        XDCCMULE_SENZA_SYSTEMD=1 "$COMANDO" riavvia >/dev/null
     fi
-else
-    XDCCMULE_SENZA_SYSTEMD=1 "$COMANDO" riavvia >/dev/null \
-        || errore "xdccMule non parte: guarda $DATI/servizio.log."
-fi
-
-# ---------------------------------------------------------------- 5. attesa e riassunto
-passo "Attendo che xdccMule risponda"
-"$VENV/bin/python" - "$PORTA" <<'FINE' \
-    || errore "xdccMule non risponde sulla porta $PORTA dopo 60 secondi: guarda «sudo xdccmule-servizio registro»."
+}
+attendi_risposta() {
+    "$VENV/bin/python" - "$PORTA" <<'FINE'
 import sys, time, urllib.request
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 url = f"http://127.0.0.1:{sys.argv[1]}/api/auth/state"
@@ -405,6 +431,52 @@ while time.monotonic() < fine:
     time.sleep(1)
 sys.exit(1)
 FINE
+}
+rimetti_precedente() {
+    [[ -n "$PRECEDENTE" && -d "$PRECEDENTE" ]] || return 1
+    if [[ "$PRECEDENTE" == "$PROGRAMMA/venv-precedente" ]]; then
+        rm -f "$VENV"
+        mv "$PRECEDENTE" "$VENV"
+    else
+        ln -sfn "$PRECEDENTE" "$VENV"
+    fi
+    rm -rf "$NUOVO"
+    PRECEDENTE=""
+}
+
+UNITA_C_ERA=0
+if servizio_systemd; then
+    if [[ -f "$UNITA" ]]; then
+        UNITA_C_ERA=1
+    fi
+    install -m 0644 "$QUI/xdccmule.service" "$UNITA"
+    systemctl daemon-reload
+fi
+
+# scambio: il collegamento $VENV passa al programma nuovo
+if [[ -L "$VENV" ]]; then
+    PRECEDENTE="$(readlink -f "$VENV")"
+elif [[ -d "$VENV" ]]; then                # installazione vecchia con la cartella vera
+    PRECEDENTE="$PROGRAMMA/venv-precedente"
+    rm -rf "$PRECEDENTE"
+    mv "$VENV" "$PRECEDENTE"
+fi
+ln -sfn "$NUOVO" "$VENV"
+SCAMBIATO=1
+
+passo "Attendo che xdccMule risponda"
+if ! avvia_servizio || ! attendi_risposta; then
+    if rimetti_precedente; then
+        avviso "la versione nuova non parte: rimetto quella di prima."
+        if avvia_servizio && attendi_risposta; then
+            errore "aggiornamento non riuscito: è di nuovo in funzione la versione precedente. Guarda «sudo xdccmule-servizio registro»."
+        fi
+    fi
+    errore "xdccMule non risponde sulla porta $PORTA dopo 60 secondi: guarda «sudo xdccmule-servizio registro»."
+fi
+if [[ -n "$PRECEDENTE" ]]; then
+    rm -rf "$PRECEDENTE"
+fi
 
 CODICE=""
 for _ in 1 2 3 4 5 6 7 8 9 10; do

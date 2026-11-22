@@ -179,13 +179,36 @@ def test_install_without_root_stops_with_a_message():
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="la prova vuole un utente normale")
-@pytest.mark.parametrize("args", [["--porta", "abc"], ["--porta", "70000"],
-                                  ["--cartella", "relativa"], ["--boh"],
+@pytest.mark.parametrize("args", [["--porta", "abc"], ["--porta", "70000"], ["--porta", "80"],
+                                  ["--porta", "1023"], ["--porta", "0"],
+                                  ["--cartella", "relativa"], ["--cartella", "/"],
+                                  ["--cartella", "//"], ["--cartella", "/usr/local/scaricati"],
+                                  ["--cartella", "/boot"], ["--cartella", "/etc/x/"],
+                                  ["--cartella", "/efi/x"], ["--boh"],
                                   ["--elimina-dati"], ["--nome", "a b"]])
 def test_install_refuses_bad_options(args):
+    # validation comes before the root check: it runs here without touching anything
     r = run([BASH, str(LINUX / "install.sh"), *args], timeout=30)
     assert r.returncode != 0
     assert "Errore" in r.stderr
+    assert "amministratore" not in r.stderr
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="la prova vuole un utente normale")
+@pytest.mark.parametrize("args", [["--porta", "1024"], ["--porta", "65535"],
+                                  ["--cartella", "/usrdati"], ["--cartella", "/srv/x/"],
+                                  ["--cartella", "/mnt/nas/scaricati"]])
+def test_install_accepts_good_options_up_to_the_root_check(args):
+    r = run([BASH, str(LINUX / "install.sh"), *args], timeout=30)
+    assert r.returncode != 0
+    assert "amministratore" in r.stderr
+
+
+def test_install_folder_messages_are_clear():
+    r = run([BASH, str(LINUX / "install.sh"), "--cartella", "/usr/x"], timeout=30)
+    assert "sola lettura" in r.stderr
+    r = run([BASH, str(LINUX / "install.sh"), "--porta", "80"], timeout=30)
+    assert "1024" in r.stderr
 
 
 def test_install_help_is_italian():
@@ -193,6 +216,8 @@ def test_install_help_is_italian():
     assert r.returncode == 0
     for opt in ("--cartella", "--porta", "--nome", "--disinstalla", "--elimina-dati"):
         assert opt in r.stdout
+    line = r.stdout[r.stdout.index("  --elimina-dati"):]
+    assert "/etc/xdccmule.conf" in line.split("-h, --help")[0]
 
 
 def test_install_uses_the_target_paths():
@@ -203,6 +228,38 @@ def test_install_uses_the_target_paths():
               "python3-cryptography", "python3-venv", "python3-pip"):
         assert p in text, p
     assert re.search(r"\[web\]", text) and re.search(r"\[sshkeys\]", text)
+
+
+def test_install_falls_back_to_system_cryptography_only_for_cryptography(tmp_path):
+    text = (LINUX / "install.sh").read_text(encoding="utf-8")
+    m = re.search(r"colpa_di_cryptography\(\) \{\n\s+grep -Eqi '([^']+)'", text)
+    assert m, "funzione colpa_di_cryptography non trovata"
+    assert "if colpa_di_cryptography" in text
+
+    def matches(pip_output: str) -> bool:     # the same grep -E the installer runs
+        f = tmp_path / "pip.log"
+        f.write_text(pip_output, encoding="utf-8")
+        return run(["grep", "-Eqi", m.group(1), str(f)], timeout=10).returncode == 0
+
+    assert matches("  error: subprocess-exited-with-error\n"
+                   "  ERROR: Failed building wheel for cryptography\n")
+    assert matches("ERROR: Failed to build installable wheels for some pyproject.toml "
+                   "based projects (cryptography)\n")
+    assert matches("ERROR: No matching distribution found for cryptography>=39\n")
+    assert not matches("ERROR: Could not find a version that satisfies the requirement "
+                       "aiohttp>=3.9 (from versions: none)\n"
+                       "ERROR: No matching distribution found for aiohttp>=3.9\n")
+    assert not matches("Collecting cryptography>=39\n  Downloading cryptography-44.whl\n"
+                       "WARNING: Retrying ... NewConnectionError\n")
+
+
+def test_install_prepares_the_new_program_beside_the_old_one():
+    text = (LINUX / "install.sh").read_text(encoding="utf-8")
+    assert 'NUOVO="$PROGRAMMA/venv-' in text
+    assert 'ln -sfn "$NUOVO" "$VENV"' in text
+    assert "rimetti_precedente" in text
+    # the new environment is built in $NUOVO, never by deleting the one in use first
+    assert 'rm -rf "$VENV"' not in text
 
 
 def test_servizio_knows_its_commands():
