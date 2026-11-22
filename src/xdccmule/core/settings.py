@@ -50,7 +50,7 @@ class Settings:
     web_password_hash: str = ""            # "scrypt$<salt hex>$<hash hex>", "" = not set yet
     # network destinations (core.destinations: stored dicts, secrets included, file 0600);
     # the local folder ("locale", download_dir) is implicit and never stored here
-    destinations: list[dict] = field(default_factory=list)
+    destinations: list[dict] = field(default_factory=list, repr=False)
     default_destination: str = LOCAL_DESTINATION
 
 

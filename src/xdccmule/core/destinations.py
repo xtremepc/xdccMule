@@ -1,41 +1,46 @@
 """Where completed downloads end up: the local folder or a network share (no Qt).
 
 A destination is the local download folder ("Questo computer", id ``locale``, always
-present) or a server reached with SMB (``smbprotocol.smbclient``), SFTP (``asyncssh``)
-or FTP/FTPS (``ftplib``). Network libraries are imported only when used: the desktop
-app runs without them.
+present, the only local one) or a server reached with SMB (``smbprotocol.smbclient``),
+SFTP (``asyncssh``) or FTP/FTPS (``ftplib``). Network libraries are imported only when
+used: the desktop app runs without them.
 
 Copies write ``<name>.parte-xdccmule`` first, check the remote size, then rename to the
 first free name (``a.mkv``, ``a (1).mkv`` …): never overwrite, never a half file under
-the final name. Blocking libraries (ftplib, smbclient, local copy) run in a thread that
-stops between chunks when the asyncio task is cancelled.
+the final name. Two copies of the same name to the same folder run one after the other.
+Blocking libraries (ftplib, smbclient, local copy) run in a thread that stops between
+chunks when the asyncio task is cancelled.
 
 Errors are ``UploadError`` with an Italian ``reason`` (never a secret) and ``temporary``:
 a network problem is worth retrying, wrong credentials or a folder that cannot be
 written are not.
 
-SFTP trusts the server key on first use: when ``host_key`` is empty, a successful
-``test``/``upload`` stores the key fingerprint ("SHA256:…") in ``dest.host_key`` (the
-caller saves the destination when it changed); afterwards a different key is refused.
+Server identity (SFTP host key, FTPS certificate that normal checks refuse) is never
+trusted silently: ``test(dest)`` reports the fingerprint with ``needs_trust``; the user
+confirms and ``test(dest, trust=fingerprint)`` pins it in ``dest.host_key`` /
+``dest.tls_fingerprint`` (``ProbeResult.pinned``: the caller saves the destination).
+``upload`` refuses an SFTP server whose key was never confirmed, and any server whose
+pinned fingerprint changed.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import ftplib
+import hashlib
 import io
 import logging
 import os
 import re
 import secrets
-import shutil
 import socket
 import ssl
 import string
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
@@ -52,12 +57,25 @@ LOCAL_NAME = "Questo computer"
 SECRETS = ("password", "key", "passphrase")
 TEMP_SUFFIX = ".parte-xdccmule"
 NAME_MAX = 60
+NAME_BYTES = 255               # file name limit (UTF-8 bytes; SMB: 255 UTF-16 units, looser)
 TIMEOUT = 30.0                 # seconds: connection and every network operation
 CLEANUP_TIMEOUT = 5.0          # removing the temp file after an error or a cancel
 CHUNK = 256 * 1024
 PROGRESS_INTERVAL = 0.25       # at most ~4 progress calls per second (+ the final one)
-MAX_NAME_TRIES = 1000
+MAX_NAME_TRIES = 1000          # a (1) … a (999)
 OK_MESSAGE = "Connessione riuscita"
+SOURCE_GONE = "il file da copiare non è più sul disco locale"
+SFTP_UNCONFIRMED = "impronta del server non ancora confermata: usa «Prova connessione»"
+SFTP_CHANGED = "l'impronta del server è cambiata"
+TLS_UNVERIFIED = ("certificato del server non verificabile: usa «Prova connessione» "
+                  "per fidarti")
+TLS_CHANGED = "il certificato del server è cambiato"
+TRUST_NEW_SFTP = ("Server mai visto: controlla l'impronta e scegli «Fidati di questo "
+                  "server»")
+TRUST_NEW_TLS = ("Certificato del server non verificabile (autofirmato?): controlla "
+                 "l'impronta e scegli «Fidati di questo server»")
+TRUST_CHANGED = ("L'impronta del server è cambiata: se non l'hai cambiato tu, qualcuno "
+                 "potrebbe spacciarsi per lui")
 
 ProgressCallback = Callable[[int, int], None]
 
@@ -65,6 +83,7 @@ _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 _SHARE_BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
 _HOST_BAD = re.compile(r"[\s/\\@\x00-\x1f\x7f]")
 _ID_CHARS = string.ascii_lowercase + string.digits
+_NAME_RESERVE = len(f" ({MAX_NAME_TRIES - 1})") + len(TEMP_SUFFIX)
 
 
 @dataclass
@@ -77,13 +96,25 @@ class Destination:
     share: str = ""            # SMB share
     path: str = ""             # folder (SMB: inside the share; local: absolute)
     user: str = ""
-    password: str = ""
+    password: str = field(default="", repr=False)
     domain: str = ""           # SMB, optional
-    key: str = ""              # SFTP private key (pasted text)
-    passphrase: str = ""       # of the private key, optional
+    key: str = field(default="", repr=False)          # SFTP private key (pasted text)
+    passphrase: str = field(default="", repr=False)   # of the private key, optional
     ftps: bool = False
     keep_local: bool = False   # also keep the file in the local folder
-    host_key: str = ""         # SFTP server key fingerprint "SHA256:…", "" = not known yet
+    host_key: str = ""         # SFTP server key "SHA256:…" confirmed by the user
+    tls_fingerprint: str = ""  # FTPS certificate "SHA256:AB:…" confirmed by the user
+
+
+@dataclass
+class ProbeResult:
+    """What ``test`` found; ``message`` is Italian and has no secret."""
+    ok: bool
+    message: str
+    temporary: bool = False
+    fingerprint: str = ""      # what the server presented (SFTP key / FTPS certificate)
+    needs_trust: bool = False  # not trusted (new or changed): ask, then test(trust=…)
+    pinned: bool = False       # dest.host_key / tls_fingerprint was just set: save dest
 
 
 class UploadError(Exception):
@@ -115,22 +146,22 @@ def local_destination(settings: Settings) -> Destination:
 
 _TYPES = {f.name: (bool if f.type == "bool" else int if f.type == "int" else str)
           for f in fields(Destination)}
+_NOT_FROM_CLIENT = ("id", "host_key", "tls_fingerprint")
+
+
+def _typed_ok(value: Any, kind: type) -> bool:
+    if kind is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    return isinstance(value, kind)
 
 
 def from_stored(data: dict) -> Destination | None:
-    """A Destination from its ``settings.destinations`` dict; None when unusable."""
-    if not isinstance(data, dict) or data.get("kind") not in KINDS:
+    """A network Destination from its ``settings.destinations`` dict; None when unusable."""
+    if not isinstance(data, dict) or data.get("kind") not in KINDS or \
+            data.get("kind") == "local":
         return None
-    values: dict[str, Any] = {}
-    for key, kind in _TYPES.items():
-        value = data.get(key)
-        if kind is int:
-            ok = isinstance(value, int) and not isinstance(value, bool)
-        else:
-            ok = isinstance(value, kind)
-        if ok:
-            values[key] = value
-    if not values.get("id"):
+    values = {k: data[k] for k, kind in _TYPES.items() if _typed_ok(data.get(k), kind)}
+    if not values.get("id") or values["id"] == LOCAL_DESTINATION:
         return None
     values.setdefault("name", values["id"])
     return Destination(**values)
@@ -144,10 +175,7 @@ def to_stored(dest: Destination) -> dict:
 def list_destinations(settings: Settings) -> list[Destination]:
     """The local folder first, then the stored network destinations."""
     out = [local_destination(settings)]
-    for data in settings.destinations:
-        dest = from_stored(data)
-        if dest is not None and dest.id != LOCAL_DESTINATION:
-            out.append(dest)
+    out += [d for d in map(from_stored, settings.destinations) if d is not None]
     return out
 
 
@@ -155,39 +183,34 @@ def get_destination(settings: Settings, dest_id: str) -> Destination | None:
     return next((d for d in list_destinations(settings) if d.id == dest_id), None)
 
 
-def merged(previous: Destination | None, data: dict, existing_ids: set[str] = frozenset()
-           ) -> Destination:
+def merged(previous: Destination | None, data: dict,
+           existing_ids: set[str] | frozenset[str] = frozenset()) -> Destination:
     """A destination built from a form/API ``data`` dict over ``previous``.
 
-    An empty (or missing) secret keeps the previous one; ``id`` and ``host_key`` never
-    come from ``data`` (a new id is generated; the server key is forgotten when the kind,
-    server or port change). Unknown keys and wrong types are ignored: call ``validate``.
+    An empty (or missing) secret keeps the previous one; ``id``, ``host_key`` and
+    ``tls_fingerprint`` never come from ``data`` (a new id is generated; a trusted
+    fingerprint is forgotten when the kind, server, port or FTPS change). Unknown keys
+    and wrong types are ignored: call ``validate``.
     """
     base = previous or Destination(id=new_id(set(existing_ids)), name="", kind="ftp")
     values = asdict(base)
     for key, kind in _TYPES.items():
-        if key in ("id", "host_key") or key not in data:
+        if key in _NOT_FROM_CLIENT or key not in data:
             continue
         value = data[key]
-        if kind is int:
-            if isinstance(value, str) and value.strip().isdigit():
-                value = int(value.strip())
-            elif isinstance(value, str) and not value.strip():
-                value = 0
-            ok = isinstance(value, int) and not isinstance(value, bool)
-        else:
-            ok = isinstance(value, kind)
-        if not ok:
-            continue
-        if key in SECRETS and value == "":
+        if kind is int and isinstance(value, str):
+            value = int(value.strip()) if value.strip().isdigit() else \
+                0 if not value.strip() else value
+        if not _typed_ok(value, kind) or (key in SECRETS and value == ""):
             continue
         values[key] = value.strip() if kind is str and key not in SECRETS else value
-    if data.get("kind") in KINDS:
-        values["kind"] = data["kind"]
     dest = Destination(**values)
-    if previous is not None and (dest.kind, dest.host, dest.port) != (
-            previous.kind, previous.host, previous.port):
-        dest.host_key = ""
+    if previous is not None:
+        if (dest.kind, dest.host, dest.port) != (previous.kind, previous.host, previous.port):
+            dest.host_key = ""
+        if (dest.kind, dest.host, dest.port, dest.ftps) != (
+                previous.kind, previous.host, previous.port, previous.ftps):
+            dest.tls_fingerprint = ""
     return dest
 
 
@@ -224,9 +247,16 @@ def _path_parts(path: str) -> list[str] | None:
     return None if any(p == ".." for p in parts) else parts
 
 
+def _key_shape_ok(key: str) -> bool:
+    text = key.strip()
+    return (text.startswith("-----BEGIN ") and "PRIVATE KEY-----" in text
+            and "-----END " in text) or text.startswith("PuTTY-User-Key-File-")
+
+
 def validate(dest: Destination) -> list[str]:
-    """Italian messages, empty when the destination can be used."""
-    if dest.kind not in KINDS:
+    """Italian messages, empty when the destination can be used (cheap: no key parsing,
+    see ``key_problem``)."""
+    if dest.kind not in KINDS or (dest.kind == "local" and dest.id != LOCAL_DESTINATION):
         return ["Tipo di destinazione non valido"]
     errors = []
     name = dest.name.strip() if isinstance(dest.name, str) else ""
@@ -262,43 +292,62 @@ def validate(dest: Destination) -> list[str]:
     if dest.kind == "sftp":
         if not dest.password and not dest.key.strip():
             errors.append("Serve la password o la chiave privata")
-        elif dest.key.strip():
-            problem = _key_problem(dest.key, dest.passphrase)
-            if problem:
-                errors.append(problem)
+        elif dest.key.strip() and not _key_shape_ok(dest.key):
+            errors.append("Chiave privata non valida")
     return errors
-
-
-def _key_problem(key: str, passphrase: str) -> str:
-    try:
-        asyncssh = _asyncssh()
-    except UploadError as e:
-        return e.reason
-    try:
-        asyncssh.import_private_key(key.strip(), passphrase or None)
-    except (ValueError, TypeError) as e:
-        return _key_message(e)
-    return ""
 
 
 def _key_message(exc: Exception) -> str:
     """Italian text for an asyncssh key import error (its message has no secret)."""
-    text = str(exc)
-    if "bcrypt" in text:       # encrypted OpenSSH keys need the optional bcrypt package
+    text = str(exc).lower()
+    if "bcrypt" in text:       # encrypted OpenSSH keys need the bcrypt package
         return ("Chiave privata cifrata in formato OpenSSH non supportata: "
                 "togli la passphrase o usa il formato PEM")
-    if "Passphrase must be specified" in text:
+    if "passphrase must be specified" in text:
         return "La chiave privata richiede la passphrase"
-    if type(exc).__name__ == "KeyEncryptionError" or "decrypt" in text.lower() or \
-            "incorrect passphrase" in text.lower():
+    if type(exc).__name__ == "KeyEncryptionError" or "decrypt" in text or \
+            "incorrect passphrase" in text:
         return "Passphrase della chiave privata errata"
     return "Chiave privata non valida"
+
+
+def _import_key(key: str, passphrase: str):
+    asyncssh = _asyncssh()
+    try:
+        return asyncssh.import_private_key(key.strip(), passphrase or None)
+    except (ValueError, TypeError) as e:
+        raise UploadError(_key_message(e), False) from None
+
+
+async def key_problem(dest: Destination) -> str:
+    """The full private key check (slow for encrypted keys: run in a thread); "" = ok."""
+    if not dest.key.strip():
+        return ""
+    try:
+        await asyncio.to_thread(_import_key, dest.key, dest.passphrase)
+    except UploadError as e:
+        return e.reason
+    return ""
 
 
 def _check(dest: Destination) -> None:
     errors = validate(dest)
     if errors:
         raise UploadError(errors[0], temporary=False)
+
+
+def _fit(name: str, reserve: int = 0) -> str:
+    """``name`` shortened (the stem, keeping a short extension) so that it fits
+    NAME_BYTES - ``reserve`` UTF-8 bytes."""
+    limit = NAME_BYTES - reserve
+    if len(name.encode()) <= limit:
+        return name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    if len(suffix.encode()) > 16:
+        stem, suffix = name, ""
+    while stem and len((stem + suffix).encode()) > limit:
+        stem = stem[:-1]
+    return (stem.rstrip(" .") or "file") + suffix
 
 
 # --- shared copy logic ----------------------------------------------------------------
@@ -329,12 +378,34 @@ def _candidates(name: str):
         yield f"{stem} ({n}){suffix}"
 
 
+# (dest id, folder, name) → [lock, users]: same-name copies to one folder take turns
+_name_locks: dict[tuple, list] = {}
+
+
+@contextlib.asynccontextmanager
+async def _name_lock(key: tuple):
+    entry = _name_locks.setdefault(key, [asyncio.Lock(), 0])
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            yield
+    finally:
+        entry[1] -= 1
+        if not entry[1]:
+            _name_locks.pop(key, None)
+
+
 class _Ops:
     """One connection to a destination; paths are lists of folder names + a name."""
 
     def __init__(self, dest: Destination) -> None:
         self.dest = dest
-        self.phase = "connect"   # connect | login | folder | write | rename (for errors)
+        self.phase = "connect"   # connect | tls | login | folder | write | rename
+        self.trust = ""          # fingerprint the user just confirmed (test(trust=…))
+        self.discover = False    # test(): find the fingerprint of an unverifiable server
+        self.seen = ""           # fingerprint presented by the server
+        self.untrusted = False   # refused because of its identity (new or changed)
+        self.pinned = False
 
     async def open(self) -> None: ...
     async def close(self) -> None: ...
@@ -345,6 +416,12 @@ class _Ops:
     async def size(self, parts: list[str], name: str) -> int: ...
     async def rename(self, parts: list[str], old: str, new: str) -> None: ...
     async def remove(self, parts: list[str], name: str) -> None: ...
+
+    def pin(self) -> None:
+        """After a successful open: store the fingerprint the user confirmed."""
+
+    def trust_message(self) -> str:
+        return TRUST_CHANGED
 
     def display(self, parts: list[str], name: str) -> str:
         return "/".join([*parts, name])
@@ -357,7 +434,7 @@ def _common_error(exc: BaseException, phase: str) -> UploadError:
     if isinstance(exc, UploadError):
         return exc
     if isinstance(exc, ssl.SSLCertVerificationError):
-        return UploadError("certificato del server non verificabile", False)
+        return UploadError(TLS_UNVERIFIED, False)
     if isinstance(exc, ssl.SSLError):
         return UploadError("errore nella connessione cifrata", False)
     if isinstance(exc, socket.gaierror):
@@ -380,13 +457,13 @@ def _common_error(exc: BaseException, phase: str) -> UploadError:
             return UploadError("spazio esaurito sulla destinazione", False)
         if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
             return UploadError("accesso negato alla cartella", False)
-        if exc.errno in (errno.ENOTDIR, errno.EISDIR, errno.ENAMETOOLONG):
+        if exc.errno in (errno.ENOTDIR, errno.EISDIR, errno.ENAMETOOLONG, errno.ENOENT):
             return UploadError("percorso non valido sulla destinazione", False)
         return UploadError("errore di rete", True)
     return UploadError(f"errore imprevisto ({type(exc).__name__})", False)
 
 
-async def _quietly(coro, timeout: float = CLEANUP_TIMEOUT) -> None:
+async def _quietly(coro, timeout: float = CLEANUP_TIMEOUT * 2) -> None:
     try:
         async with asyncio.timeout(timeout):
             await coro
@@ -397,8 +474,23 @@ async def _quietly(coro, timeout: float = CLEANUP_TIMEOUT) -> None:
 def _dir_parts(dest: Destination, subdir: str) -> list[str]:
     # the local folder is a Path of its own; remote folders are made of their parts
     parts = [] if dest.kind == "local" else _path_parts(dest.path) or []
-    parts += [safe_filename(p) for p in _path_parts(subdir or "") or []]
+    parts += [_fit(safe_filename(p)) for p in _path_parts(subdir or "") or []]
     return parts
+
+
+async def _rename_free(ops: _Ops, parts: list[str], temp: str, name: str) -> str:
+    """Rename ``temp`` to the first free candidate (never over an existing file)."""
+    for candidate in _candidates(name):
+        if await ops.exists(parts, candidate):
+            continue
+        try:
+            await ops.rename(parts, temp, candidate)
+        except Exception:
+            if await ops.exists(parts, candidate):     # taken in the meantime
+                continue
+            raise
+        return candidate
+    raise UploadError("troppi file con lo stesso nome sulla destinazione", False)
 
 
 async def upload(local: Path, dest: Destination, subdir: str = "",
@@ -411,20 +503,21 @@ async def upload(local: Path, dest: Destination, subdir: str = "",
     the task stops the copy and removes the temporary remote file (best effort).
     """
     _check(dest)
+    if dest.kind == "sftp" and not dest.host_key:
+        raise UploadError(SFTP_UNCONFIRMED, False)
     local = Path(local)
     try:
         total = local.stat().st_size
     except OSError:
-        raise UploadError("il file da copiare non è più sul disco locale", False) from None
-    final_name = safe_filename(name or local.name)
+        raise UploadError(SOURCE_GONE, False) from None
+    final_name = _fit(safe_filename(name or local.name), _NAME_RESERVE)
     parts = _dir_parts(dest, subdir)
     if dest.kind == "local":
-        here = Path(dest.path).joinpath(*parts)
         try:
-            same = here.resolve() == local.parent.resolve()
+            same = Path(dest.path).joinpath(*parts).resolve() == local.parent.resolve()
         except OSError:
             same = False
-        if same and safe_filename(local.name) == final_name:
+        if same and local.name == final_name:
             if progress:
                 progress(total, total)
             return str(local)
@@ -433,55 +526,56 @@ async def upload(local: Path, dest: Destination, subdir: str = "",
     rep = _Progress(total, progress)
     written = renamed = False
     try:
-        try:
-            await ops.open()
-            ops.phase = "folder"
-            await ops.makedirs(parts)
-            ops.phase = "write"
-            written = True
-            await ops.put(local, parts, temp, rep.update)
-            remote_size = await ops.size(parts, temp)
-            if remote_size != total:
-                raise UploadError("la copia sulla destinazione è incompleta", True)
-            ops.phase = "rename"
-            for candidate in _candidates(final_name):
-                if not await ops.exists(parts, candidate):
-                    break
-            else:
-                raise UploadError("troppi file con lo stesso nome sulla destinazione", False)
-            await ops.rename(parts, temp, candidate)
-            renamed = True
-        except (Exception, asyncio.CancelledError) as e:
-            rep.active = False
-            # classified first: the cleanup may reconnect and change the phase
-            err = None if isinstance(e, asyncio.CancelledError) else ops.error(e)
-            if written and not renamed:
-                await _quietly(ops.remove(parts, temp))
-            if err is None:
-                raise
-            log.info("copia su %s non riuscita: %s (%s)", label(dest), err.reason,
-                     type(e).__name__)
-            raise err from None
+        async with _name_lock((dest.id, tuple(parts), final_name.casefold())):
+            try:
+                await ops.open()
+                ops.phase = "folder"
+                await ops.makedirs(parts)
+                ops.phase = "write"
+                written = True
+                await ops.put(local, parts, temp, rep.update)
+                if await ops.size(parts, temp) != total:
+                    raise UploadError("la copia sulla destinazione è incompleta", True)
+                ops.phase = "rename"
+                final = await _rename_free(ops, parts, temp, final_name)
+                renamed = True
+            except (Exception, asyncio.CancelledError) as e:
+                rep.active = False
+                # classified first: the cleanup may reconnect and change the phase
+                err = None if isinstance(e, asyncio.CancelledError) else ops.error(e)
+                if written and not renamed:
+                    await _quietly(ops.remove(parts, temp))
+                if err is None:
+                    raise
+                log.info("copia su %s non riuscita: %s (%s)", label(dest), err.reason,
+                         type(e).__name__)
+                raise err from None
     finally:
         await _quietly(ops.close())
     rep.finish()
-    return ops.display(parts, candidate)
+    return ops.display(parts, final)
 
 
-async def test(dest: Destination) -> str:
+async def test(dest: Destination, trust: str = "") -> ProbeResult:
     """Connect, create the folder when missing, write and delete a small file.
 
-    Returns "Connessione riuscita"; raises UploadError with the reason. For SFTP the
-    server key may be stored in ``dest.host_key`` (see the module docstring).
+    Never raises UploadError: the outcome is a ProbeResult. ``trust`` is a fingerprint
+    the user confirmed after a ``needs_trust`` result; when the server presents it, it
+    is pinned in ``dest`` (``pinned=True``: save the destination).
     """
-    _check(dest)
+    errors = validate(dest)
+    if errors:
+        return ProbeResult(False, errors[0])
     ops = _ops_for(dest)
+    ops.trust = trust.strip()
+    ops.discover = True
     parts = _dir_parts(dest, "")
     probe = f".xdccmule-prova-{secrets.token_hex(4)}"
     written = False
     try:
         try:
             await ops.open()
+            ops.pin()
             ops.phase = "folder"
             await ops.makedirs(parts)
             ops.phase = "write"
@@ -497,10 +591,17 @@ async def test(dest: Destination) -> str:
                 raise
             log.info("prova di %s non riuscita: %s (%s)", label(dest), err.reason,
                      type(e).__name__)
-            raise err from None
+            if ops.untrusted:
+                return ProbeResult(False, ops.trust_message(), False, ops.seen, True,
+                                   ops.pinned)
+            return ProbeResult(False, err.reason, err.temporary, ops.seen, False,
+                               ops.pinned)
     finally:
         await _quietly(ops.close())
-    return OK_MESSAGE
+    return ProbeResult(True, OK_MESSAGE, fingerprint=ops.seen, pinned=ops.pinned)
+
+
+test.__test__ = False             # not a pytest test when imported by name
 
 
 def _ops_for(dest: Destination) -> _Ops:
@@ -510,26 +611,56 @@ def _ops_for(dest: Destination) -> _Ops:
 
 # --- blocking backends in a thread ----------------------------------------------------
 
+def _consume(task: asyncio.Future) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
 class _ThreadOps(_Ops):
-    """Runs the blocking ``_x`` methods in a thread, one at a time (one connection)."""
+    """Runs the blocking ``_x`` methods in a thread, one at a time (one connection).
+
+    A cancelled operation is waited for (it stops at the next chunk); one that does not
+    stop in CLEANUP_TIMEOUT marks the connection stuck: ``close`` then aborts it from
+    outside the thread.
+    """
 
     def __init__(self, dest: Destination) -> None:
         super().__init__(dest)
-        self._stuck = False       # a cancelled copy thread did not stop in time
+        self._stuck = False
+        self._pending: asyncio.Future | None = None
+        self._closed = False      # read by the threads: give up instead of connecting
 
-    async def _run(self, fn, *args):
+    async def _run(self, fn, *args, cancel: threading.Event | None = None):
         if self._stuck:
             raise UploadError("connessione interrotta", True)
-        return await asyncio.to_thread(fn, *args)
+        task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        self._pending = task
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if cancel is not None:
+                cancel.set()
+            self._stuck = True                   # until the thread is really done
+            done, _ = await asyncio.wait({task}, timeout=CLEANUP_TIMEOUT)
+            if done:
+                self._stuck = False
+                _consume(task)
+            else:
+                task.add_done_callback(_consume)
+            raise
 
     async def open(self) -> None:
         await self._run(self._open)
 
     async def close(self) -> None:
-        if self._stuck:
-            await asyncio.to_thread(self._abort)
-        else:
+        self._closed = True
+        if not self._stuck:
             await self._run(self._close)
+            return
+        aborting = asyncio.ensure_future(asyncio.to_thread(self._abort))
+        aborting.add_done_callback(_consume)
+        waiting = {aborting} | ({self._pending} if self._pending else set())
+        await asyncio.wait(waiting, timeout=CLEANUP_TIMEOUT)
 
     async def makedirs(self, parts):
         await self._run(self._makedirs, parts)
@@ -559,28 +690,13 @@ class _ThreadOps(_Ops):
                 last[0] = now
                 loop.call_soon_threadsafe(report, sent)
 
-        if self._stuck:
-            raise UploadError("connessione interrotta", True)
-        task = asyncio.ensure_future(asyncio.to_thread(self._put, src, parts, name,
-                                                       chunk_done))
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            cancel.set()
-            done, _ = await asyncio.wait({task}, timeout=CLEANUP_TIMEOUT)
-            if not done:
-                self._stuck = True
-                task.add_done_callback(_consume)
-            else:
-                _consume(task)
-            raise
-
-    def _abort(self) -> None:
-        """Close the connection from outside the (stuck) copy thread."""
+        await self._run(self._put, src, parts, name, chunk_done, cancel=cancel)
 
     # the blocking side, implemented by each backend
     def _open(self) -> None: ...
     def _close(self) -> None: ...
+    def _abort(self) -> None:
+        """Break the connection from outside a stuck thread (must not block long)."""
     def _makedirs(self, parts: list[str]) -> None: ...
     def _exists(self, parts: list[str], name: str) -> bool: ...
     def _put(self, src, parts, name, chunk_done: Callable[[int], None]) -> None: ...
@@ -589,13 +705,13 @@ class _ThreadOps(_Ops):
     def _remove(self, parts: list[str], name: str) -> None: ...
 
 
-def _consume(task: asyncio.Future) -> None:
-    if not task.cancelled():
-        task.exception()
-
-
 def _source(src: Path | bytes):
-    return io.BytesIO(src) if isinstance(src, bytes) else open(src, "rb")
+    if isinstance(src, bytes):
+        return io.BytesIO(src)
+    try:
+        return open(src, "rb")
+    except FileNotFoundError:
+        raise UploadError(SOURCE_GONE, False) from None
 
 
 def _copy_chunks(fin, write: Callable[[bytes], Any], chunk_done) -> None:
@@ -607,6 +723,10 @@ def _copy_chunks(fin, write: Callable[[bytes], Any], chunk_done) -> None:
         write(block)
         sent += len(block)
         chunk_done(sent)
+
+
+_NO_HARD_LINKS = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS,
+                  getattr(errno, "ENOTSUP", -1), getattr(errno, "EOPNOTSUPP", -1)}
 
 
 class _LocalOps(_ThreadOps):
@@ -627,7 +747,19 @@ class _LocalOps(_ThreadOps):
         return (self._dir(parts) / name).stat().st_size
 
     def _rename(self, parts, old, new):
-        os.rename(self._dir(parts) / old, self._dir(parts) / new)
+        src, dst = self._dir(parts) / old, self._dir(parts) / new
+        try:
+            os.link(src, dst)            # fails when dst exists: never overwrites
+        except FileExistsError:
+            raise
+        except OSError as e:
+            if e.errno not in _NO_HARD_LINKS:
+                raise
+            if os.path.lexists(dst):     # no hard links here: the name lock protects us
+                raise FileExistsError(errno.EEXIST, "exists") from None
+            os.rename(src, dst)
+            return
+        os.unlink(src)
 
     def _remove(self, parts, name):
         (self._dir(parts) / name).unlink(missing_ok=True)
@@ -641,37 +773,127 @@ def _ftps_context() -> ssl.SSLContext:
     return ssl.create_default_context()
 
 
+def _pinned_context() -> ssl.SSLContext:
+    """No chain check: the certificate is compared with the fingerprint instead."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def tls_fingerprint_of(der: bytes) -> str:
+    digest = hashlib.sha256(der).hexdigest().upper()
+    return "SHA256:" + ":".join(digest[i:i + 2] for i in range(0, len(digest), 2))
+
+
+def _cert_fp(sock: ssl.SSLSocket) -> str:
+    der = sock.getpeercert(binary_form=True)
+    return tls_fingerprint_of(der) if der else ""
+
+
+class _FTP_TLS(ftplib.FTP_TLS):
+    """FTP_TLS that reuses the TLS session on data connections (vsftpd's
+    require_ssl_reuse) and checks their certificate against the pinned fingerprint."""
+
+    pin = ""
+
+    def ntransfercmd(self, cmd, rest=None):
+        conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            try:
+                conn = self.context.wrap_socket(
+                    conn, server_hostname=self.host,
+                    session=getattr(self.sock, "session", None))
+                if self.pin and _cert_fp(conn) != self.pin:
+                    raise UploadError(TLS_CHANGED, False)
+            except BaseException:
+                conn.close()
+                raise
+        return conn, size
+
+
 class _FtpOps(_ThreadOps):
     def __init__(self, dest: Destination) -> None:
         super().__init__(dest)
         self.ftp: ftplib.FTP | None = None
+        self._connecting: ftplib.FTP | None = None
         self.home = ""
         self._dirty = False       # a transfer broke: the control channel is out of step
 
+    def _pin_value(self) -> str:
+        return self.trust or self.dest.tls_fingerprint
+
+    def _probe_fingerprint(self, timeout: float) -> str:
+        """The certificate of a server that normal checks refused (no login)."""
+        ftp = _FTP_TLS(context=_pinned_context(), timeout=timeout)
+        try:
+            ftp.connect(self.dest.host.strip(), port_of(self.dest), timeout=timeout)
+            ftp.auth()
+            return _cert_fp(ftp.sock)
+        except Exception:
+            return ""
+        finally:
+            ftp.close()
+
     def _connect(self, timeout: float) -> ftplib.FTP:
         d = self.dest
-        self.phase = "connect"
-        ftp = ftplib.FTP_TLS(context=_ftps_context(), timeout=timeout) if d.ftps \
-            else ftplib.FTP(timeout=timeout)
+        pin = self._pin_value() if d.ftps else ""
+        if d.ftps:
+            ftp = _FTP_TLS(context=_pinned_context() if pin else _ftps_context(),
+                           timeout=timeout)
+            ftp.pin = pin
+        else:
+            ftp = ftplib.FTP(timeout=timeout)
+        self._connecting = ftp
         try:
+            self.phase = "connect"
             ftp.connect(d.host.strip(), port_of(d), timeout=timeout)
             if d.ftps:
                 self.phase = "tls"
-                ftp.auth()
+                try:
+                    ftp.auth()
+                except ssl.SSLCertVerificationError:
+                    self.untrusted = True
+                    if self.discover:
+                        self.seen = self._probe_fingerprint(timeout)
+                    raise
+                self.seen = _cert_fp(ftp.sock)
+                if pin and self.seen != pin:     # before sending the password
+                    self.untrusted = True
+                    raise UploadError(TLS_CHANGED, False)
             self.phase = "login"
             ftp.login(d.user or "anonymous", d.password or ("" if d.user else "anonymous@"))
             if d.ftps:
+                self.phase = "tls"
                 ftp.prot_p()
+            self.phase = "folder"
             ftp.set_pasv(True)
             ftp.voidcmd("TYPE I")
             self.home = ftp.pwd()
         except BaseException:
             ftp.close()
             raise
+        finally:
+            self._connecting = None
+        if self._closed:                         # given up while connecting
+            ftp.close()
+            raise _Cancelled()
         return ftp
 
     def _open(self):
         self.ftp = self._connect(TIMEOUT)
+
+    def pin(self):
+        d = self.dest
+        if d.ftps and self.trust and self.seen == self.trust and \
+                d.tls_fingerprint != self.trust:
+            d.tls_fingerprint = self.trust
+            self.pinned = True
+
+    def trust_message(self):
+        if self.dest.tls_fingerprint or (self.trust and self.seen != self.trust):
+            return TRUST_CHANGED
+        return TRUST_NEW_TLS
 
     def _close(self):
         ftp, self.ftp = self.ftp, None
@@ -686,17 +908,24 @@ class _FtpOps(_ThreadOps):
             ftp.close()
 
     def _abort(self):
-        ftp = self.ftp
-        if ftp is not None and ftp.sock is not None:
-            try:
-                ftp.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        for ftp in (self.ftp, self._connecting):
+            sock = getattr(ftp, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def _path(self, parts, name=None):
         absolute = self.dest.path.strip().startswith(("/", "\\"))
         items = [*parts, name] if name is not None else list(parts)
         return ("/" if absolute else "") + "/".join(items)
+
+    def _list_path(self, parts):
+        path = self._path(parts)
+        if not path:
+            return "."
+        return path if path.startswith("/") else "./" + path   # never read as an option
 
     def _is_dir(self, path):
         try:
@@ -719,14 +948,13 @@ class _FtpOps(_ThreadOps):
         try:
             self.ftp.size(self._path(parts, name))
             return True
-        except ftplib.error_perm as e:
-            if str(e)[:3] not in ("500", "501", "502", "504"):
-                return False
-        try:                        # no SIZE command: look at the folder listing
-            names = self.ftp.nlst(self._path(parts) or ".")
         except ftplib.error_perm:
+            pass                    # missing, a folder, or no SIZE: ask the listing
+        try:
+            names = self.ftp.nlst(self._list_path(parts))
+        except (ftplib.error_perm, ftplib.error_temp):
             return False
-        return name in {n.replace("\\", "/").rsplit("/", 1)[-1] for n in names}
+        return name in {n.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] for n in names}
 
     def _put(self, src, parts, name, chunk_done):
         sent = 0
@@ -736,10 +964,10 @@ class _FtpOps(_ThreadOps):
             sent += len(block)
             chunk_done(sent)
 
-        self._dirty = True
         with _source(src) as fin:
+            self._dirty = True
             self.ftp.storbinary(f"STOR {self._path(parts, name)}", fin, CHUNK, callback)
-        self._dirty = False
+            self._dirty = False
 
     def _size(self, parts, name):
         return self.ftp.size(self._path(parts, name))
@@ -810,6 +1038,9 @@ class _SmbOps(_ThreadOps):
         self.smb = _smbclient()
         self.smb.register_session(self.dest.host.strip(), connection_timeout=TIMEOUT,
                                   **self._kw())
+        if self._closed:                          # given up while connecting
+            self._close()
+            raise _Cancelled()
         self.phase = "folder"
         self.smb.stat(self._path([]), **self._kw())     # the share is there and readable
 
@@ -850,21 +1081,23 @@ class _SmbOps(_ThreadOps):
         return self._path(parts, name)
 
     def error(self, exc):
+        if isinstance(exc, UploadError):
+            return exc
         try:
             from smbprotocol import exceptions as smbx
             from smbprotocol.header import NtStatus
         except ImportError:                       # pragma: no cover
             return _common_error(exc, self.phase)
+
+        def codes(*names: str) -> set:
+            return {getattr(NtStatus, n) for n in names if hasattr(NtStatus, n)}
+
         status = getattr(exc, "ntstatus", None)
         if status is None and isinstance(exc, smbx.SMBResponseException):
             try:
                 status = exc.status
             except Exception:
                 status = None
-
-        def codes(*names: str) -> set:
-            return {getattr(NtStatus, n) for n in names if hasattr(NtStatus, n)}
-
         if isinstance(exc, smbx.SMBAuthenticationError) or status in codes(
                 "STATUS_LOGON_FAILURE", "STATUS_PASSWORD_EXPIRED", "STATUS_WRONG_PASSWORD",
                 "STATUS_ACCOUNT_DISABLED", "STATUS_ACCOUNT_LOCKED_OUT") or \
@@ -907,24 +1140,22 @@ class _SftpOps(_Ops):
         super().__init__(dest)
         self.conn = None
         self.sftp = None
-        self.seen_key = ""
-        self.key_mismatch = False
 
     async def open(self):
         asyncssh = _asyncssh()
         d = self.dest
-        self.phase = "login"
-        keys = [asyncssh.import_private_key(d.key.strip(), d.passphrase or None)] \
+        keys = [await asyncio.to_thread(_import_key, d.key, d.passphrase)] \
             if d.key.strip() else None
+        expected = self.trust or d.host_key
         ops = self
 
         class _Client(asyncssh.SSHClient):
             def validate_host_public_key(self, host, addr, port, key):
-                ops.seen_key = key.get_fingerprint("sha256")
-                if d.host_key and ops.seen_key != d.host_key:
-                    ops.key_mismatch = True
-                    return False
-                return True
+                ops.seen = key.get_fingerprint("sha256")
+                if expected and ops.seen == expected:
+                    return True
+                ops.untrusted = True      # refused before any password or key is sent
+                return False
 
         self.phase = "connect"
         async with asyncio.timeout(TIMEOUT):
@@ -934,9 +1165,18 @@ class _SftpOps(_Ops):
                 server_host_key_algs="default", config=None, agent_path=None,
                 connect_timeout=TIMEOUT, login_timeout=TIMEOUT, keepalive_interval=15)
             self.sftp = await self.conn.start_sftp_client()
-        if not d.host_key and self.seen_key:
-            d.host_key = self.seen_key
-            log.info("SFTP %s: impronta del server memorizzata (%s)", label(d), d.host_key)
+
+    def pin(self):
+        d = self.dest
+        if self.trust and self.seen == self.trust and d.host_key != self.trust:
+            d.host_key = self.trust
+            self.pinned = True
+            log.info("SFTP %s: impronta del server confermata (%s)", label(d), d.host_key)
+
+    def trust_message(self):
+        if self.dest.host_key or self.trust:
+            return TRUST_CHANGED
+        return TRUST_NEW_SFTP
 
     async def close(self):
         if self.sftp is not None:
@@ -960,21 +1200,24 @@ class _SftpOps(_Ops):
             return await self.sftp.exists(self._path(parts, name))
 
     async def put(self, src, parts, name, report):
-        async with asyncio.timeout(TIMEOUT):
-            remote = await self.sftp.open(self._path(parts, name), "wb")
+        fin = await asyncio.to_thread(_source, src)
         try:
-            with _source(src) as fin:
+            async with asyncio.timeout(TIMEOUT):
+                remote = await self.sftp.open(self._path(parts, name), "wb")
+            try:
                 sent = 0
                 while True:
-                    block = fin.read(CHUNK)
+                    block = await asyncio.to_thread(fin.read, CHUNK)
                     if not block:
                         break
                     async with asyncio.timeout(TIMEOUT):
                         await remote.write(block, sent)
                     sent += len(block)
                     report(sent)
+            finally:
+                await _quietly(remote.close())
         finally:
-            await _quietly(remote.close())
+            fin.close()
 
     async def size(self, parts, name):
         async with asyncio.timeout(TIMEOUT):
@@ -993,12 +1236,13 @@ class _SftpOps(_Ops):
 
     def error(self, exc):
         import asyncssh
-        if self.key_mismatch or isinstance(exc, asyncssh.HostKeyNotVerifiable):
-            return UploadError("l'impronta del server è cambiata", False)
+        if isinstance(exc, UploadError):
+            return exc
+        if self.untrusted or isinstance(exc, asyncssh.HostKeyNotVerifiable):
+            changed = self.dest.host_key or self.trust
+            return UploadError(SFTP_CHANGED if changed else SFTP_UNCONFIRMED, False)
         if isinstance(exc, asyncssh.PermissionDenied):
             return UploadError("credenziali non valide", False)
-        if isinstance(exc, (asyncssh.KeyEncryptionError, asyncssh.KeyImportError)):
-            return UploadError(_key_message(exc), False)
         if isinstance(exc, (asyncssh.SFTPPermissionDenied, asyncssh.SFTPWriteProtect)):
             return UploadError("accesso negato alla cartella", False)
         if isinstance(exc, (asyncssh.SFTPNoSpaceOnFilesystem, asyncssh.SFTPQuotaExceeded)):

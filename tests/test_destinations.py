@@ -80,17 +80,41 @@ def test_validate_by_kind():
     assert "Chiave privata non valida" in validate(sftp)
     key = asyncssh.generate_private_key("ssh-ed25519")
     sftp.key = key.export_private_key("pkcs8-pem", passphrase="pp").decode()
-    assert "La chiave privata richiede la passphrase" in validate(sftp)
-    sftp.passphrase = "sbagliata"
-    assert "Passphrase della chiave privata errata" in validate(sftp)
-    sftp.passphrase = "pp"
-    assert validate(sftp) == []
+    assert validate(sftp) == []               # cheap check only: key_problem parses it
     local = Destination(id="locale", name="Questo computer", kind="local", path="")
     assert "La cartella è obbligatoria" in validate(local)
+    # only the built-in local folder: no other local destinations
+    other = Destination(id="altra", name="Disco", kind="local", path="/tmp")
+    assert validate(other) == ["Tipo di destinazione non valido"]
+    assert from_stored(to_stored(other)) is None
+    assert merged(None, {"name": "x", "kind": "local", "path": "/"}).kind == "local"
+    assert validate(merged(None, {"name": "x", "kind": "local", "path": "/"})) == [
+        "Tipo di destinazione non valido"]
+
+
+async def test_key_problem_parses_off_the_loop():
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    sftp = Destination(id="x", name="Server", kind="sftp", host="h", user=USER,
+                       key=key.export_private_key("pkcs8-pem", passphrase="pp").decode())
+    assert await dmod.key_problem(sftp) == "La chiave privata richiede la passphrase"
+    sftp.passphrase = "sbagliata"
+    assert await dmod.key_problem(sftp) == "Passphrase della chiave privata errata"
+    sftp.passphrase = "pp"
+    assert await dmod.key_problem(sftp) == ""
+    sftp.key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+    assert await dmod.key_problem(sftp) == "Chiave privata non valida"
+
+
+def test_repr_has_no_secrets():
+    d = _ftp(key="KEY-SEGRETA", passphrase="FRASE-SEGRETA")
+    s = Settings(download_dir="/x", nick="io", destinations=[to_stored(d)])
+    for text in (repr(d), repr(s), str(d)):
+        assert PASSWORD not in text and "KEY-SEGRETA" not in text
+        assert "FRASE-SEGRETA" not in text
 
 
 def test_public_hides_secrets_and_merged_keeps_them():
-    d = _ftp(key="-----BEGIN-----", passphrase="pp")
+    d = _ftp(key="-----BEGIN-----", passphrase="pp", ftps=True)
     pub = public(d)
     text = json.dumps(pub)
     assert PASSWORD not in text and "BEGIN" not in text and "pp" not in pub.values()
@@ -98,11 +122,12 @@ def test_public_hides_secrets_and_merged_keeps_them():
     assert pub["has_password"] and pub["has_key"] and pub["has_passphrase"]
     assert public(_ftp(password=""))["has_password"] is False
     # an empty secret keeps the saved one; id and host_key never come from the form
-    d.host_key = "SHA256:abc"
+    d.host_key, d.tls_fingerprint = "SHA256:abc", "SHA256:AB"
     m = merged(d, {"id": "x", "name": " Nuovo ", "password": "", "path": "a/b",
-                   "host_key": "SHA256:evil", "ftps": "si"})
-    assert (m.id, m.name, m.password, m.path, m.ftps) == ("abc", "Nuovo", PASSWORD, "a/b", False)
-    assert m.host_key == "SHA256:abc"
+                   "host_key": "SHA256:evil", "tls_fingerprint": "evil", "ftps": "si"})
+    assert (m.id, m.name, m.password, m.path, m.ftps) == ("abc", "Nuovo", PASSWORD, "a/b", True)
+    assert (m.host_key, m.tls_fingerprint) == ("SHA256:abc", "SHA256:AB")
+    assert merged(d, {"ftps": False}).tls_fingerprint == ""
     assert merged(d, {"port": "2121"}).port == 2121
     assert merged(d, {"port": "2121"}).host_key == ""         # other server: forget the key
     assert merged(d, {"host": "altro"}).host_key == ""
@@ -138,9 +163,48 @@ def test_settings_store_destinations(tmp_path):
 
 
 async def test_invalid_destination_is_not_temporary(tmp_path):
+    result = await dmod.test(_ftp(host=""))
+    assert (result.ok, result.message, result.temporary) == (
+        False, "Il server è obbligatorio", False)
+    src = _file(tmp_path / "a.bin", 10)
     with pytest.raises(UploadError) as e:
-        await dmod.test(_ftp(host=""))
+        await upload(src, _ftp(host=""), "")
     assert e.value.reason == "Il server è obbligatorio" and not e.value.temporary
+    with pytest.raises(UploadError) as e:
+        dmod._source(tmp_path / "sparito.bin")
+    assert e.value.reason == dmod.SOURCE_GONE and not e.value.temporary
+
+
+async def test_web_never_sends_secrets(web):
+    c = await web(require=False)
+    s = c.engine.settings
+    s.destinations = [to_stored(_ftp(key="KEY-SEGRETA", passphrase="FRASE-SEGRETA",
+                                     kind="sftp", host_key="SHA256:x"))]
+    s.default_destination = "abc"
+
+    def clean(text):
+        assert PASSWORD not in text and "KEY-SEGRETA" not in text
+        assert "FRASE-SEGRETA" not in text
+
+    r = await c.get("/api/settings")
+    text = await r.text()
+    clean(text)
+    dests = json.loads(text)["destinations"]
+    assert [d["id"] for d in dests] == ["locale", "abc"] and dests[1]["has_key"]
+    ws = await c.ws_connect("/ws")
+    async with asyncio.timeout(3):
+        while (msg := await ws.receive_str()) and json.loads(msg)["type"] != "hello":
+            pass
+    clean(msg)
+    r = await c.put("/api/settings", json={"default_destination": "locale"})
+    assert r.status == 200
+    clean(await r.text())
+    async with asyncio.timeout(3):
+        while (msg := await ws.receive_str()) and \
+                json.loads(msg)["type"] != "settings_changed":
+            pass
+    clean(msg)
+    await ws.close()
 
 
 # --- local ----------------------------------------------------------------------------
@@ -166,12 +230,32 @@ async def test_local_copy_names_and_subfolder(tmp_path):
     assert sorted(p.name for p in (tmp_path / "dl").iterdir()) == ["a.bin"]
 
 
+async def test_local_concurrent_same_name_and_long_names(tmp_path):
+    a = _file(tmp_path / "dl1" / "a.bin", 2_000_000)
+    b = _file(tmp_path / "dl2" / "a.bin", 2_000_000)
+    dest = Destination(id="locale", name="Questo computer", kind="local",
+                       path=str(tmp_path / "out"))
+    first, second = await asyncio.gather(upload(a, dest, ""), upload(b, dest, ""))
+    assert sorted(Path(p).name for p in (first, second)) == ["a (1).bin", "a.bin"]
+    got = {Path(first).read_bytes(), Path(second).read_bytes()}
+    assert got == {a.read_bytes(), b.read_bytes()}
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == ["a (1).bin", "a.bin"]
+    # a 300-character name (and folder) is shortened to fit 255 bytes, temp and " (n)" too
+    long_name = "è" * 300 + ".mkv"
+    out = Path(await upload(a, dest, "x" * 300, name=long_name))
+    assert out.suffix == ".mkv" and out.name.startswith("è")
+    assert len(out.parent.name.encode()) <= 255
+    assert len((out.name + dmod.TEMP_SUFFIX).encode()) + len(" (999)") <= 255
+    again = Path(await upload(a, dest, "x" * 300, name=long_name))
+    assert again.name == out.name[:-4] + " (1).mkv"
+
+
 async def test_local_missing_source_and_readonly_folder(tmp_path):
     dest = Destination(id="locale", name="Questo computer", kind="local",
                        path=str(tmp_path / "out"))
     with pytest.raises(UploadError) as e:
         await upload(tmp_path / "manca.bin", dest, "")
-    assert not e.value.temporary
+    assert e.value.reason == dmod.SOURCE_GONE and not e.value.temporary
     src = _file(tmp_path / "dl" / "a.bin", 10)
     (tmp_path / "out").mkdir()
     os.chmod(tmp_path / "out", 0o500)
@@ -267,8 +351,26 @@ async def test_ftp_upload_names_folders_and_progress(tmp_path, ftp_factory):
     assert remote2 == "video/Serie TV/film (1).mkv"
     assert out.read_bytes() == src.read_bytes()
     assert not list(server.root.rglob("*.parte-xdccmule"))
-    assert await dmod.test(dest) == "Connessione riuscita"
+    result = await dmod.test(dest)
+    assert (result.ok, result.message, result.needs_trust) == (True, "Connessione riuscita",
+                                                              False)
     assert sorted(p.name for p in (server.root / "video").iterdir()) == ["Serie TV"]
+    # a folder with the file's name (SIZE says 550): the listing shows it is taken
+    (server.root / "video" / "Serie TV" / "doc.txt").mkdir()
+    small = _file(tmp_path / "dl" / "doc.txt", 10)
+    assert await upload(small, dest, "Serie TV") == "video/Serie TV/doc (1).txt"
+
+
+async def test_ftp_concurrent_same_name(tmp_path, ftp_factory):
+    server = ftp_factory()
+    a = _file(tmp_path / "dl1" / "a.bin", 1_500_000)
+    b = _file(tmp_path / "dl2" / "a.bin", 1_500_000)
+    dest = _ftp_dest(server)
+    results = await asyncio.gather(upload(a, dest, ""), upload(b, dest, ""))
+    assert sorted(results) == ["a (1).bin", "a.bin"]
+    got = {(server.root / r).read_bytes() for r in results}
+    assert got == {a.read_bytes(), b.read_bytes()}
+    assert sorted(p.name for p in server.root.iterdir()) == ["a (1).bin", "a.bin"]
 
 
 async def test_ftp_wrong_password_is_not_temporary(tmp_path, ftp_factory, caplog):
@@ -279,9 +381,9 @@ async def test_ftp_wrong_password_is_not_temporary(tmp_path, ftp_factory, caplog
         await upload(src, dest, "")
     assert e.value.reason == "credenziali non valide" and not e.value.temporary
     assert src.exists()
-    with pytest.raises(UploadError) as e:
-        await dmod.test(dest)
-    assert e.value.reason == "credenziali non valide"
+    result = await dmod.test(dest)
+    assert (result.ok, result.message, result.temporary) == (
+        False, "credenziali non valide", False)
     assert "sbagliata-XYZ" not in caplog.text and PASSWORD not in caplog.text
 
 
@@ -370,21 +472,54 @@ def _self_signed(tmp_path: Path) -> Path:
     return path
 
 
-async def test_ftps(tmp_path, ftp_factory, monkeypatch):
+async def test_ftps_trust_on_first_use(tmp_path, ftp_factory, monkeypatch):
     pytest.importorskip("OpenSSL")
+    from cryptography import x509
+    from pyftpdlib.handlers import TLS_FTPHandler
+    passwords = []
+
+    class Counting(TLS_FTPHandler):
+        def ftp_PASS(self, line):
+            passwords.append(line)
+            return super().ftp_PASS(line)
+
     cert = _self_signed(tmp_path)
-    server = ftp_factory(tls_cert=cert)
+    der = x509.load_pem_x509_certificate(cert.read_bytes()).public_bytes(
+        __import__("cryptography.hazmat.primitives.serialization",
+                   fromlist=["Encoding"]).Encoding.DER)
+    expected = dmod.tls_fingerprint_of(der)
+    server = ftp_factory(tls_cert=cert, handler=Counting)
     src = _file(tmp_path / "dl" / "a.bin", 700_000)
     dest = _ftp_dest(server, ftps=True)
-    with pytest.raises(UploadError) as e:          # self-signed: normal checks refuse it
-        await dmod.test(dest)
-    assert e.value.reason == "certificato del server non verificabile"
-    assert not e.value.temporary
-    monkeypatch.setattr(dmod, "_ftps_context",
-                        lambda: ssl.create_default_context(cafile=str(cert)))
-    assert await dmod.test(dest) == "Connessione riuscita"
+    # self-signed: normal checks refuse it, the test shows its fingerprint (no login)
+    result = await dmod.test(dest)
+    assert (result.ok, result.needs_trust, result.fingerprint) == (False, True, expected)
+    assert result.message == dmod.TRUST_NEW_TLS and passwords == []
+    with pytest.raises(UploadError) as e:
+        await upload(src, dest, "")
+    assert e.value.reason == dmod.TLS_UNVERIFIED and not e.value.temporary
+    # the user trusts it: pinned, then control and data channels are checked against it
+    result = await dmod.test(dest, trust=expected)
+    assert (result.ok, result.pinned) == (True, True) and dest.tls_fingerprint == expected
     assert await upload(src, dest, "x") == "x/a.bin"
     assert (server.root / "x" / "a.bin").read_bytes() == src.read_bytes()
+    # another certificate: refused before the password is sent
+    passwords.clear()
+    other = _ftp_dest(server, ftps=True, tls_fingerprint="SHA256:" + ":".join(["00"] * 32))
+    with pytest.raises(UploadError) as e:
+        await upload(src, other, "")
+    assert e.value.reason == dmod.TLS_CHANGED and not e.value.temporary
+    result = await dmod.test(other)
+    assert (result.needs_trust, result.fingerprint, result.message) == (
+        True, expected, dmod.TRUST_CHANGED)
+    assert passwords == []
+    # with a CA the server is trusted: normal checks, nothing to pin
+    monkeypatch.setattr(dmod, "_ftps_context",
+                        lambda: ssl.create_default_context(cafile=str(cert)))
+    plain = _ftp_dest(server, ftps=True)
+    result = await dmod.test(plain)
+    assert result.ok and not result.pinned and plain.tls_fingerprint == ""
+    assert await upload(src, plain, "x") == "x/a (1).bin"
 
 
 # --- SFTP -----------------------------------------------------------------------------
@@ -458,7 +593,8 @@ async def sftp_factory(tmp_path):
 
 def _sftp_dest(server, **kw):
     base = dict(id="srv", name="Server", kind="sftp", host="127.0.0.1", port=server.port,
-                user=USER, password=PASSWORD, path="/upload")
+                user=USER, password=PASSWORD, path="/upload",
+                host_key=server.host_key.get_fingerprint("sha256"))
     base.update(kw)
     return Destination(**base)
 
@@ -466,11 +602,23 @@ def _sftp_dest(server, **kw):
 async def test_sftp_password_host_key_and_names(tmp_path, sftp_factory):
     server = await sftp_factory()
     src = _file(tmp_path / "dl" / "film.mkv", 1_200_000)
-    dest = _sftp_dest(server)
-    assert dest.host_key == ""
-    assert await dmod.test(dest) == "Connessione riuscita"
+    dest = _sftp_dest(server, host_key="")
     expected = server.host_key.get_fingerprint("sha256")
+    # never trusted silently: the copy refuses, the test shows the key (no password sent)
+    with pytest.raises(UploadError) as e:
+        await upload(src, dest, "")
+    assert e.value.reason == dmod.SFTP_UNCONFIRMED and not e.value.temporary
+    result = await dmod.test(dest)
+    assert (result.ok, result.needs_trust, result.fingerprint, result.message) == (
+        False, True, expected, dmod.TRUST_NEW_SFTP)
+    assert dest.host_key == "" and server.password_attempts == 0
+    assert not (server.root / "upload").exists()
+    result = await dmod.test(dest, trust="SHA256:altra")         # not what it presents
+    assert result.needs_trust and dest.host_key == ""
+    result = await dmod.test(dest, trust=expected)
+    assert (result.ok, result.pinned, result.message) == (True, True, "Connessione riuscita")
     assert dest.host_key == expected and expected.startswith("SHA256:")
+    assert (await dmod.test(dest)).pinned is False
     calls = Calls()
     assert await upload(src, dest, "Film", calls) == "/upload/Film/film.mkv"
     assert (server.root / "upload" / "Film" / "film.mkv").read_bytes() == src.read_bytes()
@@ -487,6 +635,9 @@ async def test_sftp_changed_host_key_is_refused_before_login(tmp_path, sftp_fact
     with pytest.raises(UploadError) as e:
         await upload(src, dest, "")
     assert e.value.reason == "l'impronta del server è cambiata" and not e.value.temporary
+    result = await dmod.test(dest)
+    assert (result.ok, result.needs_trust, result.message) == (False, True, dmod.TRUST_CHANGED)
+    assert result.fingerprint == server.host_key.get_fingerprint("sha256")
     assert server.password_attempts == 0          # the password was never sent
     assert dest.host_key == "SHA256:" + "A" * 43
     assert not (server.root / "upload").exists()
@@ -501,9 +652,16 @@ async def test_sftp_private_key(tmp_path, sftp_factory):
     assert await upload(src, dest, "") == "dati/a.bin"
     assert (server.root / "dati" / "a.bin").read_bytes() == src.read_bytes()
     other = asyncssh.generate_private_key("ssh-ed25519").export_private_key().decode()
-    with pytest.raises(UploadError) as e:
-        await dmod.test(_sftp_dest(server, password="", key=other))
-    assert e.value.reason == "credenziali non valide" and not e.value.temporary
+    result = await dmod.test(_sftp_dest(server, password="", key=other))
+    assert (result.ok, result.message, result.temporary) == (
+        False, "credenziali non valide", False)
+    result = await dmod.test(_sftp_dest(server, password="", key=text, passphrase="no"))
+    assert result.message == "Passphrase della chiave privata errata"
+    # encrypted OpenSSH keys (bcrypt)
+    pytest.importorskip("bcrypt")
+    openssh = client_key.export_private_key("openssh", passphrase="frase").decode()
+    dest = _sftp_dest(server, password="", key=openssh, passphrase="frase", path="dati")
+    assert await upload(src, dest, "") == "dati/a (1).bin"
 
 
 async def test_sftp_errors(tmp_path, sftp_factory):
@@ -520,9 +678,8 @@ async def test_sftp_errors(tmp_path, sftp_factory):
         assert e.value.reason == "accesso negato alla cartella" and not e.value.temporary
     finally:
         os.chmod(server.root / "chiusa", 0o700)
-    with pytest.raises(UploadError) as e:
-        await dmod.test(_sftp_dest(server, port=_free_port()))
-    assert e.value.reason == "server non raggiungibile" and e.value.temporary
+    result = await dmod.test(_sftp_dest(server, port=_free_port()))
+    assert (result.message, result.temporary) == ("server non raggiungibile", True)
 
 
 async def test_sftp_server_closing_mid_transfer(tmp_path, sftp_factory):
@@ -630,7 +787,7 @@ async def test_smb_upload_and_names(tmp_path, fake_smb):
     assert fake_smb.sessions[0] == ("nas.local", "CASA\\mario", 445)
     remote = await upload(src, _smb_dest(port=4450), "Film")
     assert remote.endswith(r"\Film\film (1).mkv") and fake_smb.sessions[-1][2] == 4450
-    assert await dmod.test(_smb_dest()) == "Connessione riuscita"
+    assert (await dmod.test(_smb_dest())).ok
     assert not list(fake_smb.root.rglob("*.parte-xdccmule"))
     assert not list(fake_smb.root.rglob(".xdccmule-prova-*"))
     assert fake_smb.closed == 3
@@ -673,3 +830,33 @@ def test_errno_mapping():
     err = dmod._common_error(OSError(errno.ENOSPC, "full"), "write")
     assert err.reason == "spazio esaurito sulla destinazione" and not err.temporary
     assert dmod._common_error(ConnectionResetError(), "write").temporary
+
+
+async def test_cancel_while_connecting_aborts_the_thread(tmp_path, monkeypatch):
+    """A server that accepts but never answers: cancelling does not wait for the 30 s
+    timeout, the connecting thread is broken from outside and finishes."""
+    import time as _time
+    monkeypatch.setattr(dmod, "CLEANUP_TIMEOUT", 0.3)
+    mute = socket.socket()
+    mute.bind(("127.0.0.1", 0))
+    mute.listen(5)
+    try:
+        src = _file(tmp_path / "dl" / "a.bin", 10)
+        dest = _ftp(port=mute.getsockname()[1])
+        ops = dmod._FtpOps(dest)
+        task = asyncio.create_task(ops.open())
+        await asyncio.sleep(0.3)
+        start = _time.monotonic()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await ops.close()
+        assert _time.monotonic() - start < 3
+        assert ops._pending.done()                # the thread is not left behind
+        up = asyncio.create_task(upload(src, dest, ""))
+        await asyncio.sleep(0.3)
+        up.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(up, 5)
+    finally:
+        mute.close()

@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import asdict
 
 from xdccmule.core import formatting as fmt
+from xdccmule.core.destinations import list_destinations, public
 from xdccmule.core.downloads import DownloadItem, State
 from xdccmule.core.models import Channel, Network
 from xdccmule.core.news import News, query_from_title
@@ -115,6 +116,8 @@ def network_to_dict(n: Network) -> dict:
 def settings_to_dict(s: Settings) -> dict:
     d = asdict(s)
     d["web_password_set"] = bool(d.pop("web_password_hash"))
+    # the stored destinations hold passwords and keys: only their public form goes out
+    d["destinations"] = [public(x) for x in list_destinations(s)]
     return d
 
 
