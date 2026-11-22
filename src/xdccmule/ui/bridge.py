@@ -162,7 +162,7 @@ class EngineBridge(QObject):
         except NewsError as exc:
             self.news_failed.emit(exc.reason)
         except Exception as exc:
-            self.news_failed.emit(str(exc) or "errore")
+            self.news_failed.emit("errore di rete")
         else:
             self.news_ready.emit(news)
         finally:

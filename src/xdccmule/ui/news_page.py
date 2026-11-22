@@ -10,6 +10,8 @@ from PySide6.QtWidgets import (
 )
 
 from xdccmule.core.news import News, query_from_title
+from xdccmule.ui.filetypes import file_kind
+from xdccmule.ui.icons import icon_for_kind
 
 LOADING = "Caricamento novità…"
 
@@ -22,6 +24,7 @@ class NewsPage(QWidget):
         self.setObjectName("newsPage")
         self.bridge = bridge
         self._news = News()
+        self._updated = ""          # "Aggiornate alle HH:MM" of the last success
         self.refresh_button = QPushButton("Aggiorna")
         self.search_button = QPushButton("Cerca")
         self.search_button.setEnabled(False)
@@ -74,26 +77,37 @@ class NewsPage(QWidget):
         self.bridge.refresh_news()
 
     def _on_ready(self, news: News) -> None:
+        keep = self._current_category()          # by name, from the list being replaced
+        keep_title = self._current_title()
         self._news = news
-        keep = self._current_category()
         self.categories.blockSignals(True)
         self.categories.clear()
         for name, items in news.categories:
             self.categories.addItem(f"{name} ({len(items)})")
-        self.categories.blockSignals(False)
         names = [n for n, _ in news.categories]
         row = names.index(keep) if keep in names else (0 if names else -1)
         self.categories.setCurrentRow(row)
-        self._show_titles(row)
+        self.categories.blockSignals(False)
+        self._show_titles(row)          # once: the signal was blocked
+        if keep_title and keep in names:
+            for i in range(self.titles.count()):
+                if self.titles.item(i).text() == keep_title:
+                    self.titles.setCurrentRow(i)
+                    break
         self.error_label.hide()
         self.refresh_button.setEnabled(True)
-        self.status_label.setText(f"Aggiornate alle {time.strftime('%H:%M')}")
+        self._updated = f"Aggiornate alle {time.strftime('%H:%M')}"
+        self.status_label.setText(self._updated)
 
     def _on_failed(self, reason: str) -> None:
         self.error_label.setText(f"Novità non disponibili: {reason}")
         self.error_label.show()
         self.refresh_button.setEnabled(True)
-        self.status_label.setText("")
+        self.status_label.setText(self._updated or "Premi Aggiorna per riprovare")
+
+    def _current_title(self) -> str | None:
+        item = self.titles.currentItem()
+        return item.text() if item is not None else None
 
     def _current_category(self) -> str | None:
         row = self.categories.currentRow()
@@ -107,7 +121,7 @@ class NewsPage(QWidget):
             return
         name, items = self._news.categories[row]
         for it in items:
-            item = QListWidgetItem(it.title)
+            item = QListWidgetItem(icon_for_kind(file_kind(it.title.split()[-1])), it.title)
             item.setToolTip(query_from_title(it.title, name))
             item.setData(Qt.UserRole, name)
             self.titles.addItem(item)

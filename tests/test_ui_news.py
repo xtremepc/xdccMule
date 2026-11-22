@@ -168,3 +168,53 @@ def test_settings_news_url(qtbot, tmp_path):
     dlg.news_url.setText("https://example.org/n.php")
     dlg.accept()
     assert dlg.result() == 1 and b.settings.news_url == "https://example.org/n.php"
+
+
+def test_selection_by_name_when_categories_change(qtbot):
+    from xdccmule.core.news import News, NewsItem
+    w, b = make(qtbot)
+    def mk(names):
+        return News([(n, [NewsItem(1, f"{n} Film 2025 avi", n), NewsItem(2, f"{n} Altro 2024 mkv", n)])
+                     for n in names])
+    b.news_ready.emit(mk(["A", "B", "C"]))
+    page = w.news_page
+    page.categories.setCurrentRow(2)
+    page.titles.setCurrentRow(1)
+    b.news_ready.emit(mk(["C", "A", "B"]))
+    assert page.categories.currentItem().text() == "C (2)"
+    assert page.titles.currentRow() == 1 and page.search_button.isEnabled()
+    b.news_ready.emit(mk(["A", "B"]))          # C gone: first category
+    assert page.categories.currentRow() == 0
+    assert not page.search_button.isEnabled()
+    assert not page.titles.item(0).icon().isNull()
+
+
+def test_failure_messages(qtbot):
+    w, b = make(qtbot)
+    page = w.news_page
+    b.news_failed.emit("x")
+    assert page.status_label.text() == "Premi Aggiorna per riprovare"
+    b.news_ready.emit(sample())
+    stamp = page.status_label.text()
+    b.news_failed.emit("x")
+    assert page.status_label.text() == stamp
+
+
+async def test_bridge_unexpected_error_is_italian(tmp_path):
+    async def fn(url):
+        raise ValueError("boom")
+    b = make_bridge(tmp_path, fn)
+    errs = []
+    b.news_failed.connect(errs.append)
+    b.refresh_news()
+    await asyncio.sleep(0.05)
+    assert errs == ["errore di rete"]
+
+
+def test_settings_empty_news_url_uses_default(qtbot, tmp_path):
+    from xdccmule.core.settings import NEWS_URL_DEFAULT
+    b = EngineBridge(tmp_path / "d", tmp_path / "dl")
+    dlg = SettingsDialog(b); qtbot.addWidget(dlg)
+    dlg.news_url.setText("  ")
+    dlg.accept()
+    assert dlg.result() == 1 and b.settings.news_url == NEWS_URL_DEFAULT

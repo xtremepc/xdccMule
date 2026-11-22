@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from xdccmule.core.settings import NEWS_URL_DEFAULT
 from xdccmule.ui.results_model import COLUMNS as RESULT_COLUMNS
 from xdccmule.ui.theme import apply_theme
 
@@ -158,6 +159,8 @@ class SettingsDialog(QDialog):
             self.error.setText("Il nick non può essere vuoto né contenere spazi.")
             return
         news_url = self.news_url.text().strip()
+        if not news_url:
+            news_url = NEWS_URL_DEFAULT
         if not news_url.lower().startswith(("http://", "https://")) or " " in news_url:
             self.tabs.setCurrentIndex(2)
             self.error.setText("L'indirizzo delle novità deve iniziare con http:// o https://.")
