@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 
 from xdccmule.core.news import News, query_from_title
 from xdccmule.ui.filetypes import file_kind
-from xdccmule.ui.icons import icon_for_kind
+from xdccmule.ui.icons import icon, icon_for_kind
 
 LOADING = "Caricamento novità…"
 
@@ -25,7 +25,7 @@ class NewsPage(QWidget):
         self.bridge = bridge
         self._news = News()
         self._updated = ""          # "Aggiornate alle HH:MM" of the last success
-        self.refresh_button = QPushButton("Aggiorna")
+        self.refresh_button = QPushButton(icon("refresh"), "Aggiorna")
         self.search_button = QPushButton("Cerca")
         self.search_button.setEnabled(False)
         self.status_label = QLabel(LOADING)
@@ -132,7 +132,7 @@ class NewsPage(QWidget):
         return icon_for_kind(file_kind("x." + words[-1]) if words else "other")
 
     def refresh_icons(self) -> None:
-        """Re-tint the title icons after a theme change (selection untouched)."""
+        """Re-apply the title icons after a theme change (selection untouched)."""
         for i in range(self.titles.count()):
             item = self.titles.item(i)
             item.setIcon(self._icon_of(item.text()))

@@ -128,9 +128,13 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' && .venv/bin/python -
 bash packaging/build_mac.sh
 ```
 
-Produce `dist/xdccMule.app` e `dist/xdccMule-1.3.0-arm64.dmg` (con dentro l'app, il collegamento
+Produce `dist/xdccMule.app` e `dist/xdccMule-1.3.1-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
 `.venv/bin/python packaging/make_icons.py`.
+
+Icone dell'interfaccia: [icons8 flat-color-icons](https://github.com/icons8/flat-color-icons), licenza MIT
+(copia in `src/xdccmule/resources/icons/LICENSE.md`); gli SVG sono in `packaging/icons-src/` e si
+convertono in PNG con `.venv/bin/python packaging/render_icons.py`.
 
 ## Primo avvio dell'app (non firmata)
 

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from xdccmule.core.downloads import State
+from xdccmule.ui.icons import icon
 from xdccmule.ui.pieces_delegate import PiecesDelegate
 from xdccmule.ui.queue_model import QueueModel
 from xdccmule.ui.sources_panel import SourcesPanel
@@ -134,7 +135,8 @@ class DownloadPage(QWidget):
         menu.addSeparator()
         add("Apri file", lambda i: i.state == State.DONE and i.final_file
             and Path(i.final_file).exists(), lambda i: self._open(Path(i.final_file)))
-        add("Apri cartella", lambda i: True, lambda i: self._open(self._folder_of(i)))
+        add("Apri cartella", lambda i: True,
+            lambda i: self._open(self._folder_of(i))).setIcon(icon("folder"))
         menu.addSeparator()
         add("Dettagli fonti…", lambda i: bool(i.segments) or len(i.sources) > 1,
             self.show_sources)

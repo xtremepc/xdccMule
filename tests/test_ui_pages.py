@@ -285,11 +285,8 @@ def test_queue_columns_fit_their_headers(qtbot):
         assert w.queue_view.columnWidth(col) >= hdr.sectionSizeHint(col), col
 
 
-def test_stop_icon_is_a_ring_with_a_square(qtbot):
-    from PySide6.QtWidgets import QApplication
+def test_stop_icon_is_coloured_red(qtbot):
     from xdccmule.ui.icons import icon
     img = icon("stop").pixmap(64, 64).toImage()
-    alpha = lambda x, y: img.pixelColor(x, y).alpha()
-    assert alpha(32, 32) > 200          # filled square in the middle
-    assert alpha(32, 6) > 200           # outer ring
-    assert alpha(32, 15) < 50           # gap between them: not a plain box
+    c = img.pixelColor(32, 8)           # on the red disc, outside the white cross
+    assert c.alpha() > 200 and c.red() > 180 and c.green() < 120

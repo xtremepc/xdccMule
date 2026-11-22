@@ -21,7 +21,30 @@ def test_apply_theme_dark_and_back_to_system(qtbot):
 
 
 @pytest.mark.parametrize("name", ["search", "stop", "download", "settings", "archive",
-                                  "log", "folder", "news"])
+                                  "log", "folder", "news", "refresh"])
 def test_icons_exist(qtbot, name):
     assert not icon(name).isNull()
     assert not icon(name).pixmap(22, 22).isNull()
+
+
+def test_every_icon_has_both_png_sizes(qtbot):
+    from xdccmule.ui.icons import FILES, NAMES, _DIR
+    for name in NAMES:
+        ic = icon(name)
+        assert not ic.isNull()
+        assert not ic.pixmap(32, 32).isNull() and not ic.pixmap(64, 64).isNull()
+    for f in FILES.values():
+        assert (_DIR / f"{f}.png").is_file() and (_DIR / f"{f}@2x.png").is_file(), f
+    assert (_DIR / "LICENSE.md").is_file()
+    sizes = {s.width() for s in icon("news").availableSizes()}
+    assert sizes == {32, 64}
+
+
+def test_kind_icons_are_distinct_and_coloured(qtbot):
+    from xdccmule.ui.icons import KINDS, icon_for_kind
+    keys = set()
+    for k in KINDS:
+        ic = icon_for_kind(k)
+        assert not ic.isNull()
+        keys.add(ic.pixmap(32, 32).toImage().constBits().tobytes())
+    assert len(keys) == len(KINDS)

@@ -55,7 +55,7 @@ def test_bar_without_spans_still_draws_text(qtbot):
     assert img != img0
 
 
-def test_news_titles_get_real_icons_and_retint(qtbot):
+def test_news_titles_get_real_icons_and_survive_refresh(qtbot):
     from xdccmule.ui.icons import icon_for_kind
     w = MainWindow(FakeBridge()); qtbot.addWidget(w); w.show()
     news = News(categories=[("Film", [NewsItem(1, "Un Film 2020 avi", "Film"),
@@ -68,7 +68,7 @@ def test_news_titles_get_real_icons_and_retint(qtbot):
     page.titles.item(0).setIcon(icon_for_kind("other"))
     w._refresh_icons()
     assert page.titles.currentRow() == 1
-    assert page.titles.item(0).icon().cacheKey() != icon_for_kind("other").cacheKey()
+    assert page.titles.item(0).icon().cacheKey() == icon_for_kind("video").cacheKey()
 
 
 def test_queue_from_search_shows_status_message(qtbot):

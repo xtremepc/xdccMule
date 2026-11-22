@@ -1,13 +1,28 @@
-"""Simple monochrome glyphs drawn with QPainter, tinted with the palette text colour."""
+"""Colourful icons (icons8 flat-color-icons, MIT) loaded from pre-rendered PNGs.
+
+Each icon has a 32 px file and a 64 px ``@2x`` file in ``resources/icons``. They are coloured, so
+they are not re-tinted on a theme change. A name without a PNG falls back to a glyph drawn with
+QPainter and tinted with the palette text colour."""
 from __future__ import annotations
+
+from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QApplication
 
-NAMES = ("search", "stop", "download", "settings", "archive", "log", "folder", "news")
+NAMES = ("search", "stop", "download", "settings", "archive", "log", "folder", "news", "refresh")
 KINDS = ("video", "audio", "archive", "document", "program", "other")
 _SIZE = 64
+_DIR = Path(__file__).resolve().parent.parent / "resources" / "icons"
+# Name used by the UI (or file kind) -> icons8 file name.
+FILES = {
+    "news": "news", "search": "search", "download": "download", "archive": "database",
+    "log": "todo_list", "settings": "settings", "stop": "cancel", "refresh": "refresh",
+    "folder": "opened_folder",
+    "video": "video_file", "audio": "audio_file", "archive_kind": "package",
+    "document": "document", "program": "command_line", "other": "file",
+}
 
 
 def _draw(name: str, p: QPainter, color: QColor) -> None:
@@ -112,10 +127,38 @@ def _pixmap(name: str, color: QColor) -> QPixmap:
     return pm
 
 
+_cache: dict[str, QIcon] = {}
+
+
+def _png_icon(file: str) -> QIcon | None:
+    """QIcon from ``<file>.png`` and ``<file>@2x.png``; None if the files are missing."""
+    base = _DIR / f"{file}.png"
+    if not base.is_file():
+        return None
+    out = QIcon()
+    out.addFile(str(base))
+    big = _DIR / f"{file}@2x.png"
+    if big.is_file():
+        out.addFile(str(big))
+    return None if out.isNull() else out
+
+
+def _coloured(key: str, file: str | None) -> QIcon | None:
+    out = _cache.get(key)
+    if out is None and file:
+        out = _png_icon(file)
+        if out is not None:
+            _cache[key] = out
+    return out
+
+
 def icon(name: str) -> QIcon:
-    """Icon for ``name`` tinted for the current palette (call again after a theme change)."""
+    """Icon for ``name``: the coloured PNG, or a drawn glyph tinted for the palette."""
     if name not in NAMES:
         raise KeyError(name)
+    ready = _coloured("n:" + name, FILES.get(name))
+    if ready is not None:
+        return ready
     pal = QApplication.palette()
     out = QIcon()
     out.addPixmap(_pixmap(name, pal.color(QPalette.Active, QPalette.ButtonText)), QIcon.Normal)
@@ -127,10 +170,13 @@ _kind_cache: dict[tuple[str, str], QIcon] = {}
 
 
 def icon_for_kind(kind: str) -> QIcon:
-    """File-type icon (kind from ``filetypes.file_kind``), tinted for the current palette.
-    Cached per colour: the model asks for it on every repaint."""
+    """File-type icon (kind from ``filetypes.file_kind``): coloured PNG, else a drawn glyph
+    tinted for the palette (cached per colour: the model asks for it on every repaint)."""
     if kind not in KINDS:
         kind = "other"
+    ready = _coloured("k:" + kind, FILES["archive_kind" if kind == "archive" else kind])
+    if ready is not None:
+        return ready
     color = QApplication.palette().color(QPalette.Active, QPalette.Text)
     key = (kind, color.name())
     out = _kind_cache.get(key)
