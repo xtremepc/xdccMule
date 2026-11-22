@@ -31,12 +31,12 @@ class SourcesPanel(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        fonte = HEADERS.index("Fonte")
-        header.setSectionResizeMode(fonte, QHeaderView.Interactive)
-        self.table.setColumnWidth(fonte, 160)
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        for c, w in enumerate((50, 80, 80, 160, 110, 90, 100, 90, 90)):
+            self.table.setColumnWidth(c, w)
+        header.setSectionResizeMode(HEADERS.index("Fonte"), QHeaderView.Stretch)
         header.setMinimumSectionSize(40)
-        header.setStretchLastSection(True)        # the last column absorbs the slack
+        header.setStretchLastSection(False)
         self.setMinimumHeight(120)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
@@ -89,10 +89,14 @@ class SourcesPanel(QWidget):
                      network, SEGMENT_STATES.get(s.state, s.state), format_speed(s.speed),
                      format_size(s.received)]
             for c, text in enumerate(cells):
-                cell = QTableWidgetItem(text)
-                if c in (0, 1, 2, 7, 8):
-                    cell.setData(Qt.TextAlignmentRole, int(Qt.AlignRight | Qt.AlignVCenter))
-                self.table.setItem(r, c, cell)
+                cell = self.table.item(r, c)
+                if cell is None:
+                    cell = QTableWidgetItem(text)
+                    if c in (0, 1, 2, 7, 8):
+                        cell.setData(Qt.TextAlignmentRole, int(Qt.AlignRight | Qt.AlignVCenter))
+                    self.table.setItem(r, c, cell)
+                elif cell.text() != text:
+                    cell.setText(text)
         self.failed.clear()
         self.failed.addItems([failed_source_text(it, f) for f in it.failed_sources])
         self.failed_label.setVisible(bool(it.failed_sources))

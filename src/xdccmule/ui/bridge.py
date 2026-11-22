@@ -9,7 +9,8 @@ from PySide6.QtCore import QObject, Signal
 
 from xdccmule.core.archive import ArchiveStore
 from xdccmule.core.downloads import DownloadManager
-from xdccmule.core.news import NewsError, fetch_news
+from xdccmule.core import news as _news
+from xdccmule.core.news import NewsError
 from xdccmule.core.netpool import NetworkPool
 from xdccmule.core.search import search_all
 from xdccmule.core.settings import Settings, load_settings, save_settings
@@ -38,9 +39,10 @@ class EngineBridge(QObject):
     log = Signal(str)
     news_ready = Signal(object)        # a core.news.News
     news_failed = Signal(str)          # Italian-ready reason
+    lists_verified = Signal(int, int)  # (answering, checked) after the archive check
 
     def __init__(self, data_dir: Path, default_download_dir: Path, parent=None, *,
-                 search_fn=search_all, news_fn=fetch_news) -> None:
+                 search_fn=search_all, news_fn=None) -> None:
         super().__init__(parent)
         # Lines logged before anyone listens (e.g. during start()) are kept here
         # until drain_log_backlog(); every line is also emitted as usual.
@@ -156,7 +158,7 @@ class EngineBridge(QObject):
     async def _news(self) -> None:
         task = asyncio.current_task()
         try:
-            news = await self._news_fn(self.settings.news_url)
+            news = await (self._news_fn or _news.fetch_news)(self.settings.news_url)
         except asyncio.CancelledError:
             raise
         except NewsError as exc:

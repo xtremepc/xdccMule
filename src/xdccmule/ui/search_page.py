@@ -140,6 +140,7 @@ class ResultsTab(QWidget):
 
 
 class SearchPage(QWidget):
+    queued = Signal(str)           # file name of a pack just added to the queue
     status_changed = Signal()      # the lists counters of the latest search changed
 
     def __init__(self, bridge, parent=None) -> None:
@@ -444,6 +445,7 @@ class SearchPage(QWidget):
         if not self.bridge.settings.ask_each_time:
             for p in packs:
                 mgr.add(p)
+                self.queued.emit(p.filename)
             return
 
         def key(p):
@@ -460,6 +462,7 @@ class SearchPage(QWidget):
                 mgr.add(p)
             else:
                 mgr.add(p, dest_dir=folder)
+            self.queued.emit(p.filename)
 
     def refresh_icons(self) -> None:
         self._set_searching(self.running_id is not None)

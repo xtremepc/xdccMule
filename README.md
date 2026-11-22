@@ -97,6 +97,8 @@ riavvio. Un `settings.json` della 1.0 si carica senza problemi (le opzioni nuove
 - "Nick" IRC.
 - "Timeout ricerca", da 2 a 30 secondi.
 - "Attesa del bot" (risposta massima del bot), da 30 a 600 secondi (predefinito 120).
+- "Indirizzo delle novità": da dove si legge l'elenco della pagina Novità (vuoto = quello
+  predefinito, `http://xdccmule.org/news.php`).
 
 **Scheda Aspetto**
 - "Tema": come il sistema, chiaro o scuro.
@@ -146,7 +148,7 @@ del tuo Paese.
 
 Data: 22/11/2026, macOS Apple Silicon, versione 1.3.0.
 
-- Suite di test automatici: 454 test, tutti verdi (`pytest -q -W error`), eseguita due volte di
+- Suite di test automatici: 464 test, tutti verdi (`pytest -q -W error`), eseguita tre volte di
   fila con esito sempre verde.
 - Novità: l'elenco è stato letto da una risposta reale di xdccmule.org del 22/11/2026 (salvata in
   `tests/data/news_full.txt`) e il lettore è provato su quel testo; le quattro pagine sono state
@@ -172,8 +174,10 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.3.0.
   diversi, controlla in "Dettagli fonti…" che le fonti si aggiungano e che il file finito si apra.
 - Interrompi un download chiudendo l'app, riaprila e controlla che riprenda dal punto raggiunto;
   verifica che il pulsante "Apri" accanto alla cartella funzioni.
-- Aggiornando dalla 1.0: chiudi prima la 1.0 con Esci e aspetta che sia uscita, poi apri la 1.1.
-  La coda e i download parziali restano e riprendono.
+- Aggiornando da una versione precedente (1.0, 1.1 o 1.2): chiudi prima quella vecchia con Esci e
+  aspetta che sia uscita, poi apri la 1.3. La coda e i download parziali restano e riprendono.
+- Novità: all'avvio, con la rete attiva, la pagina Novità deve riempirsi con l'elenco letto dal sito
+  vero (xdccmule.org); con "Aggiorna" si rilegge, e "Cerca" su un titolo avvia la ricerca.
 - Al primo download completato deve comparire un avviso di notifica. Se non compare, apri Impostazioni
   di Sistema → Notifiche e abilita "Script Editor" (di solito la notifica via `osascript` risulta
   attribuita a quell'app) oppure "xdccMule".

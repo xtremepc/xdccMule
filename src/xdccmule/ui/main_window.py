@@ -102,6 +102,10 @@ class MainWindow(QMainWindow):
         bridge.item_done.connect(self._on_item_done)
         bridge.networks_changed.connect(self._update_status_bar)
         sp.status_changed.connect(self._update_status_bar)
+        sp.queued.connect(lambda name: self.statusBar().showMessage(
+            f"Aggiunto alla coda: {name}", 3000))
+        if hasattr(bridge, "lists_verified"):
+            bridge.lists_verified.connect(self._on_lists_verified)
 
         self._build_menus()
         self._build_toolbar()
@@ -109,6 +113,11 @@ class MainWindow(QMainWindow):
         self._update_status_bar()
         apply_theme(QApplication.instance(), bridge.settings.theme)
         self.apply_columns(bridge.settings.hidden_columns)
+
+    def _on_lists_verified(self, ok: int, total: int) -> None:
+        self.search_page.lists_ok, self.search_page.lists_total = ok, total
+        self.search_page.lists_seen = total
+        self._update_status_bar()
 
     def _search_from_news(self, query: str) -> None:
         self.show_page("cerca")
@@ -176,9 +185,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction(quit_action)
         tools = self.menuBar().addMenu("&Strumenti")
         self.tool_actions = {}
-        for name in ("Archivio…", "Impostazioni…", "Registro…"):
+        for name in ("Archivio…", "Impostazioni…", "Registro"):
             act = QAction(name, self)
-            if name == "Registro…":
+            if name == "Registro":
                 act.triggered.connect(lambda: self.show_page("registro"))
             elif name == "Archivio…":
                 act.triggered.connect(self._show_archive)
@@ -223,6 +232,7 @@ class MainWindow(QMainWindow):
         for key, _text, icon_name, _page in TOOLBAR:
             self.toolbar_actions[key].setIcon(icon(icon_name))
         self.search_page.refresh_icons()
+        self.news_page.refresh_icons()
         self.queue_view.viewport().update()
 
     def _show_archive(self) -> None:

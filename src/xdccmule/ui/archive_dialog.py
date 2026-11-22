@@ -307,6 +307,9 @@ class ArchiveDialog(QDialog):
         self._rebuild()
         bad = sum(1 for c in channels if c.last_ok is False)
         self.status.setText(f"Verificate {total} di {total}: {bad} non rispondono")
+        signal = getattr(self.bridge, "lists_verified", None)
+        if signal is not None:
+            signal.emit(total - bad, total)
         self.verify_btn.setEnabled(True)
 
     def _cancel_verify(self) -> None:

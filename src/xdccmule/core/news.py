@@ -17,6 +17,7 @@ _EXTENSIONS = frozenset(
     "avi mkv mp4 m4v mov wmv mpg ts srt sub mp3 flac aac m4a ogg wav rar zip 7z tar gz "
     "iso exe dmg apk pkg msi pdf epub mobi azw3 cbr cbz doc docx txt nfo".split())
 DEFAULT_WORDS = 5
+MAX_BYTES = 2 * 1024 * 1024
 
 
 class NewsError(Exception):
@@ -88,10 +89,16 @@ async def fetch_news(url: str, client: httpx.AsyncClient | None = None,
     if own:
         client = httpx.AsyncClient(headers={"User-Agent": USER_AGENT}, follow_redirects=True)
     try:
-        resp = await client.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT})
-        if resp.status_code != 200:
-            raise NewsError(f"errore {resp.status_code}")
-        return parse_news(read_text_tolerant(resp.content))
+        async with client.stream("GET", url, timeout=timeout,
+                                 headers={"User-Agent": USER_AGENT}) as resp:
+            if resp.status_code != 200:
+                raise NewsError(f"errore {resp.status_code}")
+            body = bytearray()
+            async for chunk in resp.aiter_bytes():
+                body += chunk
+                if len(body) > MAX_BYTES:
+                    raise NewsError("risposta troppo grande")
+        return parse_news(read_text_tolerant(bytes(body)))
     except NewsError:
         raise
     except httpx.HTTPError as exc:

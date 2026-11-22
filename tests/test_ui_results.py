@@ -67,6 +67,7 @@ class FakeBridge(QObject):
     log = Signal(str)
     news_ready = Signal(object)
     news_failed = Signal(str)
+    lists_verified = Signal(int, int)
 
     def __init__(self):
         super().__init__()

@@ -121,10 +121,21 @@ class NewsPage(QWidget):
             return
         name, items = self._news.categories[row]
         for it in items:
-            item = QListWidgetItem(icon_for_kind(file_kind(it.title.split()[-1])), it.title)
+            item = QListWidgetItem(self._icon_of(it.title), it.title)
             item.setToolTip(query_from_title(it.title, name))
             item.setData(Qt.UserRole, name)
             self.titles.addItem(item)
+
+    @staticmethod
+    def _icon_of(title: str):
+        words = title.split()
+        return icon_for_kind(file_kind("x." + words[-1]) if words else "other")
+
+    def refresh_icons(self) -> None:
+        """Re-tint the title icons after a theme change (selection untouched)."""
+        for i in range(self.titles.count()):
+            item = self.titles.item(i)
+            item.setIcon(self._icon_of(item.text()))
 
     def _search_item(self, item: QListWidgetItem) -> None:
         self.search_requested.emit(query_from_title(item.text(), item.data(Qt.UserRole) or ""))

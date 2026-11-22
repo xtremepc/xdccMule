@@ -11,6 +11,12 @@ SCRIPT = textwrap.dedent("""
     import xdccmule.__main__ as entry
     from xdccmule.ui import main_window
 
+    import xdccmule.core.news as news
+
+    async def no_news(url, client=None, timeout=10.0):      # never the real site
+        return news.News()
+    news.fetch_news = no_news
+
     base = Path(sys.argv[1])
     # keep the user's real AppData/Downloads untouched
     entry._location = lambda kind: base / str(kind.value)

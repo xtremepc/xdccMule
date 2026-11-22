@@ -257,7 +257,7 @@ def test_log_page_has_startup_lines_and_later_ones(qtbot):
     assert "coda salvata illeggibile" in w.log_page.text.toPlainText()
     b.log.emit("dopo")
     assert "dopo" in w.log_page.text.toPlainText()
-    w.tool_actions["Registro…"].trigger()
+    w.tool_actions["Registro"].trigger()
     assert w.current_page() == "registro" and w.pages.currentWidget() is w.log_page
     assert w.log_page.isVisible()
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRect, Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QStyledItemDelegate
+from PySide6.QtWidgets import QStyle, QStyledItemDelegate
 
 from xdccmule.core.downloads import DownloadItem, State
 
@@ -85,6 +85,11 @@ class PiecesDelegate(QStyledItemDelegate):
         spans = index.data(SPANS_ROLE) or []
         painter.save()
         painter.setPen(Qt.NoPen)
+        if option.state & QStyle.State_Selected:
+            # the selection colour equals the "incoming" blue: seat the bar on a neutral frame
+            painter.setBrush(pal.color(QPalette.Base))
+            painter.drawRect(option.rect)
+            rect = option.rect.adjusted(3, 3, -3, -3)
         painter.setBrush(pal.color(QPalette.Mid))
         painter.drawRect(rect)
         pieces: list[tuple[QRect, str]] = []
@@ -99,6 +104,12 @@ class PiecesDelegate(QStyledItemDelegate):
         painter.restore()
         text = index.data(Qt.DisplayRole)
         if not text:
+            return
+        if not pieces:                           # no known size: just the label
+            painter.save()
+            painter.setPen(pal.color(QPalette.Text))
+            painter.drawText(rect, Qt.AlignCenter, text)
+            painter.restore()
             return
         painter.save()
         painter.setClipRect(rect)

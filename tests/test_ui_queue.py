@@ -197,7 +197,7 @@ def test_waiting_with_retry_shows_the_reason(qtbot):
 def test_log_menu_enabled_and_buffers_before_open(qtbot):
     w = make_window(qtbot)
     w.bridge.log.emit("ciao")
-    act = w.tool_actions["Registro…"]
+    act = w.tool_actions["Registro"]
     assert act.isEnabled()
     act.trigger()
     assert w.log_page.isVisible() and "ciao" in w.log_page.text.toPlainText()
@@ -304,8 +304,8 @@ def test_panel_follows_selection_and_updates(qtbot):
     assert p.failed.count() == 1 and p.failed.isVisibleTo(w) and not p.hint.isVisibleTo(w)
     assert p.failed.item(0).text() == "Bot3 su Rete (#9): bot assente"
     hdr = p.table.horizontalHeader()
-    assert hdr.sectionResizeMode(3) == QHeaderView.Interactive and hdr.stretchLastSection()
-    assert hdr.sectionResizeMode(4) == QHeaderView.ResizeToContents
+    assert hdr.sectionResizeMode(3) == QHeaderView.Stretch and not hdr.stretchLastSection()
+    assert hdr.sectionResizeMode(8) == QHeaderView.Interactive
     it.segments[1].state = "done"; it.segments[1].received = 5_000_000
     w.bridge.item_changed.emit(it)
     assert p.table.item(1, 6).text() == "completato"
