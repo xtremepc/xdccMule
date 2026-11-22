@@ -155,7 +155,8 @@ def _open_part(part: Path, offset: int) -> BinaryIO:
 async def _close_writer(writer: asyncio.StreamWriter) -> None:
     writer.close()
     with contextlib.suppress(Exception):
-        await asyncio.wait_for(writer.wait_closed(), 1.0)
+        async with asyncio.timeout(1.0):
+            await writer.wait_closed()
 
 
 StopAt = int | Callable[[int], int] | None
@@ -187,7 +188,8 @@ async def _transfer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     try:
         while received < limit():
             try:
-                chunk = await asyncio.wait_for(reader.read(READ_SIZE), idle_timeout)
+                async with asyncio.timeout(idle_timeout):
+                    chunk = await reader.read(READ_SIZE)
             except TimeoutError:
                 raise DccError(ERR_NO_DATA) from None
             except ConnectionError:
@@ -204,7 +206,8 @@ async def _transfer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                 await limiter.consume(len(chunk))
         f.flush()
         with contextlib.suppress(ConnectionError, TimeoutError):
-            await asyncio.wait_for(writer.drain(), 1.0)   # let the final ack out
+            async with asyncio.timeout(1.0):              # let the final ack out
+                await writer.drain()
         reporter.update(received, final=True)
     finally:
         reporter.close()
@@ -223,8 +226,8 @@ async def receive_active(offer: DccOffer, part: Path, offset: int,
     if not valid_bot_address(offer.ip):
         raise DccError(ERR_BAD_ADDRESS)
     try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(offer.ip, offer.port), connect_timeout)
+        async with asyncio.timeout(connect_timeout):
+            reader, writer = await asyncio.open_connection(offer.ip, offer.port)
     except (OSError, TimeoutError):
         raise DccError(ERR_CONNECT_FAILED) from None
     await _transfer(reader, writer, offer, part, offset, on_progress, idle_timeout, limiter,
@@ -254,7 +257,8 @@ async def receive_passive(offer: DccOffer, part: Path, offset: int,
         port = server.sockets[0].getsockname()[1]
         await announce(port)
         try:
-            reader, writer = await asyncio.wait_for(asyncio.shield(conn), accept_timeout)
+            async with asyncio.timeout(accept_timeout):
+                reader, writer = await asyncio.shield(conn)
         except TimeoutError:
             raise DccError(ERR_NO_CONNECT) from None
     except BaseException:

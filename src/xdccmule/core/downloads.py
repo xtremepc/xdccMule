@@ -766,7 +766,8 @@ class DownloadManager:
         queued = False
         while True:
             try:
-                kind, data = await asyncio.wait_for(run.inbox.get(), max(0.0, deadline - loop.time()))
+                async with asyncio.timeout_at(deadline):
+                    kind, data = await run.inbox.get()
             except TimeoutError:
                 if run.conn is not None:          # a late answer would hit the next request
                     await self._send_remove(run.conn, run.pack)
@@ -838,7 +839,8 @@ class DownloadManager:
         deadline = loop.time() + self._accept_timeout
         while True:
             try:
-                kind, data = await asyncio.wait_for(run.inbox.get(), max(0.0, deadline - loop.time()))
+                async with asyncio.timeout_at(deadline):
+                    kind, data = await run.inbox.get()
             except TimeoutError:
                 raise _Fail(ERR_NO_RESUME) from None      # the .part stays for a later try
             if kind == "accept":

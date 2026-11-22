@@ -198,7 +198,8 @@ class IrcConnection:
         if net.nickserv_password:
             await self._send(f"PRIVMSG NickServ :IDENTIFY {_clean(net.nickserv_password)}")
             try:
-                await asyncio.wait_for(self._nickserv_seen.wait(), self._nickserv_timeout)
+                async with asyncio.timeout(self._nickserv_timeout):
+                    await self._nickserv_seen.wait()
             except TimeoutError:
                 self._emit("server_text", {"text": "Identificazione NickServ non confermata"})
 
@@ -214,7 +215,8 @@ class IrcConnection:
             self._joining[key] = (fut, set())
             await self._send(f"JOIN {_clean(channel)}")
         try:
-            return set(await asyncio.wait_for(asyncio.shield(fut), timeout))
+            async with asyncio.timeout(timeout):
+                return set(await asyncio.shield(fut))
         except TimeoutError:
             if self._joining.get(key, (None,))[0] is fut:
                 del self._joining[key]
@@ -230,7 +232,8 @@ class IrcConnection:
     async def close(self) -> None:
         if self._writer is not None and not self._closed and not self._writer.is_closing():
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(self._send("QUIT :xdccMule"), 1)
+                async with asyncio.timeout(1):
+                    await self._send("QUIT :xdccMule")
         await self._shutdown("Disconnesso")
 
     # ------------------------------------------------------------------ internals
@@ -283,7 +286,8 @@ class IrcConnection:
             self._writer.close()
             with contextlib.suppress(Exception):
                 # shield: the close waiter future is shared by every wait_closed()
-                await asyncio.wait_for(asyncio.shield(self._writer.wait_closed()), 1)
+                async with asyncio.timeout(1):
+                    await asyncio.shield(self._writer.wait_closed())
 
     async def _read_loop(self) -> None:
         reason = "Connessione chiusa dal server"
