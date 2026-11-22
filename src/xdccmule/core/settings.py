@@ -23,6 +23,7 @@ NEWS_URL_DEFAULT = "http://xdccmule.org/news.php"
 PARALLEL_MIN, PARALLEL_MAX = 1, 10
 SPEED_LIMIT_MAX = 100000                   # KB/s
 SEARCH_TIMEOUT_MIN, SEARCH_TIMEOUT_MAX = 2, 30
+LOCAL_DESTINATION = "locale"               # id of the always present local folder
 
 
 @dataclass
@@ -47,6 +48,10 @@ class Settings:
     news_url: str = NEWS_URL_DEFAULT
     web_require_password: bool = True      # web version: ask a password before anything
     web_password_hash: str = ""            # "scrypt$<salt hex>$<hash hex>", "" = not set yet
+    # network destinations (core.destinations: stored dicts, secrets included, file 0600);
+    # the local folder ("locale", download_dir) is implicit and never stored here
+    destinations: list[dict] = field(default_factory=list)
+    default_destination: str = LOCAL_DESTINATION
 
 
 def random_nick() -> str:
@@ -74,6 +79,17 @@ def _typed(data: dict, key: str, kind: type | tuple[type, ...], default):
     return value if isinstance(value, kind) else default
 
 
+def _stored_destinations(items: list) -> list[dict]:
+    """The well-formed stored destinations (a dict with a unique string id), in order."""
+    seen = {LOCAL_DESTINATION}
+    out = []
+    for d in items:
+        if isinstance(d, dict) and isinstance(d.get("id"), str) and d["id"] not in seen:
+            seen.add(d["id"])
+            out.append(dict(d))
+    return out
+
+
 def load_settings(path: Path, default_download_dir: Path) -> Settings:
     path = Path(path)
     data: dict = {}
@@ -87,6 +103,10 @@ def load_settings(path: Path, default_download_dir: Path) -> Settings:
         log.warning("impostazioni illeggibili (%s): uso i valori predefiniti", e)
     history = _typed(data, "history", list, [])
     hidden = _typed(data, "hidden_columns", list, [])
+    destinations = _stored_destinations(_typed(data, "destinations", list, []))
+    default_dest = _typed(data, "default_destination", str, LOCAL_DESTINATION)
+    if default_dest not in {d["id"] for d in destinations}:
+        default_dest = LOCAL_DESTINATION
     theme = _typed(data, "theme", str, "system")
     news_url = _typed(data, "news_url", str, "").strip()
     if not news_url.lower().startswith(("http://", "https://")):
@@ -114,6 +134,8 @@ def load_settings(path: Path, default_download_dir: Path) -> Settings:
         news_url=news_url,
         web_require_password=_typed(data, "web_require_password", bool, True),
         web_password_hash=_typed(data, "web_password_hash", str, ""),
+        destinations=destinations,
+        default_destination=default_dest,
     )
     if not s.nick:
         s.nick = random_nick()
@@ -169,8 +191,9 @@ _RANGES = {
 _BOOLS = ("autostart_queue", "ask_each_time", "auto_retry", "notify_done", "sound_done",
           "category_subfolders", "multi_source", "web_require_password")
 # what a client may change (history and the password hash have their own ways)
+# (destinations have their own functions in core.destinations)
 EDITABLE = frozenset({"download_dir", "nick", "news_url", "theme", "hidden_columns",
-                      *_RANGES, *_BOOLS})
+                      "default_destination", *_RANGES, *_BOOLS})
 
 
 def updated_settings(s: Settings, changes: dict) -> Settings:
@@ -183,7 +206,8 @@ def updated_settings(s: Settings, changes: dict) -> Settings:
     unknown = sorted(set(changes) - EDITABLE)
     if unknown:
         raise SettingsError(f"Impostazione sconosciuta: {unknown[0]}.")
-    new = replace(s, history=list(s.history), hidden_columns=list(s.hidden_columns))
+    new = replace(s, history=list(s.history), hidden_columns=list(s.hidden_columns),
+                  destinations=[dict(d) for d in s.destinations])
     for key, value in changes.items():
         if key in _RANGES:
             kind, lo, hi, label = _RANGES[key]
@@ -202,6 +226,10 @@ def updated_settings(s: Settings, changes: dict) -> Settings:
             if not isinstance(value, list) or not all(isinstance(c, str) for c in value):
                 raise SettingsError("Colonne non valide.")
             new.hidden_columns = [c for c in value if c != "File"]
+        elif key == "default_destination":
+            if value != LOCAL_DESTINATION and value not in {d.get("id") for d in new.destinations}:
+                raise SettingsError("Destinazione predefinita sconosciuta.")
+            new.default_destination = value
         elif not isinstance(value, str):
             raise SettingsError(f"Impostazione non valida: {key}.")
         else:

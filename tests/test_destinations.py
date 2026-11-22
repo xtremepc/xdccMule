@@ -1,0 +1,675 @@
+"""Network destinations: model, validation and the copy backends (local fake servers only)."""
+import asyncio
+import datetime
+import errno
+import ipaddress
+import json
+import os
+import socket
+import ssl
+import threading
+from pathlib import Path
+
+import pytest
+
+from xdccmule.core import destinations as dmod
+from xdccmule.core.destinations import (
+    Destination, UploadError, from_stored, get_destination, list_destinations, merged, public,
+    to_stored, upload, validate,
+)
+from xdccmule.core.settings import (
+    Settings, SettingsError, load_settings, save_settings, updated_settings,
+)
+
+asyncssh = pytest.importorskip("asyncssh")
+
+USER, PASSWORD = "mario", "s3gret0-Pw!"
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _file(path: Path, size: int) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(os.urandom(size))
+    return path
+
+
+class Calls:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, sent, total):
+        self.calls.append((sent, total))
+
+
+# --- model, validation, settings ------------------------------------------------------
+
+def _ftp(**kw):
+    base = dict(id="abc", name="NAS", kind="ftp", host="127.0.0.1", user=USER,
+                password=PASSWORD)
+    base.update(kw)
+    return Destination(**base)
+
+
+def test_validate_by_kind():
+    assert validate(_ftp()) == []
+    assert validate(_ftp(user="", password="")) == []          # anonymous FTP
+    assert "Il server è obbligatorio" in validate(_ftp(host=" "))
+    assert "Server non valido" in validate(_ftp(host="a b"))
+    assert "Porta non valida (1-65535)" in validate(_ftp(port=70000))
+    assert "Porta non valida (1-65535)" in validate(_ftp(port=-1))
+    assert "Il nome è obbligatorio" in validate(_ftp(name=""))
+    assert "Cartella non valida" in validate(_ftp(path="a/../../etc"))
+    assert "La password non può andare a capo" in validate(_ftp(password="a\r\nDELE x"))
+    assert validate(_ftp(kind="afp")) == ["Tipo di destinazione non valido"]
+    smb = Destination(id="s", name="NAS", kind="smb", host="nas.local", user=USER)
+    assert "La condivisione SMB è obbligatoria" in validate(smb)
+    smb.share = "a/b"
+    assert "Condivisione SMB non valida" in validate(smb)
+    smb.share = "Video"
+    assert validate(smb) == []
+    smb.user = ""
+    assert "L'utente è obbligatorio" in validate(smb)
+    sftp = Destination(id="x", name="Server", kind="sftp", host="h", user=USER)
+    assert "Serve la password o la chiave privata" in validate(sftp)
+    sftp.key = "non è una chiave"
+    assert "Chiave privata non valida" in validate(sftp)
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    sftp.key = key.export_private_key("pkcs8-pem", passphrase="pp").decode()
+    assert "La chiave privata richiede la passphrase" in validate(sftp)
+    sftp.passphrase = "sbagliata"
+    assert "Passphrase della chiave privata errata" in validate(sftp)
+    sftp.passphrase = "pp"
+    assert validate(sftp) == []
+    local = Destination(id="locale", name="Questo computer", kind="local", path="")
+    assert "La cartella è obbligatoria" in validate(local)
+
+
+def test_public_hides_secrets_and_merged_keeps_them():
+    d = _ftp(key="-----BEGIN-----", passphrase="pp")
+    pub = public(d)
+    text = json.dumps(pub)
+    assert PASSWORD not in text and "BEGIN" not in text and "pp" not in pub.values()
+    assert not {"password", "key", "passphrase"} & set(pub)
+    assert pub["has_password"] and pub["has_key"] and pub["has_passphrase"]
+    assert public(_ftp(password=""))["has_password"] is False
+    # an empty secret keeps the saved one; id and host_key never come from the form
+    d.host_key = "SHA256:abc"
+    m = merged(d, {"id": "x", "name": " Nuovo ", "password": "", "path": "a/b",
+                   "host_key": "SHA256:evil", "ftps": "si"})
+    assert (m.id, m.name, m.password, m.path, m.ftps) == ("abc", "Nuovo", PASSWORD, "a/b", False)
+    assert m.host_key == "SHA256:abc"
+    assert merged(d, {"port": "2121"}).port == 2121
+    assert merged(d, {"port": "2121"}).host_key == ""         # other server: forget the key
+    assert merged(d, {"host": "altro"}).host_key == ""
+    new = merged(None, {"name": "A", "kind": "sftp", "host": "h"}, {"zzz"})
+    assert new.kind == "sftp" and new.id not in ("locale", "zzz") and len(new.id) == 8
+
+
+def test_settings_store_destinations(tmp_path):
+    path = tmp_path / "settings.json"
+    d = _ftp()
+    s = Settings(download_dir=str(tmp_path / "dl"), nick="io",
+                 destinations=[to_stored(d)], default_destination="abc")
+    save_settings(path, s)
+    assert (path.stat().st_mode & 0o777) == 0o600
+    loaded = load_settings(path, tmp_path / "dl")
+    assert loaded.default_destination == "abc"
+    assert [x.id for x in list_destinations(loaded)] == ["locale", "abc"]
+    local = get_destination(loaded, "locale")
+    assert (local.kind, local.name, local.path) == ("local", "Questo computer",
+                                                    str(tmp_path / "dl"))
+    assert get_destination(loaded, "abc") == d
+    assert from_stored({"id": "q", "kind": "afp"}) is None
+    # an unknown default falls back to the local folder; junk entries are dropped
+    raw = json.loads(path.read_text())
+    raw["destinations"] = [{"id": "locale", "kind": "ftp"}, "x", {"kind": "ftp"}]
+    path.write_text(json.dumps(raw))
+    loaded = load_settings(path, tmp_path / "dl")
+    assert loaded.destinations == [] and loaded.default_destination == "locale"
+    s2 = updated_settings(s, {"default_destination": "locale"})
+    assert s2.default_destination == "locale" and s.default_destination == "abc"
+    with pytest.raises(SettingsError):
+        updated_settings(s, {"default_destination": "boh"})
+
+
+async def test_invalid_destination_is_not_temporary(tmp_path):
+    with pytest.raises(UploadError) as e:
+        await dmod.test(_ftp(host=""))
+    assert e.value.reason == "Il server è obbligatorio" and not e.value.temporary
+
+
+# --- local ----------------------------------------------------------------------------
+
+async def test_local_copy_names_and_subfolder(tmp_path):
+    src = _file(tmp_path / "dl" / "a.bin", 300_000)
+    dest = Destination(id="locale", name="Questo computer", kind="local",
+                       path=str(tmp_path / "out"))
+    calls = Calls()
+    first = await upload(src, dest, "Film", calls)
+    assert first == str(tmp_path / "out" / "Film" / "a.bin")
+    assert Path(first).read_bytes() == src.read_bytes() and src.exists()
+    assert calls.calls[-1] == (300_000, 300_000)
+    second = await upload(src, dest, "Film")
+    assert Path(second).name == "a (1).bin"
+    third = await upload(src, dest, "Film")
+    assert Path(third).name == "a (2).bin"
+    assert not list((tmp_path / "out").rglob("*.parte-xdccmule"))
+    # already where it belongs: nothing to copy
+    here = Destination(id="locale", name="Questo computer", kind="local",
+                       path=str(tmp_path / "dl"))
+    assert await upload(src, here, "") == str(src)
+    assert sorted(p.name for p in (tmp_path / "dl").iterdir()) == ["a.bin"]
+
+
+async def test_local_missing_source_and_readonly_folder(tmp_path):
+    dest = Destination(id="locale", name="Questo computer", kind="local",
+                       path=str(tmp_path / "out"))
+    with pytest.raises(UploadError) as e:
+        await upload(tmp_path / "manca.bin", dest, "")
+    assert not e.value.temporary
+    src = _file(tmp_path / "dl" / "a.bin", 10)
+    (tmp_path / "out").mkdir()
+    os.chmod(tmp_path / "out", 0o500)
+    try:
+        with pytest.raises(UploadError) as e:
+            await upload(src, dest, "")
+        assert e.value.reason == "accesso negato alla cartella" and not e.value.temporary
+    finally:
+        os.chmod(tmp_path / "out", 0o700)
+
+
+async def test_local_cancel_removes_the_temp_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(dmod, "CHUNK", 1024)
+    src = _file(tmp_path / "dl" / "big.bin", 4_000_000)
+    dest = Destination(id="locale", name="Questo computer", kind="local",
+                       path=str(tmp_path / "out"))
+    started = asyncio.Event()
+    task = asyncio.create_task(upload(src, dest, "", lambda s, t: started.set()))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert list((tmp_path / "out").iterdir()) == []
+
+
+# --- FTP ------------------------------------------------------------------------------
+
+class FtpServer:
+    """pyftpdlib on 127.0.0.1 in a thread; ``root`` is the FTP home of USER."""
+
+    def __init__(self, root: Path, handler=None, perm="elradfmwMT", tls_cert=None):
+        from pyftpdlib.authorizers import DummyAuthorizer
+        from pyftpdlib.servers import FTPServer
+        if handler is None:
+            if tls_cert:
+                from pyftpdlib.handlers import TLS_FTPHandler as handler
+            else:
+                from pyftpdlib.handlers import FTPHandler as handler
+        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+        auth = DummyAuthorizer()
+        auth.add_user(USER, PASSWORD, str(root), perm=perm)
+        attrs = {"authorizer": auth, "banner": "test", "auth_failed_timeout": 0}
+        if tls_cert:
+            attrs["certfile"] = str(tls_cert)
+        self.handler = type("Handler", (handler,), attrs)
+        self.server = FTPServer(("127.0.0.1", 0), self.handler)
+        self.port = self.server.address[1]
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self.server.serve_forever(timeout=0.02, blocking=False)
+        self.server.close_all()
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(5)
+
+
+@pytest.fixture
+def ftp_factory(tmp_path):
+    servers = []
+
+    def make(**kw):
+        server = FtpServer(tmp_path / f"ftproot{len(servers)}", **kw)
+        servers.append(server)
+        return server
+    yield make
+    for s in servers:
+        s.close()
+
+
+def _ftp_dest(server, **kw):
+    return _ftp(port=server.port, **kw)
+
+
+async def test_ftp_upload_names_folders_and_progress(tmp_path, ftp_factory):
+    server = ftp_factory()
+    src = _file(tmp_path / "dl" / "film.mkv", 1_500_000)
+    dest = _ftp_dest(server, path="video")
+    calls = Calls()
+    remote = await upload(src, dest, "Serie TV", calls)
+    assert remote == "video/Serie TV/film.mkv"
+    out = server.root / "video" / "Serie TV" / "film.mkv"
+    assert out.read_bytes() == src.read_bytes()
+    assert calls.calls[-1] == (1_500_000, 1_500_000)
+    assert all(a[0] <= b[0] for a, b in zip(calls.calls, calls.calls[1:]))
+    # same name again: never overwritten
+    remote2 = await upload(src, dest, "Serie TV")
+    assert remote2 == "video/Serie TV/film (1).mkv"
+    assert out.read_bytes() == src.read_bytes()
+    assert not list(server.root.rglob("*.parte-xdccmule"))
+    assert await dmod.test(dest) == "Connessione riuscita"
+    assert sorted(p.name for p in (server.root / "video").iterdir()) == ["Serie TV"]
+
+
+async def test_ftp_wrong_password_is_not_temporary(tmp_path, ftp_factory, caplog):
+    server = ftp_factory()
+    src = _file(tmp_path / "dl" / "a.bin", 1000)
+    dest = _ftp_dest(server, password="sbagliata-XYZ")
+    with pytest.raises(UploadError) as e:
+        await upload(src, dest, "")
+    assert e.value.reason == "credenziali non valide" and not e.value.temporary
+    assert src.exists()
+    with pytest.raises(UploadError) as e:
+        await dmod.test(dest)
+    assert e.value.reason == "credenziali non valide"
+    assert "sbagliata-XYZ" not in caplog.text and PASSWORD not in caplog.text
+
+
+async def test_ftp_readonly_folder_is_not_temporary(tmp_path, ftp_factory):
+    server = ftp_factory(perm="elr")
+    src = _file(tmp_path / "dl" / "a.bin", 1000)
+    with pytest.raises(UploadError) as e:
+        await upload(src, _ftp_dest(server, path="nuova"), "")
+    assert e.value.reason == "accesso negato alla cartella" and not e.value.temporary
+    with pytest.raises(UploadError) as e:
+        await upload(src, _ftp_dest(server), "")
+    assert e.value.reason == "accesso negato alla cartella" and not e.value.temporary
+    assert list(server.root.iterdir()) == []
+
+
+async def test_ftp_server_off_is_temporary(tmp_path):
+    src = _file(tmp_path / "dl" / "a.bin", 1000)
+    with pytest.raises(UploadError) as e:
+        await upload(src, _ftp(port=_free_port()), "")
+    assert e.value.reason == "server non raggiungibile" and e.value.temporary
+
+
+def _cutting_handler(limit):
+    from pyftpdlib.handlers import DTPHandler, FTPHandler
+
+    class CuttingDTP(DTPHandler):
+        def handle_read(self):
+            super().handle_read()
+            if self.tot_bytes_received > limit:
+                self.cmd_channel.close()        # the server goes away mid-transfer
+
+        handle_read_event = handle_read        # pyftpdlib calls this alias
+
+    return type("Cutting", (FTPHandler,), {"dtp_handler": CuttingDTP})
+
+
+async def test_ftp_server_closing_mid_transfer(tmp_path, ftp_factory):
+    server = ftp_factory(handler=_cutting_handler(300_000))
+    src = _file(tmp_path / "dl" / "film.mkv", 3_000_000)
+    with pytest.raises(UploadError) as e:
+        await upload(src, _ftp_dest(server), "")
+    assert e.value.temporary
+    assert not (server.root / "film.mkv").exists()
+    assert src.exists()
+
+
+async def test_ftp_cancel_cleans_up(tmp_path, ftp_factory):
+    from pyftpdlib.handlers import FTPHandler, ThrottledDTPHandler
+    dtp = type("Slow", (ThrottledDTPHandler,), {"read_limit": 300_000})
+    server = ftp_factory(handler=type("H", (FTPHandler,), {"dtp_handler": dtp}))
+    src = _file(tmp_path / "dl" / "film.mkv", 4_000_000)
+    started = asyncio.Event()
+    task = asyncio.create_task(upload(src, _ftp_dest(server), "",
+                                      lambda s, t: started.set()))
+    await asyncio.wait_for(started.wait(), 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+    for _ in range(100):
+        if not list(server.root.iterdir()):
+            break
+        await asyncio.sleep(0.05)
+    assert list(server.root.iterdir()) == []
+
+
+def _self_signed(tmp_path: Path) -> Path:
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=30))
+            .add_extension(x509.SubjectAlternativeName(
+                [x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    path = tmp_path / "cert.pem"
+    path.write_bytes(cert.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    return path
+
+
+async def test_ftps(tmp_path, ftp_factory, monkeypatch):
+    pytest.importorskip("OpenSSL")
+    cert = _self_signed(tmp_path)
+    server = ftp_factory(tls_cert=cert)
+    src = _file(tmp_path / "dl" / "a.bin", 700_000)
+    dest = _ftp_dest(server, ftps=True)
+    with pytest.raises(UploadError) as e:          # self-signed: normal checks refuse it
+        await dmod.test(dest)
+    assert e.value.reason == "certificato del server non verificabile"
+    assert not e.value.temporary
+    monkeypatch.setattr(dmod, "_ftps_context",
+                        lambda: ssl.create_default_context(cafile=str(cert)))
+    assert await dmod.test(dest) == "Connessione riuscita"
+    assert await upload(src, dest, "x") == "x/a.bin"
+    assert (server.root / "x" / "a.bin").read_bytes() == src.read_bytes()
+
+
+# --- SFTP -----------------------------------------------------------------------------
+
+class SftpServer:
+    def __init__(self, root: Path, host_key, client_key=None, cut_after=None):
+        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+        self.host_key = host_key
+        self.client_key = client_key
+        self.cut_after = cut_after
+        self.password_attempts = 0
+        self.listener = None
+
+    async def start(self):
+        outer = self
+
+        class _Server(asyncssh.SSHServer):
+            def begin_auth(self, username):
+                return True
+
+            def password_auth_supported(self):
+                return True
+
+            def validate_password(self, username, password):
+                outer.password_attempts += 1
+                return username == USER and password == PASSWORD
+
+            def public_key_auth_supported(self):
+                return outer.client_key is not None
+
+            def validate_public_key(self, username, key):
+                return username == USER and outer.client_key is not None and \
+                    key.public_data == outer.client_key.public_data
+
+        class _Sftp(asyncssh.SFTPServer):
+            def __init__(self, chan):
+                super().__init__(chan, chroot=str(outer.root).encode())
+                self.chan = chan
+
+            def write(self, file_obj, offset, data):
+                if outer.cut_after is not None and offset >= outer.cut_after:
+                    self.chan.get_extra_info("connection").abort()
+                    return
+                return super().write(file_obj, offset, data)
+
+        self.listener = await asyncssh.listen(
+            "127.0.0.1", 0, server_host_keys=[self.host_key], server_factory=_Server,
+            sftp_factory=_Sftp, allow_scp=False)
+        self.port = self.listener.sockets[0].getsockname()[1]
+        return self
+
+    async def close(self):
+        self.listener.close()
+        await self.listener.wait_closed()
+
+
+@pytest.fixture
+async def sftp_factory(tmp_path):
+    servers = []
+
+    async def make(**kw):
+        kw.setdefault("host_key", asyncssh.generate_private_key("ssh-ed25519"))
+        server = await SftpServer(tmp_path / "sftproot", **kw).start()
+        servers.append(server)
+        return server
+    yield make
+    for s in servers:
+        await s.close()
+
+
+def _sftp_dest(server, **kw):
+    base = dict(id="srv", name="Server", kind="sftp", host="127.0.0.1", port=server.port,
+                user=USER, password=PASSWORD, path="/upload")
+    base.update(kw)
+    return Destination(**base)
+
+
+async def test_sftp_password_host_key_and_names(tmp_path, sftp_factory):
+    server = await sftp_factory()
+    src = _file(tmp_path / "dl" / "film.mkv", 1_200_000)
+    dest = _sftp_dest(server)
+    assert dest.host_key == ""
+    assert await dmod.test(dest) == "Connessione riuscita"
+    expected = server.host_key.get_fingerprint("sha256")
+    assert dest.host_key == expected and expected.startswith("SHA256:")
+    calls = Calls()
+    assert await upload(src, dest, "Film", calls) == "/upload/Film/film.mkv"
+    assert (server.root / "upload" / "Film" / "film.mkv").read_bytes() == src.read_bytes()
+    assert calls.calls[-1] == (1_200_000, 1_200_000)
+    assert await upload(src, dest, "Film") == "/upload/Film/film (1).mkv"
+    assert not list(server.root.rglob("*.parte-xdccmule"))
+    assert dest.host_key == expected
+
+
+async def test_sftp_changed_host_key_is_refused_before_login(tmp_path, sftp_factory):
+    server = await sftp_factory()
+    dest = _sftp_dest(server, host_key="SHA256:" + "A" * 43)
+    src = _file(tmp_path / "dl" / "a.bin", 1000)
+    with pytest.raises(UploadError) as e:
+        await upload(src, dest, "")
+    assert e.value.reason == "l'impronta del server è cambiata" and not e.value.temporary
+    assert server.password_attempts == 0          # the password was never sent
+    assert dest.host_key == "SHA256:" + "A" * 43
+    assert not (server.root / "upload").exists()
+
+
+async def test_sftp_private_key(tmp_path, sftp_factory):
+    client_key = asyncssh.generate_private_key("ssh-ed25519")
+    server = await sftp_factory(client_key=client_key)
+    text = client_key.export_private_key("pkcs8-pem", passphrase="frase").decode()
+    dest = _sftp_dest(server, password="", key=text, passphrase="frase", path="dati")
+    src = _file(tmp_path / "dl" / "a.bin", 50_000)
+    assert await upload(src, dest, "") == "dati/a.bin"
+    assert (server.root / "dati" / "a.bin").read_bytes() == src.read_bytes()
+    other = asyncssh.generate_private_key("ssh-ed25519").export_private_key().decode()
+    with pytest.raises(UploadError) as e:
+        await dmod.test(_sftp_dest(server, password="", key=other))
+    assert e.value.reason == "credenziali non valide" and not e.value.temporary
+
+
+async def test_sftp_errors(tmp_path, sftp_factory):
+    server = await sftp_factory()
+    src = _file(tmp_path / "dl" / "a.bin", 1000)
+    with pytest.raises(UploadError) as e:
+        await upload(src, _sftp_dest(server, password="no"), "")
+    assert e.value.reason == "credenziali non valide" and not e.value.temporary
+    (server.root / "chiusa").mkdir()
+    os.chmod(server.root / "chiusa", 0o500)
+    try:
+        with pytest.raises(UploadError) as e:
+            await upload(src, _sftp_dest(server, path="/chiusa"), "")
+        assert e.value.reason == "accesso negato alla cartella" and not e.value.temporary
+    finally:
+        os.chmod(server.root / "chiusa", 0o700)
+    with pytest.raises(UploadError) as e:
+        await dmod.test(_sftp_dest(server, port=_free_port()))
+    assert e.value.reason == "server non raggiungibile" and e.value.temporary
+
+
+async def test_sftp_server_closing_mid_transfer(tmp_path, sftp_factory):
+    server = await sftp_factory(cut_after=500_000)
+    src = _file(tmp_path / "dl" / "film.mkv", 2_000_000)
+    with pytest.raises(UploadError) as e:
+        await upload(src, _sftp_dest(server), "")
+    assert e.value.temporary
+    assert not (server.root / "upload" / "film.mkv").exists()
+
+
+# --- SMB (smbclient replaced by a fake over a local folder) ----------------------------
+
+class FakeSmb:
+    """The few smbclient functions used, over ``root`` (\\\\host\\share\\a → root/a)."""
+
+    def __init__(self, root: Path):
+        from smbprotocol.exceptions import SMBOSError
+        from smbprotocol.header import NtStatus
+        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+        self.SMBOSError, self.NtStatus = SMBOSError, NtStatus
+        self.sessions = []
+        self.fail = {}             # function name → exception
+        self.cut_after = None      # bytes written before the "network" goes away
+        self.closed = 0
+
+    def _local(self, path):
+        parts = path.lstrip("\\").split("\\")
+        assert parts[:2] == ["nas.local", "Video"], path
+        return self.root.joinpath(*parts[2:])
+
+    def _maybe_fail(self, name, path=""):
+        if name in self.fail:
+            raise self.fail[name]
+
+    def register_session(self, server, **kw):
+        self._maybe_fail("register_session")
+        self.sessions.append((server, kw["username"], kw["port"]))
+
+    def reset_connection_cache(self, fail_on_error=True, connection_cache=None):
+        self.closed += 1
+
+    def stat(self, path, **kw):
+        self._maybe_fail("stat")
+        p = self._local(path)
+        if not p.exists():
+            raise self.SMBOSError(self.NtStatus.STATUS_OBJECT_NAME_NOT_FOUND, path)
+        return os.stat(p)
+
+    def makedirs(self, path, exist_ok=False, **kw):
+        self._maybe_fail("makedirs")
+        self._local(path).mkdir(parents=True, exist_ok=exist_ok)
+
+    def open_file(self, path, mode="r", **kw):
+        self._maybe_fail("open_file")
+        fh = open(self._local(path), mode)
+        fake = self
+
+        class _File:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                fh.close()
+
+            def write(self, data):
+                if fake.cut_after is not None and fh.tell() >= fake.cut_after:
+                    from smbprotocol.exceptions import SMBConnectionClosed
+                    raise SMBConnectionClosed("SMB socket was closed")
+                return fh.write(data)
+        return _File()
+
+    def rename(self, src, dst, **kw):
+        if self._local(dst).exists():
+            raise self.SMBOSError(self.NtStatus.STATUS_OBJECT_NAME_COLLISION, dst)
+        os.rename(self._local(src), self._local(dst))
+
+    def remove(self, path, **kw):
+        self._local(path).unlink()
+
+
+@pytest.fixture
+def fake_smb(tmp_path, monkeypatch):
+    pytest.importorskip("smbprotocol")
+    fake = FakeSmb(tmp_path / "share")
+    monkeypatch.setattr(dmod, "_smbclient", lambda: fake)
+    return fake
+
+
+def _smb_dest(**kw):
+    base = dict(id="nas", name="NAS", kind="smb", host="nas.local", share="Video",
+                path="Download", user=USER, password=PASSWORD, domain="CASA")
+    base.update(kw)
+    return Destination(**base)
+
+
+async def test_smb_upload_and_names(tmp_path, fake_smb):
+    src = _file(tmp_path / "dl" / "film.mkv", 900_000)
+    calls = Calls()
+    remote = await upload(src, _smb_dest(), "Film", calls)
+    assert remote == r"\\nas.local\Video\Download\Film\film.mkv"
+    assert (fake_smb.root / "Download" / "Film" / "film.mkv").read_bytes() == src.read_bytes()
+    assert calls.calls[-1] == (900_000, 900_000)
+    assert fake_smb.sessions[0] == ("nas.local", "CASA\\mario", 445)
+    remote = await upload(src, _smb_dest(port=4450), "Film")
+    assert remote.endswith(r"\Film\film (1).mkv") and fake_smb.sessions[-1][2] == 4450
+    assert await dmod.test(_smb_dest()) == "Connessione riuscita"
+    assert not list(fake_smb.root.rglob("*.parte-xdccmule"))
+    assert not list(fake_smb.root.rglob(".xdccmule-prova-*"))
+    assert fake_smb.closed == 3
+
+
+async def test_smb_errors(tmp_path, fake_smb):
+    from smbprotocol.exceptions import SMBAuthenticationError, SMBOSError
+    from smbprotocol.header import NtStatus
+    src = _file(tmp_path / "dl" / "a.bin", 1000)
+    cases = [
+        ("register_session", SMBAuthenticationError("Failed to authenticate"),
+         "credenziali non valide", False),
+        ("open_file", SMBOSError(NtStatus.STATUS_ACCESS_DENIED, r"\\nas.local\Video\x"),
+         "accesso negato alla cartella", False),
+        ("stat", SMBOSError(NtStatus.STATUS_BAD_NETWORK_NAME, r"\\nas.local\Video"),
+         "condivisione SMB non trovata", False),
+        ("register_session", ValueError("Failed to connect to 'nas.local:445': [Errno 61]"),
+         "server non raggiungibile", True),
+    ]
+    for where, exc, reason, temporary in cases:
+        fake_smb.fail = {where: exc}
+        with pytest.raises(UploadError) as e:
+            await upload(src, _smb_dest(), "")
+        assert (e.value.reason, e.value.temporary) == (reason, temporary), where
+    assert not list(fake_smb.root.rglob("a.bin"))
+
+
+async def test_smb_network_lost_mid_copy(tmp_path, fake_smb):
+    fake_smb.cut_after = 300_000
+    src = _file(tmp_path / "dl" / "film.mkv", 1_000_000)
+    with pytest.raises(UploadError) as e:
+        await upload(src, _smb_dest(), "")
+    assert e.value.reason == "connessione interrotta" and e.value.temporary
+    assert not (fake_smb.root / "Download" / "film.mkv").exists()
+    assert not list(fake_smb.root.rglob("*.parte-xdccmule"))      # cleaned up
+    assert src.exists()
+
+
+def test_errno_mapping():
+    err = dmod._common_error(OSError(errno.ENOSPC, "full"), "write")
+    assert err.reason == "spazio esaurito sulla destinazione" and not err.temporary
+    assert dmod._common_error(ConnectionResetError(), "write").temporary

@@ -12,8 +12,9 @@ dependencies = ["httpx", "certifi"]
 
 [project.optional-dependencies]
 desktop = ["PySide6>=6.9", "qasync"]
-web = ["aiohttp>=3.9"]
-dev = ["pytest", "pytest-asyncio", "pytest-qt", "pyinstaller", "pytest-aiohttp"]
+web = ["aiohttp>=3.9", "smbprotocol>=1.13", "asyncssh>=2.14"]
+dev = ["pytest", "pytest-asyncio", "pytest-qt", "pyinstaller", "pytest-aiohttp", "pyftpdlib",
+       "pyopenssl"]
 
 [project.scripts]
 xdccmule = "xdccmule.__main__:main"

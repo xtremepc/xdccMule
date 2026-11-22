@@ -1,0 +1,1017 @@
+"""Where completed downloads end up: the local folder or a network share (no Qt).
+
+A destination is the local download folder ("Questo computer", id ``locale``, always
+present) or a server reached with SMB (``smbprotocol.smbclient``), SFTP (``asyncssh``)
+or FTP/FTPS (``ftplib``). Network libraries are imported only when used: the desktop
+app runs without them.
+
+Copies write ``<name>.parte-xdccmule`` first, check the remote size, then rename to the
+first free name (``a.mkv``, ``a (1).mkv`` …): never overwrite, never a half file under
+the final name. Blocking libraries (ftplib, smbclient, local copy) run in a thread that
+stops between chunks when the asyncio task is cancelled.
+
+Errors are ``UploadError`` with an Italian ``reason`` (never a secret) and ``temporary``:
+a network problem is worth retrying, wrong credentials or a folder that cannot be
+written are not.
+
+SFTP trusts the server key on first use: when ``host_key`` is empty, a successful
+``test``/``upload`` stores the key fingerprint ("SHA256:…") in ``dest.host_key`` (the
+caller saves the destination when it changed); afterwards a different key is refused.
+"""
+from __future__ import annotations
+
+import asyncio
+import errno
+import ftplib
+import io
+import logging
+import os
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import string
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any, Literal
+
+from xdccmule.core.irc.protocol import safe_filename
+from xdccmule.core.settings import LOCAL_DESTINATION, Settings
+
+log = logging.getLogger(__name__)
+
+Kind = Literal["local", "smb", "sftp", "ftp"]
+KINDS = ("local", "smb", "sftp", "ftp")
+KIND_NAMES = {"local": "Cartella locale", "smb": "SMB", "sftp": "SFTP", "ftp": "FTP"}
+DEFAULT_PORTS = {"smb": 445, "sftp": 22, "ftp": 21}
+LOCAL_NAME = "Questo computer"
+SECRETS = ("password", "key", "passphrase")
+TEMP_SUFFIX = ".parte-xdccmule"
+NAME_MAX = 60
+TIMEOUT = 30.0                 # seconds: connection and every network operation
+CLEANUP_TIMEOUT = 5.0          # removing the temp file after an error or a cancel
+CHUNK = 256 * 1024
+PROGRESS_INTERVAL = 0.25       # at most ~4 progress calls per second (+ the final one)
+MAX_NAME_TRIES = 1000
+OK_MESSAGE = "Connessione riuscita"
+
+ProgressCallback = Callable[[int, int], None]
+
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+_SHARE_BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
+_HOST_BAD = re.compile(r"[\s/\\@\x00-\x1f\x7f]")
+_ID_CHARS = string.ascii_lowercase + string.digits
+
+
+@dataclass
+class Destination:
+    id: str
+    name: str
+    kind: Kind
+    host: str = ""
+    port: int = 0              # 0 = the default port of the kind
+    share: str = ""            # SMB share
+    path: str = ""             # folder (SMB: inside the share; local: absolute)
+    user: str = ""
+    password: str = ""
+    domain: str = ""           # SMB, optional
+    key: str = ""              # SFTP private key (pasted text)
+    passphrase: str = ""       # of the private key, optional
+    ftps: bool = False
+    keep_local: bool = False   # also keep the file in the local folder
+    host_key: str = ""         # SFTP server key fingerprint "SHA256:…", "" = not known yet
+
+
+class UploadError(Exception):
+    """A copy (or a connection test) that failed: ``reason`` in Italian, no secrets."""
+
+    def __init__(self, reason: str, temporary: bool) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.temporary = temporary
+
+
+class _Cancelled(Exception):
+    """Raised inside a copy thread when the asyncio task was cancelled."""
+
+
+# --- model ----------------------------------------------------------------------------
+
+def new_id(existing: set[str] | frozenset[str] = frozenset()) -> str:
+    while True:
+        slug = "".join(secrets.choice(_ID_CHARS) for _ in range(8))
+        if slug != LOCAL_DESTINATION and slug not in existing:
+            return slug
+
+
+def local_destination(settings: Settings) -> Destination:
+    return Destination(id=LOCAL_DESTINATION, name=LOCAL_NAME, kind="local",
+                       path=settings.download_dir)
+
+
+_TYPES = {f.name: (bool if f.type == "bool" else int if f.type == "int" else str)
+          for f in fields(Destination)}
+
+
+def from_stored(data: dict) -> Destination | None:
+    """A Destination from its ``settings.destinations`` dict; None when unusable."""
+    if not isinstance(data, dict) or data.get("kind") not in KINDS:
+        return None
+    values: dict[str, Any] = {}
+    for key, kind in _TYPES.items():
+        value = data.get(key)
+        if kind is int:
+            ok = isinstance(value, int) and not isinstance(value, bool)
+        else:
+            ok = isinstance(value, kind)
+        if ok:
+            values[key] = value
+    if not values.get("id"):
+        return None
+    values.setdefault("name", values["id"])
+    return Destination(**values)
+
+
+def to_stored(dest: Destination) -> dict:
+    """What goes in ``settings.destinations`` (secrets included: the file is 0600)."""
+    return asdict(dest)
+
+
+def list_destinations(settings: Settings) -> list[Destination]:
+    """The local folder first, then the stored network destinations."""
+    out = [local_destination(settings)]
+    for data in settings.destinations:
+        dest = from_stored(data)
+        if dest is not None and dest.id != LOCAL_DESTINATION:
+            out.append(dest)
+    return out
+
+
+def get_destination(settings: Settings, dest_id: str) -> Destination | None:
+    return next((d for d in list_destinations(settings) if d.id == dest_id), None)
+
+
+def merged(previous: Destination | None, data: dict, existing_ids: set[str] = frozenset()
+           ) -> Destination:
+    """A destination built from a form/API ``data`` dict over ``previous``.
+
+    An empty (or missing) secret keeps the previous one; ``id`` and ``host_key`` never
+    come from ``data`` (a new id is generated; the server key is forgotten when the kind,
+    server or port change). Unknown keys and wrong types are ignored: call ``validate``.
+    """
+    base = previous or Destination(id=new_id(set(existing_ids)), name="", kind="ftp")
+    values = asdict(base)
+    for key, kind in _TYPES.items():
+        if key in ("id", "host_key") or key not in data:
+            continue
+        value = data[key]
+        if kind is int:
+            if isinstance(value, str) and value.strip().isdigit():
+                value = int(value.strip())
+            elif isinstance(value, str) and not value.strip():
+                value = 0
+            ok = isinstance(value, int) and not isinstance(value, bool)
+        else:
+            ok = isinstance(value, kind)
+        if not ok:
+            continue
+        if key in SECRETS and value == "":
+            continue
+        values[key] = value.strip() if kind is str and key not in SECRETS else value
+    if data.get("kind") in KINDS:
+        values["kind"] = data["kind"]
+    dest = Destination(**values)
+    if previous is not None and (dest.kind, dest.host, dest.port) != (
+            previous.kind, previous.host, previous.port):
+        dest.host_key = ""
+    return dest
+
+
+def public(dest: Destination) -> dict:
+    """The destination without secrets, for the API and the page."""
+    out = asdict(dest)
+    for key in SECRETS:
+        del out[key]
+    out["has_password"] = bool(dest.password)
+    out["has_key"] = bool(dest.key)
+    out["has_passphrase"] = bool(dest.passphrase)
+    return out
+
+
+def port_of(dest: Destination) -> int:
+    return dest.port or DEFAULT_PORTS.get(dest.kind, 0)
+
+
+def label(dest: Destination) -> str:
+    """Server and folder, for logs and messages (no user, no secret)."""
+    if dest.kind == "local":
+        return dest.path
+    where = f"{dest.host}:{port_of(dest)}"
+    if dest.kind == "smb":
+        where += f"/{dest.share}"
+    return f"{dest.kind}://{where}/{dest.path.strip('/')}".rstrip("/")
+
+
+# --- validation -----------------------------------------------------------------------
+
+def _path_parts(path: str) -> list[str] | None:
+    """The folders of ``path`` ('.' and empty dropped); None when it goes up (..)."""
+    parts = [p for p in re.split(r"[/\\]", path) if p not in ("", ".")]
+    return None if any(p == ".." for p in parts) else parts
+
+
+def validate(dest: Destination) -> list[str]:
+    """Italian messages, empty when the destination can be used."""
+    if dest.kind not in KINDS:
+        return ["Tipo di destinazione non valido"]
+    errors = []
+    name = dest.name.strip() if isinstance(dest.name, str) else ""
+    if not name:
+        errors.append("Il nome è obbligatorio")
+    elif len(name) > NAME_MAX or _CTRL.search(name):
+        errors.append(f"Nome non valido (al massimo {NAME_MAX} caratteri)")
+    if dest.kind == "local":
+        if not dest.path.strip():
+            errors.append("La cartella è obbligatoria")
+        return errors
+    host = dest.host.strip()
+    if not host:
+        errors.append("Il server è obbligatorio")
+    elif _HOST_BAD.search(host):
+        errors.append("Server non valido")
+    if isinstance(dest.port, bool) or not isinstance(dest.port, int) or \
+            not 0 <= dest.port <= 65535:
+        errors.append("Porta non valida (1-65535)")
+    if _CTRL.search(dest.path) or _path_parts(dest.path) is None:
+        errors.append("Cartella non valida")
+    if dest.kind == "smb":
+        if not dest.share.strip():
+            errors.append("La condivisione SMB è obbligatoria")
+        elif _SHARE_BAD.search(dest.share.strip()):
+            errors.append("Condivisione SMB non valida")
+    if dest.kind in ("smb", "sftp") and not dest.user.strip():
+        errors.append("L'utente è obbligatorio")
+    if _CTRL.search(dest.user) or _CTRL.search(dest.domain):
+        errors.append("Utente non valido")
+    if any(c in dest.password for c in "\r\n\x00"):
+        errors.append("La password non può andare a capo")
+    if dest.kind == "sftp":
+        if not dest.password and not dest.key.strip():
+            errors.append("Serve la password o la chiave privata")
+        elif dest.key.strip():
+            problem = _key_problem(dest.key, dest.passphrase)
+            if problem:
+                errors.append(problem)
+    return errors
+
+
+def _key_problem(key: str, passphrase: str) -> str:
+    try:
+        asyncssh = _asyncssh()
+    except UploadError as e:
+        return e.reason
+    try:
+        asyncssh.import_private_key(key.strip(), passphrase or None)
+    except (ValueError, TypeError) as e:
+        return _key_message(e)
+    return ""
+
+
+def _key_message(exc: Exception) -> str:
+    """Italian text for an asyncssh key import error (its message has no secret)."""
+    text = str(exc)
+    if "bcrypt" in text:       # encrypted OpenSSH keys need the optional bcrypt package
+        return ("Chiave privata cifrata in formato OpenSSH non supportata: "
+                "togli la passphrase o usa il formato PEM")
+    if "Passphrase must be specified" in text:
+        return "La chiave privata richiede la passphrase"
+    if type(exc).__name__ == "KeyEncryptionError" or "decrypt" in text.lower() or \
+            "incorrect passphrase" in text.lower():
+        return "Passphrase della chiave privata errata"
+    return "Chiave privata non valida"
+
+
+def _check(dest: Destination) -> None:
+    errors = validate(dest)
+    if errors:
+        raise UploadError(errors[0], temporary=False)
+
+
+# --- shared copy logic ----------------------------------------------------------------
+
+class _Progress:
+    def __init__(self, total: int, callback: ProgressCallback | None) -> None:
+        self.total = total
+        self.callback = callback
+        self.last = float("-inf")
+        self.active = True
+
+    def update(self, sent: int) -> None:
+        now = time.monotonic()
+        if self.active and self.callback and now - self.last >= PROGRESS_INTERVAL:
+            self.last = now
+            self.callback(sent, self.total)
+
+    def finish(self) -> None:
+        if self.active and self.callback:
+            self.callback(self.total, self.total)
+        self.active = False
+
+
+def _candidates(name: str):
+    yield name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    for n in range(1, MAX_NAME_TRIES):
+        yield f"{stem} ({n}){suffix}"
+
+
+class _Ops:
+    """One connection to a destination; paths are lists of folder names + a name."""
+
+    def __init__(self, dest: Destination) -> None:
+        self.dest = dest
+        self.phase = "connect"   # connect | login | folder | write | rename (for errors)
+
+    async def open(self) -> None: ...
+    async def close(self) -> None: ...
+    async def makedirs(self, parts: list[str]) -> None: ...
+    async def exists(self, parts: list[str], name: str) -> bool: ...
+    async def put(self, src: Path | bytes, parts: list[str], name: str,
+                  report: Callable[[int], None]) -> None: ...
+    async def size(self, parts: list[str], name: str) -> int: ...
+    async def rename(self, parts: list[str], old: str, new: str) -> None: ...
+    async def remove(self, parts: list[str], name: str) -> None: ...
+
+    def display(self, parts: list[str], name: str) -> str:
+        return "/".join([*parts, name])
+
+    def error(self, exc: BaseException) -> UploadError:
+        return _common_error(exc, self.phase)
+
+
+def _common_error(exc: BaseException, phase: str) -> UploadError:
+    if isinstance(exc, UploadError):
+        return exc
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return UploadError("certificato del server non verificabile", False)
+    if isinstance(exc, ssl.SSLError):
+        return UploadError("errore nella connessione cifrata", False)
+    if isinstance(exc, socket.gaierror):
+        return UploadError("server non trovato", True)
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return UploadError("server non raggiungibile" if phase == "connect"
+                           else "il server non risponde", True)
+    if isinstance(exc, ConnectionRefusedError):
+        return UploadError("server non raggiungibile", True)
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
+                        EOFError)):
+        return UploadError("connessione interrotta", True)
+    if isinstance(exc, PermissionError):
+        return UploadError("accesso negato alla cartella", False)
+    if isinstance(exc, OSError):
+        if exc.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN,
+                         errno.EHOSTDOWN):
+            return UploadError("server non raggiungibile", True)
+        if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+            return UploadError("spazio esaurito sulla destinazione", False)
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            return UploadError("accesso negato alla cartella", False)
+        if exc.errno in (errno.ENOTDIR, errno.EISDIR, errno.ENAMETOOLONG):
+            return UploadError("percorso non valido sulla destinazione", False)
+        return UploadError("errore di rete", True)
+    return UploadError(f"errore imprevisto ({type(exc).__name__})", False)
+
+
+async def _quietly(coro, timeout: float = CLEANUP_TIMEOUT) -> None:
+    try:
+        async with asyncio.timeout(timeout):
+            await coro
+    except Exception as e:        # best effort: the real error is already on its way
+        log.debug("pulizia non riuscita: %s", type(e).__name__)
+
+
+def _dir_parts(dest: Destination, subdir: str) -> list[str]:
+    # the local folder is a Path of its own; remote folders are made of their parts
+    parts = [] if dest.kind == "local" else _path_parts(dest.path) or []
+    parts += [safe_filename(p) for p in _path_parts(subdir or "") or []]
+    return parts
+
+
+async def upload(local: Path, dest: Destination, subdir: str = "",
+                 progress: ProgressCallback | None = None, *, name: str | None = None
+                 ) -> str:
+    """Copy ``local`` to ``dest`` (in ``path``/``subdir``) and return the final path.
+
+    The local file is never touched. ``progress(sent, total)`` is called on the event
+    loop at most ~4 times a second plus once at the end. Raises UploadError; cancelling
+    the task stops the copy and removes the temporary remote file (best effort).
+    """
+    _check(dest)
+    local = Path(local)
+    try:
+        total = local.stat().st_size
+    except OSError:
+        raise UploadError("il file da copiare non è più sul disco locale", False) from None
+    final_name = safe_filename(name or local.name)
+    parts = _dir_parts(dest, subdir)
+    if dest.kind == "local":
+        here = Path(dest.path).joinpath(*parts)
+        try:
+            same = here.resolve() == local.parent.resolve()
+        except OSError:
+            same = False
+        if same and safe_filename(local.name) == final_name:
+            if progress:
+                progress(total, total)
+            return str(local)
+    ops = _ops_for(dest)
+    temp = final_name + TEMP_SUFFIX
+    rep = _Progress(total, progress)
+    written = renamed = False
+    try:
+        try:
+            await ops.open()
+            ops.phase = "folder"
+            await ops.makedirs(parts)
+            ops.phase = "write"
+            written = True
+            await ops.put(local, parts, temp, rep.update)
+            remote_size = await ops.size(parts, temp)
+            if remote_size != total:
+                raise UploadError("la copia sulla destinazione è incompleta", True)
+            ops.phase = "rename"
+            for candidate in _candidates(final_name):
+                if not await ops.exists(parts, candidate):
+                    break
+            else:
+                raise UploadError("troppi file con lo stesso nome sulla destinazione", False)
+            await ops.rename(parts, temp, candidate)
+            renamed = True
+        except (Exception, asyncio.CancelledError) as e:
+            rep.active = False
+            # classified first: the cleanup may reconnect and change the phase
+            err = None if isinstance(e, asyncio.CancelledError) else ops.error(e)
+            if written and not renamed:
+                await _quietly(ops.remove(parts, temp))
+            if err is None:
+                raise
+            log.info("copia su %s non riuscita: %s (%s)", label(dest), err.reason,
+                     type(e).__name__)
+            raise err from None
+    finally:
+        await _quietly(ops.close())
+    rep.finish()
+    return ops.display(parts, candidate)
+
+
+async def test(dest: Destination) -> str:
+    """Connect, create the folder when missing, write and delete a small file.
+
+    Returns "Connessione riuscita"; raises UploadError with the reason. For SFTP the
+    server key may be stored in ``dest.host_key`` (see the module docstring).
+    """
+    _check(dest)
+    ops = _ops_for(dest)
+    parts = _dir_parts(dest, "")
+    probe = f".xdccmule-prova-{secrets.token_hex(4)}"
+    written = False
+    try:
+        try:
+            await ops.open()
+            ops.phase = "folder"
+            await ops.makedirs(parts)
+            ops.phase = "write"
+            written = True
+            await ops.put(b"xdccMule: prova di connessione\n", parts, probe, lambda n: None)
+            await ops.remove(parts, probe)
+            written = False
+        except (Exception, asyncio.CancelledError) as e:
+            err = None if isinstance(e, asyncio.CancelledError) else ops.error(e)
+            if written:
+                await _quietly(ops.remove(parts, probe))
+            if err is None:
+                raise
+            log.info("prova di %s non riuscita: %s (%s)", label(dest), err.reason,
+                     type(e).__name__)
+            raise err from None
+    finally:
+        await _quietly(ops.close())
+    return OK_MESSAGE
+
+
+def _ops_for(dest: Destination) -> _Ops:
+    return {"local": _LocalOps, "ftp": _FtpOps, "sftp": _SftpOps, "smb": _SmbOps}[
+        dest.kind](dest)
+
+
+# --- blocking backends in a thread ----------------------------------------------------
+
+class _ThreadOps(_Ops):
+    """Runs the blocking ``_x`` methods in a thread, one at a time (one connection)."""
+
+    def __init__(self, dest: Destination) -> None:
+        super().__init__(dest)
+        self._stuck = False       # a cancelled copy thread did not stop in time
+
+    async def _run(self, fn, *args):
+        if self._stuck:
+            raise UploadError("connessione interrotta", True)
+        return await asyncio.to_thread(fn, *args)
+
+    async def open(self) -> None:
+        await self._run(self._open)
+
+    async def close(self) -> None:
+        if self._stuck:
+            await asyncio.to_thread(self._abort)
+        else:
+            await self._run(self._close)
+
+    async def makedirs(self, parts):
+        await self._run(self._makedirs, parts)
+
+    async def exists(self, parts, name):
+        return await self._run(self._exists, parts, name)
+
+    async def size(self, parts, name):
+        return await self._run(self._size, parts, name)
+
+    async def rename(self, parts, old, new):
+        await self._run(self._rename, parts, old, new)
+
+    async def remove(self, parts, name):
+        await self._run(self._remove, parts, name)
+
+    async def put(self, src, parts, name, report):
+        loop = asyncio.get_running_loop()
+        cancel = threading.Event()
+        last = [float("-inf")]
+
+        def chunk_done(sent: int) -> None:      # in the thread
+            if cancel.is_set():
+                raise _Cancelled()
+            now = time.monotonic()
+            if now - last[0] >= PROGRESS_INTERVAL:
+                last[0] = now
+                loop.call_soon_threadsafe(report, sent)
+
+        if self._stuck:
+            raise UploadError("connessione interrotta", True)
+        task = asyncio.ensure_future(asyncio.to_thread(self._put, src, parts, name,
+                                                       chunk_done))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancel.set()
+            done, _ = await asyncio.wait({task}, timeout=CLEANUP_TIMEOUT)
+            if not done:
+                self._stuck = True
+                task.add_done_callback(_consume)
+            else:
+                _consume(task)
+            raise
+
+    def _abort(self) -> None:
+        """Close the connection from outside the (stuck) copy thread."""
+
+    # the blocking side, implemented by each backend
+    def _open(self) -> None: ...
+    def _close(self) -> None: ...
+    def _makedirs(self, parts: list[str]) -> None: ...
+    def _exists(self, parts: list[str], name: str) -> bool: ...
+    def _put(self, src, parts, name, chunk_done: Callable[[int], None]) -> None: ...
+    def _size(self, parts: list[str], name: str) -> int: ...
+    def _rename(self, parts: list[str], old: str, new: str) -> None: ...
+    def _remove(self, parts: list[str], name: str) -> None: ...
+
+
+def _consume(task: asyncio.Future) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+def _source(src: Path | bytes):
+    return io.BytesIO(src) if isinstance(src, bytes) else open(src, "rb")
+
+
+def _copy_chunks(fin, write: Callable[[bytes], Any], chunk_done) -> None:
+    sent = 0
+    while True:
+        block = fin.read(CHUNK)
+        if not block:
+            break
+        write(block)
+        sent += len(block)
+        chunk_done(sent)
+
+
+class _LocalOps(_ThreadOps):
+    def _dir(self, parts):
+        return Path(self.dest.path).joinpath(*parts)
+
+    def _makedirs(self, parts):
+        self._dir(parts).mkdir(parents=True, exist_ok=True)
+
+    def _exists(self, parts, name):
+        return os.path.lexists(self._dir(parts) / name)
+
+    def _put(self, src, parts, name, chunk_done):
+        with _source(src) as fin, open(self._dir(parts) / name, "wb") as fout:
+            _copy_chunks(fin, fout.write, chunk_done)
+
+    def _size(self, parts, name):
+        return (self._dir(parts) / name).stat().st_size
+
+    def _rename(self, parts, old, new):
+        os.rename(self._dir(parts) / old, self._dir(parts) / new)
+
+    def _remove(self, parts, name):
+        (self._dir(parts) / name).unlink(missing_ok=True)
+
+    def display(self, parts, name):
+        return str(self._dir(parts) / name)
+
+
+def _ftps_context() -> ssl.SSLContext:
+    """Normal certificate checks (a separate function so tests can trust their CA)."""
+    return ssl.create_default_context()
+
+
+class _FtpOps(_ThreadOps):
+    def __init__(self, dest: Destination) -> None:
+        super().__init__(dest)
+        self.ftp: ftplib.FTP | None = None
+        self.home = ""
+        self._dirty = False       # a transfer broke: the control channel is out of step
+
+    def _connect(self, timeout: float) -> ftplib.FTP:
+        d = self.dest
+        self.phase = "connect"
+        ftp = ftplib.FTP_TLS(context=_ftps_context(), timeout=timeout) if d.ftps \
+            else ftplib.FTP(timeout=timeout)
+        try:
+            ftp.connect(d.host.strip(), port_of(d), timeout=timeout)
+            if d.ftps:
+                self.phase = "tls"
+                ftp.auth()
+            self.phase = "login"
+            ftp.login(d.user or "anonymous", d.password or ("" if d.user else "anonymous@"))
+            if d.ftps:
+                ftp.prot_p()
+            ftp.set_pasv(True)
+            ftp.voidcmd("TYPE I")
+            self.home = ftp.pwd()
+        except BaseException:
+            ftp.close()
+            raise
+        return ftp
+
+    def _open(self):
+        self.ftp = self._connect(TIMEOUT)
+
+    def _close(self):
+        ftp, self.ftp = self.ftp, None
+        if ftp is None:
+            return
+        try:
+            if not self._dirty:
+                ftp.quit()
+        except Exception:
+            pass
+        finally:
+            ftp.close()
+
+    def _abort(self):
+        ftp = self.ftp
+        if ftp is not None and ftp.sock is not None:
+            try:
+                ftp.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _path(self, parts, name=None):
+        absolute = self.dest.path.strip().startswith(("/", "\\"))
+        items = [*parts, name] if name is not None else list(parts)
+        return ("/" if absolute else "") + "/".join(items)
+
+    def _is_dir(self, path):
+        try:
+            self.ftp.cwd(path)
+        except ftplib.error_perm:
+            return False
+        self.ftp.cwd(self.home)
+        return True
+
+    def _makedirs(self, parts):
+        for i in range(1, len(parts) + 1):
+            path = self._path(parts[:i])
+            try:
+                self.ftp.mkd(path)
+            except ftplib.error_perm:
+                if not self._is_dir(path):
+                    raise
+
+    def _exists(self, parts, name):
+        try:
+            self.ftp.size(self._path(parts, name))
+            return True
+        except ftplib.error_perm as e:
+            if str(e)[:3] not in ("500", "501", "502", "504"):
+                return False
+        try:                        # no SIZE command: look at the folder listing
+            names = self.ftp.nlst(self._path(parts) or ".")
+        except ftplib.error_perm:
+            return False
+        return name in {n.replace("\\", "/").rsplit("/", 1)[-1] for n in names}
+
+    def _put(self, src, parts, name, chunk_done):
+        sent = 0
+
+        def callback(block: bytes) -> None:
+            nonlocal sent
+            sent += len(block)
+            chunk_done(sent)
+
+        self._dirty = True
+        with _source(src) as fin:
+            self.ftp.storbinary(f"STOR {self._path(parts, name)}", fin, CHUNK, callback)
+        self._dirty = False
+
+    def _size(self, parts, name):
+        return self.ftp.size(self._path(parts, name))
+
+    def _rename(self, parts, old, new):
+        self.ftp.rename(self._path(parts, old), self._path(parts, new))
+
+    def _remove(self, parts, name):
+        if self._dirty:             # the transfer broke: a fresh connection to clean up
+            self._close()
+            self._dirty = False
+            phase = self.phase
+            self.ftp = self._connect(CLEANUP_TIMEOUT)
+            self.phase = phase
+        self.ftp.delete(self._path(parts, name))
+
+    def display(self, parts, name):
+        return self._path(parts, name)
+
+    def error(self, exc):
+        if isinstance(exc, ftplib.error_perm):
+            code = str(exc)[:3]
+            if code == "530" or self.phase == "login":
+                return UploadError("credenziali non valide", False)
+            if self.phase == "tls":
+                return UploadError("il server non supporta FTPS", False)
+            if code == "552":
+                return UploadError("spazio esaurito sulla destinazione", False)
+            return UploadError("accesso negato alla cartella", False)
+        if isinstance(exc, ftplib.error_temp):
+            code = str(exc)[:3]
+            if code == "452":
+                return UploadError("spazio esaurito sulla destinazione", False)
+            if code in ("421", "425", "426"):
+                return UploadError("connessione interrotta", True)
+            return UploadError("il server è occupato, riprovo più tardi", True)
+        if isinstance(exc, (ftplib.error_reply, ftplib.error_proto)):
+            return UploadError("risposta inattesa dal server", True)
+        return _common_error(exc, self.phase)
+
+
+def _smbclient():
+    try:
+        import smbclient
+    except ImportError:
+        raise UploadError("SMB non disponibile: manca il componente smbprotocol",
+                          False) from None
+    return smbclient
+
+
+class _SmbOps(_ThreadOps):
+    def __init__(self, dest: Destination) -> None:
+        super().__init__(dest)
+        self.cache: dict = {}
+        self.smb = None
+
+    def _kw(self) -> dict:
+        d = self.dest
+        user = f"{d.domain.strip()}\\{d.user.strip()}" if d.domain.strip() else d.user.strip()
+        return {"username": user, "password": d.password, "port": port_of(d),
+                "connection_cache": self.cache}
+
+    def _path(self, parts, name=None):
+        items = [*parts, name] if name is not None else list(parts)
+        return "\\".join([f"\\\\{self.dest.host.strip()}", self.dest.share.strip(), *items])
+
+    def _open(self):
+        self.smb = _smbclient()
+        self.smb.register_session(self.dest.host.strip(), connection_timeout=TIMEOUT,
+                                  **self._kw())
+        self.phase = "folder"
+        self.smb.stat(self._path([]), **self._kw())     # the share is there and readable
+
+    def _close(self):
+        if self.smb is not None:
+            self.smb.reset_connection_cache(fail_on_error=False, connection_cache=self.cache)
+
+    _abort = _close
+
+    def _makedirs(self, parts):
+        if parts:
+            self.smb.makedirs(self._path(parts), exist_ok=True, **self._kw())
+
+    def _exists(self, parts, name):
+        try:
+            self.smb.stat(self._path(parts, name), **self._kw())
+        except OSError as e:
+            if e.errno == errno.ENOENT:
+                return False
+            raise
+        return True
+
+    def _put(self, src, parts, name, chunk_done):
+        with _source(src) as fin, self.smb.open_file(self._path(parts, name), mode="wb",
+                                                     **self._kw()) as fout:
+            _copy_chunks(fin, fout.write, chunk_done)
+
+    def _size(self, parts, name):
+        return self.smb.stat(self._path(parts, name), **self._kw()).st_size
+
+    def _rename(self, parts, old, new):
+        self.smb.rename(self._path(parts, old), self._path(parts, new), **self._kw())
+
+    def _remove(self, parts, name):
+        self.smb.remove(self._path(parts, name), **self._kw())
+
+    def display(self, parts, name):
+        return self._path(parts, name)
+
+    def error(self, exc):
+        try:
+            from smbprotocol import exceptions as smbx
+            from smbprotocol.header import NtStatus
+        except ImportError:                       # pragma: no cover
+            return _common_error(exc, self.phase)
+        status = getattr(exc, "ntstatus", None)
+        if status is None and isinstance(exc, smbx.SMBResponseException):
+            try:
+                status = exc.status
+            except Exception:
+                status = None
+
+        def codes(*names: str) -> set:
+            return {getattr(NtStatus, n) for n in names if hasattr(NtStatus, n)}
+
+        if isinstance(exc, smbx.SMBAuthenticationError) or status in codes(
+                "STATUS_LOGON_FAILURE", "STATUS_PASSWORD_EXPIRED", "STATUS_WRONG_PASSWORD",
+                "STATUS_ACCOUNT_DISABLED", "STATUS_ACCOUNT_LOCKED_OUT") or \
+                type(exc).__module__.startswith("spnego"):
+            return UploadError("credenziali non valide", False)
+        if status in codes("STATUS_BAD_NETWORK_NAME"):
+            return UploadError("condivisione SMB non trovata", False)
+        if status in codes("STATUS_ACCESS_DENIED", "STATUS_PRIVILEGE_NOT_HELD",
+                           "STATUS_MEDIA_WRITE_PROTECTED"):
+            return UploadError("accesso negato alla cartella", False)
+        if status in codes("STATUS_DISK_FULL"):
+            return UploadError("spazio esaurito sulla destinazione", False)
+        if status in codes("STATUS_OBJECT_PATH_NOT_FOUND", "STATUS_OBJECT_NAME_INVALID",
+                           "STATUS_NOT_A_DIRECTORY"):
+            return UploadError("percorso non valido sulla destinazione", False)
+        if isinstance(exc, smbx.SMBConnectionClosed):
+            return UploadError("connessione interrotta", True)
+        if isinstance(exc, ValueError) and "Failed to connect" in str(exc):
+            return UploadError("server non raggiungibile", True)
+        if isinstance(exc, smbx.SMBOSError) and exc.errno == 0:
+            return UploadError("operazione rifiutata dal server", False)
+        if isinstance(exc, smbx.SMBException) and not isinstance(exc, OSError):
+            return UploadError("errore del server SMB", True)
+        return _common_error(exc, self.phase)
+
+
+# --- SFTP (asyncssh, native asyncio) --------------------------------------------------
+
+def _asyncssh():
+    try:
+        import asyncssh
+    except ImportError:
+        raise UploadError("SFTP non disponibile: manca il componente asyncssh",
+                          False) from None
+    return asyncssh
+
+
+class _SftpOps(_Ops):
+    def __init__(self, dest: Destination) -> None:
+        super().__init__(dest)
+        self.conn = None
+        self.sftp = None
+        self.seen_key = ""
+        self.key_mismatch = False
+
+    async def open(self):
+        asyncssh = _asyncssh()
+        d = self.dest
+        self.phase = "login"
+        keys = [asyncssh.import_private_key(d.key.strip(), d.passphrase or None)] \
+            if d.key.strip() else None
+        ops = self
+
+        class _Client(asyncssh.SSHClient):
+            def validate_host_public_key(self, host, addr, port, key):
+                ops.seen_key = key.get_fingerprint("sha256")
+                if d.host_key and ops.seen_key != d.host_key:
+                    ops.key_mismatch = True
+                    return False
+                return True
+
+        self.phase = "connect"
+        async with asyncio.timeout(TIMEOUT):
+            self.conn, _ = await asyncssh.create_connection(
+                _Client, d.host.strip(), port_of(d), username=d.user.strip(),
+                password=d.password or None, client_keys=keys, known_hosts=([], [], []),
+                server_host_key_algs="default", config=None, agent_path=None,
+                connect_timeout=TIMEOUT, login_timeout=TIMEOUT, keepalive_interval=15)
+            self.sftp = await self.conn.start_sftp_client()
+        if not d.host_key and self.seen_key:
+            d.host_key = self.seen_key
+            log.info("SFTP %s: impronta del server memorizzata (%s)", label(d), d.host_key)
+
+    async def close(self):
+        if self.sftp is not None:
+            self.sftp.exit()
+        if self.conn is not None:
+            self.conn.close()
+            await self.conn.wait_closed()
+
+    def _path(self, parts, name=None):
+        absolute = self.dest.path.strip().startswith(("/", "\\"))
+        items = [*parts, name] if name is not None else list(parts)
+        return ("/" if absolute else "") + "/".join(items) or "."
+
+    async def makedirs(self, parts):
+        if parts:
+            async with asyncio.timeout(TIMEOUT):
+                await self.sftp.makedirs(self._path(parts), exist_ok=True)
+
+    async def exists(self, parts, name):
+        async with asyncio.timeout(TIMEOUT):
+            return await self.sftp.exists(self._path(parts, name))
+
+    async def put(self, src, parts, name, report):
+        async with asyncio.timeout(TIMEOUT):
+            remote = await self.sftp.open(self._path(parts, name), "wb")
+        try:
+            with _source(src) as fin:
+                sent = 0
+                while True:
+                    block = fin.read(CHUNK)
+                    if not block:
+                        break
+                    async with asyncio.timeout(TIMEOUT):
+                        await remote.write(block, sent)
+                    sent += len(block)
+                    report(sent)
+        finally:
+            await _quietly(remote.close())
+
+    async def size(self, parts, name):
+        async with asyncio.timeout(TIMEOUT):
+            return (await self.sftp.stat(self._path(parts, name))).size
+
+    async def rename(self, parts, old, new):
+        async with asyncio.timeout(TIMEOUT):
+            await self.sftp.rename(self._path(parts, old), self._path(parts, new))
+
+    async def remove(self, parts, name):
+        async with asyncio.timeout(TIMEOUT):
+            await self.sftp.remove(self._path(parts, name))
+
+    def display(self, parts, name):
+        return self._path(parts, name)
+
+    def error(self, exc):
+        import asyncssh
+        if self.key_mismatch or isinstance(exc, asyncssh.HostKeyNotVerifiable):
+            return UploadError("l'impronta del server è cambiata", False)
+        if isinstance(exc, asyncssh.PermissionDenied):
+            return UploadError("credenziali non valide", False)
+        if isinstance(exc, (asyncssh.KeyEncryptionError, asyncssh.KeyImportError)):
+            return UploadError(_key_message(exc), False)
+        if isinstance(exc, (asyncssh.SFTPPermissionDenied, asyncssh.SFTPWriteProtect)):
+            return UploadError("accesso negato alla cartella", False)
+        if isinstance(exc, (asyncssh.SFTPNoSpaceOnFilesystem, asyncssh.SFTPQuotaExceeded)):
+            return UploadError("spazio esaurito sulla destinazione", False)
+        if isinstance(exc, (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath,
+                            asyncssh.SFTPNotADirectory, asyncssh.SFTPFileIsADirectory,
+                            asyncssh.SFTPInvalidFilename)):
+            return UploadError("percorso non valido sulla destinazione", False)
+        if isinstance(exc, (asyncssh.ConnectionLost, asyncssh.SFTPConnectionLost,
+                            asyncssh.SFTPNoConnection, asyncssh.SFTPEOFError)):
+            return UploadError("connessione interrotta", True)
+        if isinstance(exc, asyncssh.SFTPFailure):
+            return UploadError("operazione rifiutata dal server", False)
+        if isinstance(exc, asyncssh.DisconnectError):
+            return UploadError("connessione interrotta", True)
+        return _common_error(exc, self.phase)
