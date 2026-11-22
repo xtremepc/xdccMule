@@ -10,6 +10,7 @@ import errno
 import hmac
 import json
 import logging
+import re
 import signal
 import socket
 import sys
@@ -54,6 +55,8 @@ MSG_TOO_MANY = "Troppi tentativi sbagliati: riprova fra un minuto."
 MSG_VERIFYING = "Verifica delle liste in corso: riprova al termine."
 MSG_HOST = "Richiesta rifiutata: indirizzo non riconosciuto."
 MSG_TOO_BIG = "File o richiesta troppo grande (max 8 MB)."
+MSG_SHUTDOWN = "Servizio in arresto"
+_ASCII_CODE = re.compile(r"[0-9]{6}", re.ASCII)
 MSG_SETUP_CODE = "Codice di configurazione errato: lo trovi nel registro del servizio."
 QUERY_MAX = 200
 
@@ -181,6 +184,7 @@ class WebState:
                 log.warning("impossibile proteggere %s: %s", path.name, e)
         s = engine.settings
         # first start: whoever reaches the page first must also read the service log
+        self.shutting_down = False
         self.setup_code: str | None = (
             new_setup_code() if s.web_require_password and not s.web_password_hash else None)
         self.hub = Hub()
@@ -383,6 +387,8 @@ def _needs_session(path: str) -> bool:
 async def guard(request: web.Request, handler):
     st = _st(request)
     path = request.path
+    if st.shutting_down:                       # keep-alive connections still open after site.stop()
+        return _error(503, MSG_SHUTDOWN)
     if not host_allowed(request.host, st.allowed_hosts):
         log.warning("richiesta per un indirizzo sconosciuto rifiutata: Host %s", request.host)
         return _error(403, MSG_HOST)
@@ -470,7 +476,9 @@ async def auth_setup(request: web.Request) -> web.Response:
 
     async def check() -> bool:
         return (isinstance(code, str) and st.setup_code is not None
-                and hmac.compare_digest(code.strip(), st.setup_code))
+                and _ASCII_CODE.fullmatch(code.strip()) is not None
+                and hmac.compare_digest(code.strip().encode("ascii"),
+                                        st.setup_code.encode("ascii")))
     if not await st.attempt(request.remote or "?", check):
         return _error(403, MSG_SETUP_CODE)
     problem = password_problem(password)
@@ -981,6 +989,7 @@ async def serve(engine: Engine, host: str, port: int, *, static_dir: Path = STAT
         for sig in installed:
             loop.remove_signal_handler(sig)
         try:
+            app[STATE].shutting_down = True
             await site.stop()                 # no new requests while the engine stops
             await engine.stop()
         finally:

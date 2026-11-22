@@ -370,3 +370,28 @@ async def test_old_world_readable_files_are_tightened(web, tmp_path):
     await web(require=False, engine=e)
     for p in (e.settings_path, e.archive.path):
         assert stat.S_IMODE(p.stat().st_mode) == 0o600
+
+
+def test_global_cap_counts_requests_in_flight():
+    lim = LoginLimiter(global_failures=3)
+    assert all(lim.begin(f"10.0.0.{i}") for i in range(3))
+    assert not lim.begin("10.0.0.9")                       # three checks already running
+    lim.end("10.0.0.0", ok=True)
+    assert lim.begin("10.0.0.9")
+
+
+async def test_setup_code_with_non_ascii_is_refused_not_500(web):
+    c = await web(require=True, password=None)
+    for bad in ("12345é", "١٢٣٤٥٦", "12345", "1234567", "12 456"):
+        r = await c.post("/api/auth/setup", json={"password": "segreta1", "code": bad})
+        assert r.status == 403 and "Codice" in (await r.json())["error"], bad
+    assert c.engine.settings.web_password_hash == ""
+
+
+async def test_requests_are_refused_once_shutting_down(web):
+    from xdccmule.web.server import STATE
+    c = await web(require=False)
+    assert (await c.get("/api/state")).status == 200
+    c.app[STATE].shutting_down = True
+    r = await c.get("/api/state")
+    assert r.status == 503 and "arresto" in (await r.json())["error"]

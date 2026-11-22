@@ -168,7 +168,7 @@ class LoginLimiter:
 
     def blocked(self, ip: str) -> bool:
         recent = len(self._recent(ip)) + self._in_flight.get(ip, 0)
-        return recent >= self._max or len(self._all) >= self._global_max
+        return recent >= self._max or len(self._all) + sum(self._in_flight.values()) >= self._global_max
 
     def begin(self, ip: str) -> bool:
         """Reserve an attempt; False (answer 429) when the limit is reached."""
