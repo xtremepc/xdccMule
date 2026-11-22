@@ -180,8 +180,10 @@ class SearchTab:
         self.packs: list[dict] = []
 
     def to_dict(self) -> dict:
+        """The header only: the packs (megabytes with many searches) come from
+        ``GET /api/search/{sid}``, so the first message stays light on a phone."""
         return {"sid": self.sid, "query": self.query, "lists": self.lists, "state": self.state,
-                "ok": self.ok, "err": self.err, "packs": self.packs}
+                "ok": self.ok, "err": self.err, "count": len(self.packs)}
 
 
 class WebState:
@@ -314,8 +316,9 @@ class WebState:
             if tab is None:                     # closed tab: dropped
                 return
             packs = [ser.pack_to_dict(p) for p in data["packs"]]
+            start = len(tab.packs)          # where they go: the page skips what it already has
             tab.packs.extend(packs)
-            msg = {"sid": tab.sid, "packs": packs}
+            msg = {"sid": tab.sid, "packs": packs, "from": start}
         elif name == "list_outcome":
             sid, outcome = data["sid"], data["outcome"]
             tab = self.tabs.get(sid)
@@ -593,6 +596,21 @@ async def search_start(request: web.Request) -> web.Response:
     return web.json_response({"sid": sid, "tab": tab.to_dict()})
 
 
+def _tab_of(request: web.Request) -> SearchTab:
+    try:
+        tab = _st(request).tabs.get(int(request.match_info["sid"]))
+    except ValueError:
+        tab = None
+    if tab is None:
+        raise ApiError(404, "Ricerca non trovata.")
+    return tab
+
+
+async def search_packs(request: web.Request) -> web.Response:
+    tab = _tab_of(request)
+    return web.json_response({"sid": tab.sid, "packs": tab.packs}, dumps=_dumps)
+
+
 def _stop_running(st: WebState) -> int | None:
     sid, st.running_sid = st.running_sid, None
     st.engine.cancel_search()
@@ -610,12 +628,7 @@ async def search_cancel(request: web.Request) -> web.Response:
 
 async def search_close(request: web.Request) -> web.Response:
     st = _st(request)
-    try:
-        sid = int(request.match_info["sid"])
-    except ValueError:
-        raise ApiError(404, "Ricerca non trovata.") from None
-    if sid not in st.tabs:
-        raise ApiError(404, "Ricerca non trovata.")
+    sid = _tab_of(request).sid
     if sid == st.running_sid:
         _stop_running(st)
     del st.tabs[sid]
@@ -1148,6 +1161,7 @@ def create_app(engine: Engine, *, static_dir: Path = STATIC_DIR, icons_dir: Path
     r.add_get("/api/log", get_log)
     r.add_post("/api/search", search_start)
     r.add_post("/api/search/cancel", search_cancel)
+    r.add_get("/api/search/{sid}", search_packs)
     r.add_post("/api/search/{sid}/close", search_close)
     r.add_post("/api/downloads", download_add)
     r.add_post("/api/downloads/{id}/{action:stop|resume|remove}", download_action)

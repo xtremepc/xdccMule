@@ -137,7 +137,8 @@ async def test_search_tabs_and_events(web):
     st = await (await c.get("/api/state")).json()
     [tab] = st["tabs"]
     assert (tab["sid"], tab["state"], tab["ok"], tab["err"], tab["lists"]) == (sid, "finished", 1, 1, 2)
-    assert len(tab["packs"]) == 1
+    assert tab["count"] == 1 and "packs" not in tab
+    assert len((await (await c.get(f"/api/search/{sid}")).json())["packs"]) == 1
     assert st["status"]["lists_ok"] == 1 and st["status"]["lists_total"] == 2
     assert c.engine.settings.history[0] == "film"
     # a new search stops the running one, cancel stops it too

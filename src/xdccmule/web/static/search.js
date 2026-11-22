@@ -1,7 +1,13 @@
 // Cerca page: one tab per search, filters, Fonti column and a windowed results list
 // (only the rows on screen exist in the page, so 40 000 results stay smooth on a phone).
+//
+// The hello message carries only the tab headers: the packs of a tab are asked for with
+// GET /api/search/{sid} when the tab is shown (and again after a reconnect). Every live
+// packs_found says where its packs start ("from"), so joining is simple: while the request
+// is out the live packs wait in a queue; the answer replaces the tab's packs, then the queue
+// and the next live packs add only what lies past the end (no doubles); a gap asks again.
 import { $, h, clear, setText, icon, kindIcon, normName, destSummary, destBadge } from "./dom.js";
-import { post } from "./api.js";
+import { get, post } from "./api.js";
 
 export const EVENTS = new Set(["search_started", "search_stopped", "search_finished",
   "search_closed", "packs_found", "list_outcome"]);
@@ -14,6 +20,8 @@ const EMPTY_INITIAL = "Scrivi un titolo e premi Invio";
 const EMPTY_SEARCHING = "Ricerca in corso…";
 const EMPTY_FILTERS = "Nessun risultato con questi filtri";
 const EMPTY_STOPPED = "Ricerca interrotta";
+const EMPTY_LOADING = "Caricamento dei risultati…";
+const EMPTY_FAILED = "Risultati non caricati: tocca la scheda per riprovare";
 const RESTRICTED_TIP = "Canale riservato: il bot potrebbe rifiutare la richiesta";
 const LOCK = "\u{1F512} ";
 const TITLE_MAX = 24;
@@ -28,6 +36,7 @@ let runningSid = null;
 let wantNew = false;               // this browser started the next search: show its tab
 let sort = null;                   // {col, dir} shared by every tab, like the app
 let selected = null;               // selected pack (object of the current tab)
+let loadSeq = 0;                   // tells a stale answer from the one still awaited
 
 function tabTitle(q) {
   return q.length <= TITLE_MAX ? q : q.slice(0, TITLE_MAX - 1).trimEnd() + "…";
@@ -38,22 +47,44 @@ function sourcesTip(bots, groups) {
 }
 
 class Tab {
-  constructor(t) {
+  constructor(t, loaded = false) {
     this.sid = t.sid;
+    this.header(t);
+    this.loaded = loaded;          // packs as the server has them (then kept live)
+    this.loading = 0;              // loadSeq of the request still out, 0 if none
+    this.failed = false;           // the last request failed: no retry until asked
+    this.pending = [];             // live packs_found received while loading
+    this.filter = { network: "", category: "", text: "" };
+    this.reset(t.packs || []);
+  }
+
+  header(t) {
     this.query = t.query;
     this.lists = t.lists;
     this.state = t.state;
     this.ok = t.ok;
     this.err = t.err;
+    this.count = t.count ?? (t.packs ? t.packs.length : 0);
+  }
+
+  reset(packs) {
     this.packs = [];
     this.keys = new Map();         // same file (name, size text) -> {bots, groups}
     this.networks = new Set();
     this.categories = new Set();
-    this.filter = { network: "", category: "", text: "" };
     this.view = this.packs;
     this.viewStale = false;
     this.filtersChanged = true;
-    this.add(t.packs || []);
+    this.add(packs);
+  }
+
+  /** Live packs starting at index ``from``: adds what is new; false on a gap. */
+  join(from, packs) {
+    const have = this.packs.length;
+    const start = from ?? have;
+    if (start > have) return false;
+    if (start + packs.length > have) this.add(start < have ? packs.slice(have - start) : packs);
+    return true;
   }
 
   add(packs) {
@@ -134,6 +165,7 @@ function render() {
   if (dirty.button) renderButton();
   if (dirty.tabs) renderTabs();
   const tab = current();
+  if (tab && !tab.loaded && !tab.loading && !tab.failed) loadTab(tab);
   if (dirty.filters || (tab && tab.filtersChanged)) renderFilters();
   if (dirty.view && tab && tab.viewStale) {
     // while results stream in, a filtered/sorted view is rebuilt at most 4 times a second
@@ -219,6 +251,8 @@ function renderCount() {
   if (!tab) text = EMPTY_INITIAL;
   else if (tab.view.length) text = "";
   else if (tab.packs.length) text = EMPTY_FILTERS;
+  else if (!tab.loaded && tab.failed) text = EMPTY_FAILED;
+  else if (!tab.loaded && tab.count) text = EMPTY_LOADING;
   else if (tab.state === "searching") text = EMPTY_SEARCHING;
   else if (tab.state === "stopped") text = EMPTY_STOPPED;
   else if (tab.state === "finished") text = `Nessun risultato per «${tab.query}». Prova con meno parole o parole diverse.`;
@@ -353,8 +387,55 @@ function applyColumns() {
 }
 
 // ---------------------------------------------------------------------- actions
+async function loadTab(tab) {
+  const token = ++loadSeq;
+  tab.loading = token;
+  tab.failed = false;
+  tab.pending = [];
+  let r;
+  try {
+    r = await get(`/api/search/${tab.sid}`);
+  } catch (e) {
+    if (tab.loading !== token) return;
+    tab.loading = 0;
+    tab.pending = [];
+    if (e.status === 404) removeTab(tab.sid);
+    else {
+      tab.failed = true;
+      if (e.status !== 401) ctx.toast(e.message, "error");
+      if (tab.sid === currentSid) schedule("count");
+    }
+    return;
+  }
+  if (tab.loading !== token || tabs.get(tab.sid) !== tab) return;   // a newer request won
+  tab.loading = 0;
+  tab.reset(r.packs || []);
+  tab.loaded = true;
+  const queued = tab.pending;
+  tab.pending = [];
+  for (const m of queued) {
+    if (!tab.join(m.from, m.packs)) {
+      tab.loaded = false;            // a gap: ask again
+      break;
+    }
+  }
+  tab.count = Math.max(tab.count, tab.packs.length);
+  if (tab.sid === currentSid) {
+    // same selection and scroll as before: only the objects behind the rows changed
+    if (selected) selected = tab.packs.find((p) => p.key === selected.key) || null;
+    schedule("filters", "view", "rows", "count");
+  }
+}
+
 function selectTab(sid) {
-  if (currentSid === sid) return;
+  if (currentSid === sid) {
+    const tab = current();
+    if (tab && tab.failed) {           // touching the tab again retries the loading
+      tab.failed = false;
+      schedule("rows", "count");
+    }
+    return;
+  }
   currentSid = sid;
   selected = null;
   const tab = current();
@@ -483,11 +564,18 @@ function moveSelection(delta) {
 
 // ---------------------------------------------------------------------- server events
 export function onHello(msg) {
-  const old = new Map([...tabs].map(([sid, t]) => [sid, t.filter]));
+  // a tab already here keeps its packs, filters and scroll until the new ones arrive
+  const old = new Map(tabs);
   tabs.clear();
   for (const t of msg.tabs || []) {
-    const tab = new Tab(t);
-    if (old.has(t.sid)) tab.filter = old.get(t.sid);
+    let tab = old.get(t.sid);
+    if (tab) tab.header(t);
+    else tab = new Tab(t);
+    tab.loaded = false;
+    tab.loading = 0;
+    tab.failed = false;
+    tab.pending = [];
+    tab.viewStale = true;
     tabs.set(t.sid, tab);
   }
   runningSid = msg.running ?? null;
@@ -517,7 +605,8 @@ export function onEvent(msg) {
     case "search_started": {
       const prev = msg.stopped !== null && msg.stopped !== undefined ? tabs.get(msg.stopped) : null;
       if (prev && prev.state === "searching") prev.state = "stopped";
-      if (!tabs.has(msg.tab.sid)) tabs.set(msg.tab.sid, new Tab(msg.tab));
+      // a brand-new tab has no packs yet: the live ones are all of them
+      if (!tabs.has(msg.tab.sid)) tabs.set(msg.tab.sid, new Tab(msg.tab, !msg.tab.count));
       runningSid = msg.tab.sid;
       if (wantNew || currentSid === null) {
         wantNew = false;
@@ -528,7 +617,13 @@ export function onEvent(msg) {
     }
     case "packs_found":
       if (!tab) return;
-      tab.add(msg.packs);
+      tab.count = Math.max(tab.count, (msg.from ?? tab.count) + msg.packs.length);
+      if (tab.loading) {
+        tab.pending.push(msg);         // joined when the answer arrives
+        return;
+      }
+      if (!tab.loaded) return;         // asked for when the tab is shown
+      if (!tab.join(msg.from, msg.packs)) tab.loaded = false;   // a gap: ask again
       if (tab.sid === currentSid) schedule("view", "rows", "count", "filters");
       break;
     case "list_outcome":

@@ -290,3 +290,12 @@ def test_no_password_warning_mentions_the_connection_test():
     for name in ("index.html", "pages.js"):
         assert "usare «Prova connessione»" in text(STATIC / name), name
     assert 'saved.kind === "ftp" && saved.ftps && !f.ftps.checked' in text(STATIC / "pages.js")
+
+
+def test_search_page_fetches_the_packs_of_each_tab():
+    """hello carries only the tab headers: search.js asks for the packs of the tab it
+    shows (also after a reconnect) and joins the live ones by their ``from``."""
+    js = text(STATIC / "search.js")
+    assert re.search(r"\bget\(`/api/search/\$\{[^}]+\}`\)", js)
+    assert "msg.from" in js
+    assert "Caricamento dei risultati…" in js
