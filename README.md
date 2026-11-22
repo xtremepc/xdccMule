@@ -27,6 +27,11 @@ Aspetto più vicino a eMule:
   ricaricare; doppio click su un titolo = ricerca in una nuova scheda.
 - **Cerca**: campo grande con cronologia, filtri, tabella dei risultati; doppio click = scarica,
   "Scarica" per i selezionati.
+  La colonna "Fonti" dice quanti bot offrono lo stesso file (stesso nome e stessa dimensione) tra
+  i risultati della scheda e in quanti gruppi diversi, per esempio "3 (2 gruppi)". I file offerti
+  da almeno due gruppi sono in grassetto e hanno un'icona accanto al numero: i bot dello stesso
+  gruppo si dividono la banda, quindi da più gruppi il download da più fonti è più veloce. La
+  colonna si ordina e si nasconde come le altre.
 - **Download**: coda con barra a pezzi e colonna "Fonti"; il pannello in basso mostra le fonti del
   download selezionato (stesso contenuto di "Dettagli fonti…" nel menu della riga).
 - **Archivio**: pulsante in barra, apre la finestra con reti e canali.
@@ -128,7 +133,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' && .venv/bin/python -
 bash packaging/build_mac.sh
 ```
 
-Produce `dist/xdccMule.app` e `dist/xdccMule-1.3.1-arm64.dmg` (con dentro l'app, il collegamento
+Produce `dist/xdccMule.app` e `dist/xdccMule-1.3.2-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
 `.venv/bin/python packaging/make_icons.py`.
 
@@ -150,9 +155,9 @@ del tuo Paese.
 
 ## Prove eseguite
 
-Data: 22/11/2026, macOS Apple Silicon, versione 1.3.1 (icone colorate; il resto come la 1.3.0).
+Data: 22/11/2026, macOS Apple Silicon, versione 1.3.2 (icone colorate; il resto come la 1.3.0).
 
-- Suite di test automatici: 464 test, tutti verdi (`pytest -q -W error`), eseguita tre volte di
+- Suite di test automatici: 474 test, tutti verdi (`pytest -q -W error`), eseguita tre volte di
   fila con esito sempre verde.
 - Novità: l'elenco è stato letto da una risposta reale di xdccmule.org del 22/11/2026 (salvata in
   `tests/data/news_full.txt`) e il lettore è provato su quel testo; le quattro pagine sono state
@@ -161,7 +166,7 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.3.1 (icone colorate; il resto 
   XDCC finti in locale: divisione in pezzi, controllo delle sovrapposizioni, fonti con contenuti
   diversi, ripresa dopo il riavvio, unione). **Non è stato provato con bot reali**: va verificato
   a mano (vedi sotto).
-- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.3.1-arm64.dmg`.
+- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.3.2-arm64.dmg`.
 - Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
   traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
   stata avviata, per non toccare la coda reale dell'utente; l'avvio e la chiusura dei sorgenti sono

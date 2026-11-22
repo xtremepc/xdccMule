@@ -18,21 +18,21 @@ def pack(size="700M", net="Rete", cat="Film", name="a.mkv", num=1, restricted=Fa
 
 def test_model_columns_and_sort(qtbot):
     m = ResultsModel(); m.append([pack(size="700M"), pack(size="2.3G")])
-    assert [m.headerData(i, Qt.Horizontal) for i in range(7)] == [
-        "File", "Dimensione", "Bot", "Pacchetto", "Canale", "Rete", "Categoria"]
+    assert [m.headerData(i, Qt.Horizontal) for i in range(8)] == [
+        "File", "Dimensione", "Fonti", "Bot", "Pacchetto", "Canale", "Rete", "Categoria"]
     f = ResultsFilter(); f.setSourceModel(m); f.sort(1, Qt.DescendingOrder)
     assert f.index(0, 1).data() == "2,3 GB"
 
 
 def test_numeric_sort_on_pack_number(qtbot):
     m = ResultsModel(); m.append([pack(num=9), pack(num=100)])
-    f = ResultsFilter(); f.setSourceModel(m); f.sort(3, Qt.DescendingOrder)
-    assert f.index(0, 3).data() == "100"
+    f = ResultsFilter(); f.setSourceModel(m); f.sort(4, Qt.DescendingOrder)
+    assert f.index(0, 4).data() == "100"
 
 
 def test_restricted_tooltip_and_lock(qtbot):
     m = ResultsModel(); m.append([pack(restricted=True)])
-    idx = m.index(0, 4)
+    idx = m.index(0, 5)
     assert "riservato" in m.data(idx, Qt.ToolTipRole)
     assert m.data(idx, Qt.DisplayRole).startswith("\U0001F512")
 
@@ -186,7 +186,7 @@ def test_filter_combos_follow_new_packs(qtbot, window):
 def test_large_streaming_results_stay_fast_and_sorted(qtbot, window):
     import time
     tab = start(window, "x")
-    window.results_view.horizontalHeader().setSortIndicator(3, Qt.DescendingOrder)
+    window.results_view.horizontalHeader().setSortIndicator(4, Qt.DescendingOrder)
     t0 = time.time()
     for b in range(40):
         window.bridge.packs_found.emit(tab.search_id,
@@ -195,7 +195,7 @@ def test_large_streaming_results_stay_fast_and_sorted(qtbot, window):
     assert time.time() - t0 < 3
     f = window.proxy
     assert f.rowCount() == 40000
-    assert f.index(0, 3).data() == "39999" and f.index(39999, 3).data() == "0"
+    assert f.index(0, 4).data() == "39999" and f.index(39999, 4).data() == "0"
 
 
 def test_selection_follows_pack_when_batch_sorts_ahead(qtbot, window):
@@ -302,18 +302,18 @@ def test_columns_hide_and_persist(qtbot, window):
     acts = {a.text(): a for a in menu.actions()}
     assert not acts["File"].isEnabled()
     acts["Bot"].trigger()
-    assert window.results_view.isColumnHidden(2)
+    assert window.results_view.isColumnHidden(3)
     assert window.bridge.settings.hidden_columns is hidden_list
     assert hidden_list == ["Bot"] and saved == [["Bot"]]
-    window.build_columns_menu().actions()[2].trigger()      # toggle back
-    assert not window.results_view.isColumnHidden(2) and hidden_list == []
+    window.build_columns_menu().actions()[3].trigger()      # toggle back
+    assert not window.results_view.isColumnHidden(3) and hidden_list == []
 
 
 def test_apply_columns_ignores_file_and_unknown(qtbot, window):
     start(window, "x")
     window.apply_columns(["File", "Rete", "Boh"])
     assert not window.results_view.isColumnHidden(0)
-    assert window.results_view.isColumnHidden(5)
+    assert window.results_view.isColumnHidden(6)
 
 
 def test_search_and_download_buttons_on_the_page(qtbot, window):
@@ -428,3 +428,79 @@ def test_columns_menu_and_preferences_action(qtbot, window):
     assert act.menuRole() == QAction.PreferencesRole and not act.shortcut().isEmpty()
     assert window.toolbar_actions["impostazioni"].shortcut().isEmpty()
     assert window.search_combo.minimumHeight() >= 32
+
+
+# ---------------------------------------------------------------- Fonti column
+def mk(bot, net="Rete", name="a.mkv", size="700M", num=1):
+    from xdccmule.core.search import parse_size
+    return Pack(net, "#c", "Film", bot, num, size, parse_size(size), name, False)
+
+
+def fonti(m, row):
+    return m.index(row, 2).data()
+
+
+def test_sources_counts_across_batches(qtbot):
+    m = ResultsModel()
+    m.append([mk("WG|a")])
+    assert fonti(m, 0) == "1"
+    m.append([mk("WG|b"), mk("WoNd|c", name="A_mkv.mkv".replace("A_mkv.mkv", "a.mkv"))])
+    assert [fonti(m, i) for i in range(3)] == ["3 (2 gruppi)"] * 3
+    m.append([mk("WG|z", size="1G")])          # other size: not the same file
+    assert fonti(m, 3) == "1" and fonti(m, 0) == "3 (2 gruppi)"
+
+
+def test_sources_one_group_and_updates_signal(qtbot):
+    m = ResultsModel(); m.append([mk("WG|a")])
+    seen = []
+    m.dataChanged.connect(lambda a, b, *r: seen.append((a.row(), b.row())))
+    m.append([mk("WG|b")])
+    assert fonti(m, 0) == "2 (1 gruppo)" and (0, 0) in seen
+    assert m.index(0, 2).data(Qt.DecorationRole) is None
+    assert m.index(0, 0).data(Qt.FontRole) is None
+    assert m.index(0, 2).data(Qt.ToolTipRole) is None
+
+
+def test_sources_highlight_only_with_two_groups(qtbot):
+    m = ResultsModel(); m.append([mk("WG|a"), mk("WoNd|b"), mk("X|c", name="solo.mkv")])
+    assert m.index(0, 0).data(Qt.FontRole).bold() and m.index(1, 0).data(Qt.FontRole).bold()
+    assert not m.index(0, 2).data(Qt.DecorationRole).isNull()
+    assert m.index(0, 2).data(Qt.ToolTipRole) == (
+        "Disponibile da 2 bot in 2 gruppi: download più veloce da più fonti")
+    assert m.index(2, 0).data(Qt.FontRole) is None
+    assert m.index(2, 2).data(Qt.DecorationRole) is None
+
+
+def test_sources_same_bot_other_network_counts(qtbot):
+    m = ResultsModel(); m.append([mk("WG|a", net="N1"), mk("WG|a", net="N2"), mk("WG|a", net="N1")])
+    assert fonti(m, 0) == "2 (2 gruppi)"
+
+
+def test_sources_sort_and_consistency_after_other_sort(qtbot):
+    m = ResultsModel()
+    m.append([mk("A|1", name="x.mkv"), mk("A|2", name="y.mkv"), mk("B|3", name="y.mkv"),
+              mk("A|4", name="z.mkv"), mk("A|5", name="z.mkv")])
+    f = ResultsFilter(); f.setSourceModel(m)
+    f.sort(2, Qt.DescendingOrder)
+    assert [f.index(i, 2).data() for i in range(5)] == [
+        "2 (2 gruppi)", "2 (2 gruppi)", "2 (1 gruppo)", "2 (1 gruppo)", "1"]
+    f.sort(4, Qt.DescendingOrder)     # by number; rows move
+    m.sort(3, Qt.DescendingOrder)
+    m.append([mk("C|9", name="x.mkv"), mk("C|8", name="z.mkv")])
+    for r in range(m.rowCount()):
+        name = m.pack_at(r).filename
+        want = {"x.mkv": "2 (2 gruppi)", "y.mkv": "2 (2 gruppi)", "z.mkv": "3 (2 gruppi)"}[name]
+        assert fonti(m, r) == want, (r, name)
+
+
+def test_sources_after_clear(qtbot):
+    m = ResultsModel(); m.append([mk("A|1"), mk("B|2")]); m.clear(); m.append([mk("A|1")])
+    assert fonti(m, 0) == "1"
+
+
+def test_sources_column_hideable(qtbot, window):
+    window.bridge.settings.hidden_columns = ["Fonti"]
+    t = start(window, "q")
+    assert t.view.isColumnHidden(2) and not t.view.isColumnHidden(3)
+    window.apply_columns([])
+    assert not t.view.isColumnHidden(2)

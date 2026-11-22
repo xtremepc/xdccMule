@@ -185,13 +185,13 @@ def test_new_tab_gets_hidden_columns_and_sort(qtbot):
     w = make(qtbot)
     w.bridge.settings.hidden_columns = ["Bot"]
     t1 = start(w, "uno")
-    assert t1.view.isColumnHidden(2)
-    t1.view.horizontalHeader().setSortIndicator(3, Qt.DescendingOrder)
+    assert t1.view.isColumnHidden(3)
+    t1.view.horizontalHeader().setSortIndicator(4, Qt.DescendingOrder)
     t2 = start(w, "due")
     w.bridge.packs_found.emit(t2.search_id, [pack(num=1), pack(num=5)])
-    assert t2.view.isColumnHidden(2) and t2.proxy.index(0, 3).data() == "5"
+    assert t2.view.isColumnHidden(3) and t2.proxy.index(0, 4).data() == "5"
     w.apply_columns([])
-    assert not t1.view.isColumnHidden(2) and not t2.view.isColumnHidden(2)
+    assert not t1.view.isColumnHidden(3) and not t2.view.isColumnHidden(3)
 
 
 def test_result_count_label(qtbot):

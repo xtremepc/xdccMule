@@ -231,7 +231,7 @@ def test_settings_tabs_and_defaults(qtbot, tmp_path):
     assert dlg.speed.suffix() == " KB/s"
     assert [dlg.theme.itemText(i) for i in range(3)] == ["Come il sistema", "Chiaro", "Scuro"]
     assert dlg.theme.currentData() == "system"
-    assert set(dlg.column_boxes) == {"Dimensione", "Bot", "Pacchetto", "Canale", "Rete",
+    assert set(dlg.column_boxes) == {"Dimensione", "Fonti", "Bot", "Pacchetto", "Canale", "Rete",
                                      "Categoria", "File"}
     assert dlg.column_boxes["File"].isChecked() and not dlg.column_boxes["File"].isEnabled()
 
