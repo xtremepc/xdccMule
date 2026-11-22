@@ -77,7 +77,8 @@ class MainActivity : Activity(), MotoreService.Ascoltatore {
         riprova = findViewById(R.id.riprova)
         riprova.setOnClickListener {
             mostraAvvio()
-            motore?.riprova()
+            val m = motore
+            if (m != null) m.riprova() else avviaServizio()   // not (yet) connected
         }
         bordi()
         preparaPagina()
@@ -86,9 +87,20 @@ class MainActivity : Activity(), MotoreService.Ascoltatore {
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT) { indietro() }
         }
         chiediPermessi()
+        avviaServizio()
+    }
+
+    /** Start the service and bind to it; on failure the error with Riprova, never a spinner. */
+    private fun avviaServizio() {
         val intent = Intent(this, MotoreService::class.java)
-        startForegroundService(intent)
-        collegata = bindService(intent, legame, BIND_AUTO_CREATE)
+        try {
+            startForegroundService(intent)
+        } catch (e: Exception) {          // IllegalState / ForegroundServiceStartNotAllowed
+            mostraErrore(getString(R.string.errore_primo_piano))
+            return
+        }
+        if (!collegata) collegata = bindService(intent, legame, BIND_AUTO_CREATE)
+        if (!collegata) mostraErrore(getString(R.string.errore_collegamento))
     }
 
     override fun onDestroy() {
@@ -227,7 +239,7 @@ class MainActivity : Activity(), MotoreService.Ascoltatore {
         cookie.setAcceptCookie(true)
         cookie.setCookie(url, "$COOKIE=$chiave; Path=/; SameSite=Strict") {
             cookie.flush()
-            if (caricata == quale) {
+            if (caricata == quale && !isDestroyed) {
                 pulisciStoria = true
                 pagina.loadUrl(url)
             }

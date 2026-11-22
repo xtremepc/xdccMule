@@ -59,6 +59,7 @@ class MotoreService : Service() {
         private const val NOTIFICA = 1
         private const val INTERVALLO_MS = 2_000L
         private const val ARRESTO_INATTIVO_MS = 60_000L
+        private const val TENTATIVI_ARRESTO = 10          // Esci: up to 10 × ferma(60)
         private const val TAG = "xdccMule"
     }
 
@@ -107,30 +108,44 @@ class MotoreService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // every startForegroundService() wants its startForeground()
         if (!inPrimoPiano(notifica(testoNotifica))) {
-            stopSelf()
+            if (intent?.action == AZIONE_ESCI) esci()
+            else if (!chiusura) mostraErrore(getString(R.string.errore_primo_piano))  // stops
             return START_NOT_STICKY
         }
         if (intent?.action == AZIONE_ESCI) {
             esci()
             return START_NOT_STICKY
         }
-        if (!chiusura && porta == null && errore == null) avvia()
+        if (!chiusura && porta == null) {      // every start after an error is a new attempt
+            errore = null
+            avvia()
+        }
         return START_STICKY            // killed by Android: restarted, the queue goes on
     }
 
     override fun onBind(intent: Intent?): IBinder = Legame()
 
+    /** Swiped away from the recent apps: the app counts as closed (60 s countdown). */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        ascoltatori.clear()
+        inattivoDa = 0L
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         giro?.cancel(false)
         orologio.shutdownNow()
-        val s = servizio
-        if (!fermato && s != null) {
-            // Android is stopping us without Esci: save the queue, without blocking for long
-            val t = Thread({ ferma(s, 15) }, "xdccmule-arresto")
-            t.start()
-            t.join(10_000)
+        if (!fermato) {
+            // Android is stopping us without Esci: save the queue. Queued after a start that
+            // may still be running, so that engine is stopped too; waits at most 10 s here.
+            python.execute { servizio?.let { ferma(it, 15) } }
         }
         python.shutdown()
+        try {
+            python.awaitTermination(10, TimeUnit.SECONDS)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         rilasciaLock()
         super.onDestroy()
     }
@@ -163,7 +178,14 @@ class MotoreService : Service() {
             return
         }
         errore = null
-        avvia()
+        // after an error the service stopped itself: started again (and in the foreground),
+        // onStartCommand starts the engine
+        try {
+            startForegroundService(Intent(this, MotoreService::class.java))
+        } catch (t: Exception) {             // e.g. ForegroundServiceStartNotAllowedException
+            Log.e(TAG, "servizio non riavviabile", t)
+            mostraErrore(getString(R.string.errore_primo_piano))
+        }
     }
 
     // ------------------------------------------------------------------ engine
@@ -217,12 +239,25 @@ class MotoreService : Service() {
         ascoltatori.toList().forEach { it.pronto(p, k) }
     }
 
+    /**
+     * The engine is not running (start failed, it stopped by itself, no foreground allowed):
+     * the page shows the error with Riprova and the service stops, so no notification is
+     * left behind. While the activity is bound the service object lives on for Riprova.
+     */
     private fun mostraErrore(testo: String) {
         if (chiusura) return
         errore = testo
         porta = null
         chiave = null
-        aggiornaNotifica(getString(R.string.notifica_errore), testo)
+        inattivoDa = 0L
+        giro?.cancel(false)
+        giro = null
+        rilasciaLock()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        getSystemService(NotificationManager::class.java).cancel(NOTIFICA)
+        testoNotifica = getString(R.string.notifica_avvio)
+        dettaglioNotifica = null
+        stopSelf()
         ascoltatori.toList().forEach { it.errore(testo) }
     }
 
@@ -238,6 +273,7 @@ class MotoreService : Service() {
             main.post { aggiorna(attivi, inCoda, velocita, err) }
         } catch (t: Throwable) {
             Log.e(TAG, "lettura dello stato non riuscita", t)
+            main.post { if (!chiusura) rilasciaLock() }   // the Wi-Fi lock has no timeout
         }
     }
 
@@ -270,7 +306,16 @@ class MotoreService : Service() {
         aggiornaNotifica(getString(R.string.notifica_chiusura))
         ascoltatori.toList().forEach { it.chiudi() }
         python.execute {
-            servizio?.let { ferma(it, 60) }
+            // the foreground service stays until the engine has stopped (queue saved, a
+            // copy to the network finished): Android would otherwise freeze it mid-save
+            servizio?.let { s ->
+                var giri = 0
+                do {
+                    wakeLock.acquire(90_000L)            // WakeLock is thread-safe
+                    val finito = ferma(s, 60)
+                    giri++
+                } while (!finito && giri < TENTATIVI_ARRESTO)
+            }
             main.post {
                 rilasciaLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -279,13 +324,14 @@ class MotoreService : Service() {
         }
     }
 
-    private fun ferma(s: PyObject, secondi: Int) {
-        try {
-            fermato = s.callAttr("ferma", secondi)?.toBoolean() ?: true
-            if (!fermato) Log.w(TAG, "il motore non si è fermato entro $secondi s")
-        } catch (t: Throwable) {
-            Log.e(TAG, "arresto del motore non riuscito", t)
-        }
+    /** True when there is nothing more to wait for (stopped, or ferma itself failed). */
+    private fun ferma(s: PyObject, secondi: Int): Boolean = try {
+        fermato = s.callAttr("ferma", secondi)?.toBoolean() ?: true
+        if (!fermato) Log.w(TAG, "il motore non si è ancora fermato dopo $secondi s")
+        fermato
+    } catch (t: Throwable) {
+        Log.e(TAG, "arresto del motore non riuscito", t)
+        true
     }
 
     // ------------------------------------------------------------------ locks

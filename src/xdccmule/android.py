@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+import tempfile
 import threading
 from pathlib import Path
 from typing import Callable
@@ -56,6 +57,9 @@ class Servizio:
             if self._porta is not None and self._chiave is not None:
                 return {"porta": self._porta, "chiave": self._chiave}
             return {"errore": "xdccMule si sta ancora avviando o fermando: riprova fra poco."}
+        problema = self._controlla_download()
+        if problema is not None:
+            return {"errore": problema}
         self._fermare.clear()
         self._loop = self._stop = None
         self._porta = None
@@ -98,6 +102,19 @@ class Servizio:
             return {"porta": result["porta"], "chiave": self._chiave}
         self._thread.join(5)
         return {"errore": result.get("errore") or "Avvio di xdccMule non riuscito."}
+
+    def _controlla_download(self) -> str | None:
+        """Create the downloads folder and try a file in it: Italian text when it fails."""
+        try:
+            self.download_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=self.download_dir, prefix=".xdccmule-prova-"):
+                pass
+        except OSError as e:
+            log.warning("cartella dei download non scrivibile: %s (%s)", self.download_dir, e)
+            return (f"xdccMule non può scrivere nella cartella dei download "
+                    f"({self.download_dir}): i file scaricati non avrebbero dove andare. "
+                    "Controlla che la cartella Download del telefono sia accessibile e riprova.")
+        return None
 
     async def _main(self, on_ready, on_error) -> None:
         self._stop = asyncio.Event()

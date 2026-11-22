@@ -304,3 +304,43 @@ def test_avvia_does_not_wait_much_past_its_timeout(tmp_path, monkeypatch):
     assert time.monotonic() - t0 < 4
     assert set(out) == {"errore"} and "0.5 secondi" in out["errore"]
     assert not s._thread.is_alive()
+
+
+# ---------------------------------------------------------------------- download folder
+def test_avvia_creates_the_download_folder(tmp_path):
+    from xdccmule.android import Servizio
+    dest = tmp_path / "Download" / "xdccMule"                # parents missing too
+    s = Servizio(str(tmp_path / "dati"), str(dest))
+    assert "porta" in _in_thread(s.avvia)
+    try:
+        assert dest.is_dir()
+        assert list(dest.iterdir()) == []                    # the probe file is gone
+    finally:
+        _in_thread(s.ferma)
+
+
+def test_avvia_refuses_a_download_folder_it_cannot_write(tmp_path):
+    import os
+    from xdccmule.android import Servizio
+    dest = tmp_path / "solo-lettura"
+    dest.mkdir()
+    dest.chmod(0o500)
+    try:
+        if os.access(dest, os.W_OK):                         # e.g. running as root
+            import pytest
+            pytest.skip("la cartella resta scrivibile")
+        s = Servizio(str(tmp_path / "dati"), str(dest))
+        out = _in_thread(s.avvia)
+        assert set(out) == {"errore"}
+        assert "Download" in out["errore"] and str(dest) in out["errore"]
+        assert s._thread is None                             # the engine never started
+    finally:
+        dest.chmod(0o700)
+
+
+def test_avvia_refuses_a_download_folder_it_cannot_create(tmp_path):
+    from xdccmule.android import Servizio
+    (tmp_path / "file").write_text("x")                      # a file where a folder should be
+    dest = tmp_path / "file" / "xdccMule"
+    out = _in_thread(Servizio(str(tmp_path / "dati"), str(dest)).avvia)
+    assert set(out) == {"errore"} and str(dest) in out["errore"]

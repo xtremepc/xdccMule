@@ -9,11 +9,12 @@
     <string name="notifica_attesa">xdccMule · in attesa</string>
     <string name="notifica_download">xdccMule · %1$d download in corso · %2$s</string>
     <string name="notifica_chiusura">xdccMule · chiusura in corso…</string>
-    <string name="notifica_errore">xdccMule · errore</string>
     <string name="esci">Esci</string>
     <string name="riprova">Riprova</string>
-    <string name="errore_titolo">xdccMule non è partito</string>
+    <string name="errore_titolo">xdccMule non è in funzione</string>
     <string name="errore_python">Avvio del motore non riuscito: %1$s</string>
+    <string name="errore_primo_piano">Android non ha permesso a xdccMule di restare acceso in primo piano. Tocca Riprova con l\'app aperta.</string>
+    <string name="errore_collegamento">L\'app non riesce a collegarsi al motore di xdccMule. Tocca Riprova.</string>
     <string name="errore_pagina">La pagina di xdccMule non si apre: %1$s</string>
     <string name="nessuna_app_link">Nessuna app per aprire questo collegamento.</string>
 </resources>
