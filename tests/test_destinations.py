@@ -526,8 +526,9 @@ async def test_ftps_trust_on_first_use(tmp_path, ftp_factory, monkeypatch):
 
 class SftpServer:
     def __init__(self, root: Path, host_key, client_key=None, cut_after=None,
-                 server_keys=None):
+                 server_keys=None, rate=None):
         self.root = root
+        self.rate = rate            # bytes/s the server writes (a slow link)
         self.server_keys = server_keys or [host_key]
         root.mkdir(parents=True, exist_ok=True)
         self.host_key = host_key
@@ -566,6 +567,12 @@ class SftpServer:
                 if outer.cut_after is not None and offset >= outer.cut_after:
                     self.chan.get_extra_info("connection").abort()
                     return
+                if outer.rate is not None:
+                    return self._slow_write(file_obj, offset, data)
+                return super().write(file_obj, offset, data)
+
+            async def _slow_write(self, file_obj, offset, data):
+                await asyncio.sleep(len(data) / outer.rate)
                 return super().write(file_obj, offset, data)
 
         self.listener = await asyncssh.listen(
@@ -711,6 +718,10 @@ class FakeSmb:
         self.released = threading.Event()   # set when the connection is reset (abort)
         self.threads = set()
         self.closed = 0
+        self.rate = None           # bytes/s: a slow link (each write waits its share)
+        self.stuck_send = False    # writes block like a send under smbprotocol's _sock_lock
+        self.sock_down = threading.Event()      # the raw socket was shut down
+        self.write_returned = threading.Event()  # the blocked write came back
 
     def _local(self, path):
         parts = path.lstrip("\\").split("\\")
@@ -725,8 +736,24 @@ class FakeSmb:
         self._maybe_fail("register_session")
         self.threads.add(threading.current_thread().name)
         self.sessions.append((server, kw["username"], kw["port"]))
+        if self.stuck_send:            # like smbclient: Connection → Tcp transport → socket
+            fake = self
+
+            class _Sock:
+                def shutdown(self, how):
+                    assert how == socket.SHUT_RDWR
+                    fake.sock_down.set()
+
+            conn = type("Connection", (), {})()
+            conn.transport = type("Tcp", (), {})()
+            conn.transport._sock = _Sock()
+            kw["connection_cache"][f"{server}:{kw['port']}"] = conn
 
     def reset_connection_cache(self, fail_on_error=True, connection_cache=None):
+        if self.stuck_send:            # disconnect() needs _sock_lock, held by the send
+            self.sock_down.wait(10)
+            if connection_cache is not None:
+                connection_cache.clear()
         self.closed += 1
         self.released.set()
 
@@ -754,6 +781,14 @@ class FakeSmb:
                 fh.close()
 
             def write(self, data):
+                if fake.stuck_send:
+                    fake.sock_down.wait(10)       # only a socket shutdown ends the send
+                    fake.write_returned.set()
+                    from smbprotocol.exceptions import SMBConnectionClosed
+                    raise SMBConnectionClosed("SMB socket was closed")
+                if fake.rate is not None:
+                    import time as _time
+                    _time.sleep(len(data) / fake.rate)
                 if fake.hang_after is not None and fh.tell() >= fake.hang_after:
                     fake.released.wait(10)          # a dead NAS: no answer until reset
                     from smbprotocol.exceptions import SMBConnectionClosed
@@ -954,6 +989,135 @@ async def test_smb_stalled_transfer_is_aborted(tmp_path, fake_smb, monkeypatch):
     assert dmod.stalled_message() == "connessione interrotta (nessun dato da 1 s)"
     monkeypatch.setattr(dmod, "STALL_TIMEOUT", dmod.TIMEOUT * 2)
     assert dmod.stalled_message() == "connessione interrotta (nessun dato da 60 s)"
+
+
+async def test_smb_send_stuck_in_the_socket_is_released(tmp_path, fake_smb, monkeypatch):
+    """A send blocked under smbprotocol's _sock_lock is not freed by
+    reset_connection_cache: the raw socket is shut down first."""
+    import time as _time
+    monkeypatch.setattr(dmod, "STALL_TIMEOUT", 0.5)
+    monkeypatch.setattr(dmod, "CLEANUP_TIMEOUT", 0.3)
+    fake_smb.stuck_send = True
+    src = _file(tmp_path / "dl" / "film.mkv", 100_000)
+    start = _time.monotonic()
+    with pytest.raises(UploadError) as e:
+        await upload(src, _smb_dest(), "")
+    assert e.value.reason.startswith("connessione interrotta (nessun dato") and e.value.temporary
+    assert fake_smb.write_returned.wait(2)           # unstick freed the copy thread
+    assert _time.monotonic() - start < 2 + 0.5 + 0.3
+    assert fake_smb.sock_down.is_set()
+
+
+async def test_smb_stuck_send_cancelled_like_engine_stop(tmp_path, fake_smb, monkeypatch):
+    """Engine.stop cancels the copies (Uploader.shutdown): a stuck SMB send ends too."""
+    import time as _time
+    monkeypatch.setattr(dmod, "CLEANUP_TIMEOUT", 0.3)
+    fake_smb.stuck_send = True
+    src = _file(tmp_path / "dl" / "film.mkv", 100_000)
+    task = asyncio.ensure_future(upload(src, _smb_dest(), ""))
+    for _ in range(200):
+        if fake_smb.sessions:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)
+    start = _time.monotonic()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    assert fake_smb.write_returned.wait(2) and _time.monotonic() - start < 3
+    assert fake_smb.sock_down.is_set()
+
+
+def test_smb_abort_without_the_socket_attribute(monkeypatch):
+    """A changed smbprotocol (no transport._sock): today's reset, no crash."""
+    ops = dmod._SmbOps(_smb_dest())
+    resets = []
+    ops.smb = type("S", (), {"reset_connection_cache": staticmethod(
+        lambda **kw: resets.append(kw))})()
+    ops.cache["nas.local:445"] = object()
+    conn = type("C", (), {})()
+    conn.transport = type("T", (), {"_sock": None})()
+    ops.cache["other:445"] = conn
+    ops._abort()
+    assert len(resets) == 1
+
+
+async def test_smb_slow_copy_is_not_aborted(tmp_path, fake_smb, monkeypatch):
+    """1 KiB/s for 3x STALL_TIMEOUT (scaled down: writes of SLOW_CHUNK) completes."""
+    monkeypatch.setattr(dmod, "STALL_TIMEOUT", 0.5)
+    monkeypatch.setattr(dmod, "SLOW_CHUNK", 256)
+    fake_smb.rate = 1024
+    src = _file(tmp_path / "dl" / "film.mkv", 1536)
+    remote = await upload(src, _smb_dest(), "")
+    assert remote.endswith(r"\film.mkv")
+    assert (fake_smb.root / "Download" / "film.mkv").read_bytes() == src.read_bytes()
+
+
+async def test_sftp_slow_copy_is_not_aborted(tmp_path, sftp_factory, monkeypatch):
+    monkeypatch.setattr(dmod, "STALL_TIMEOUT", 0.5)
+    monkeypatch.setattr(dmod, "SLOW_CHUNK", 256)
+    server = await sftp_factory(rate=1024)
+    src = _file(tmp_path / "dl" / "film.mkv", 1536)
+    await upload(src, _sftp_dest(server), "")
+    assert (server.root / "upload" / "film.mkv").read_bytes() == src.read_bytes()
+
+
+async def test_sftp_no_byte_for_stall_timeout_is_aborted(tmp_path, sftp_factory, monkeypatch):
+    monkeypatch.setattr(dmod, "STALL_TIMEOUT", 0.5)
+    monkeypatch.setattr(dmod, "SLOW_CHUNK", 256)
+    server = await sftp_factory(rate=100)                # 256 B take 2.5 s: no progress
+    src = _file(tmp_path / "dl" / "film.mkv", 1536)
+    with pytest.raises(UploadError) as e:
+        await upload(src, _sftp_dest(server), "")
+    assert e.value.reason.startswith("connessione interrotta (nessun dato") and e.value.temporary
+
+
+def test_ftp_sends_small_blocks(monkeypatch):
+    """FTP: storbinary blocks of at most 16 KiB, progress after each one."""
+    ops = dmod._FtpOps(_ftp())
+    seen = {}
+
+    class _Ftp:
+        def storbinary(self, cmd, fp, blocksize, callback):
+            seen["blocksize"] = blocksize
+            while block := fp.read(blocksize):
+                callback(block)
+            return "226 ok"
+
+    ops.ftp = _Ftp()
+    sent = []
+    ops._put(b"x" * 100_000, [], "a.bin", sent.append)
+    assert seen["blocksize"] <= 16 * 1024 and dmod.SLOW_CHUNK <= 16 * 1024
+    assert sent[-1] == 100_000 and len(sent) >= 100_000 // (16 * 1024)
+
+
+def test_copy_chunks_adapts_to_the_link(monkeypatch):
+    """Writes start at SLOW_CHUNK, grow on a fast link (up to CHUNK), every partial
+    write is reported."""
+    import io as _io
+    writes, sent = [], []
+
+    def write(view):
+        writes.append(len(view))
+        return min(len(view), 100_000)           # a raw SMB write may take less
+    dmod._copy_chunks(_io.BytesIO(b"y" * 3_000_000), write, sent.append)
+    assert writes[0] == dmod.SLOW_CHUNK and max(writes) <= dmod.CHUNK
+    assert max(writes) > dmod.SLOW_CHUNK and sent[-1] == 3_000_000
+    assert sent == sorted(sent) and len(sent) == len(writes)
+
+
+async def test_sftp_missing_asyncssh(tmp_path, monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "asyncssh", None)
+    dest = Destination(id="srv", name="Server", kind="sftp", host="127.0.0.1", user=USER,
+                       password=PASSWORD, path="/upload", host_key="SHA256:abc")
+    result = await dmod.test(dest)
+    assert not result.ok and result.message == "SFTP non disponibile su questo sistema"
+    assert not result.temporary
+    with pytest.raises(UploadError) as e:
+        await upload(_file(tmp_path / "dl" / "a.bin", 10), dest, "")
+    assert e.value.reason == "SFTP non disponibile su questo sistema"
+    assert not e.value.temporary
 
 
 async def test_ftp_stalled_transfer_is_aborted(tmp_path, ftp_factory, monkeypatch):

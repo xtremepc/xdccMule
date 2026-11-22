@@ -561,3 +561,38 @@ async def test_deleted_destination_then_copy_elsewhere(env, fake):
     assert fake.calls[-1][1] == "altro001" and sends(env) == 1
     with pytest.raises(ValueError):
         m.set_destination(item.id, "altro001")           # done: nothing to change
+
+
+async def _failed_copy(env, fake):
+    data = payload_of(5_000)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager(retry_delays=(0.01,))
+    fake.plan = [UploadError("connessione interrotta", True), UploadError("rifiutata", False)]
+    item = m.add(pack_for("Bot", data))
+    await env.wait_for(lambda: item.state == State.ERROR and "rifiutata" in item.error)
+    return m, item
+
+
+async def test_copy_to_local_ends_the_item_with_clean_copy_fields(env, fake):
+    from xdccmule.core.settings import LOCAL_DESTINATION
+    m, item = await _failed_copy(env, fake)
+    item.upload_sent, item.upload_speed, item.remote_path = 2_500, 12.0, "ftp://vecchio"
+    m.set_destination(item.id, LOCAL_DESTINATION)
+    assert item.state == State.DONE and item.destination == LOCAL_DESTINATION
+    assert (item.error, item.upload_failed, item.upload_temporary, item.upload_sent,
+            item.upload_total, item.upload_speed, item.remote_path, item.upload_waiting) == \
+        ("", False, False, 0, 0, 0, "", False)
+    assert Path(item.final_file).is_file() and not item.found_local
+    assert len(fake.calls) == 2 and sends(env) == 1
+
+
+async def test_copy_to_local_with_the_file_gone_changes_nothing(env, fake):
+    from xdccmule.core.settings import LOCAL_DESTINATION
+    m, item = await _failed_copy(env, fake)
+    Path(item.final_file).unlink()
+    before = dataclasses.asdict(item)
+    with pytest.raises(ValueError, match="il file scaricato non c'è più sul disco: riscaricalo"):
+        m.set_destination(item.id, LOCAL_DESTINATION)
+    assert dataclasses.asdict(item) == before and item.state == State.ERROR
+    await asyncio.sleep(0.1)
+    assert item.state == State.ERROR and sends(env) == 1 and len(fake.calls) == 2

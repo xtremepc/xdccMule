@@ -65,7 +65,8 @@ TIMEOUT = 30.0                 # seconds: connection and every network operation
 STALL_TIMEOUT = TIMEOUT * 2    # a transfer with no progress for this long is aborted
 CLEANUP_TIMEOUT = 5.0          # removing the temp file after an error or a cancel
 COPY_THREADS = 4               # threads of the copy pool (MAX_UPLOADS copies + tests)
-CHUNK = 256 * 1024
+CHUNK = 256 * 1024             # largest write (a fast link)
+SLOW_CHUNK = 16 * 1024         # smallest write: on a slow link progress is still seen
 PROGRESS_INTERVAL = 0.25       # at most ~4 progress calls per second (+ the final one)
 MAX_NAME_TRIES = 1000          # a (1) … a (999)
 OK_MESSAGE = "Connessione riuscita"
@@ -458,6 +459,7 @@ class _Ops:
         self.seen = ""           # fingerprint presented by the server
         self.untrusted = False   # refused because of its identity (new or changed)
         self.pinned = False
+        self.alive = 0.0         # monotonic time of the last byte written (any thread)
 
     async def open(self) -> None: ...
     async def close(self) -> None: ...
@@ -621,10 +623,11 @@ async def _put_watched(ops: _Ops, local: Path, parts: list[str], temp: str,
         last[0] = time.monotonic()
         rep.update(sent)
 
+    ops.alive = time.monotonic()
     task = asyncio.ensure_future(ops.put(local, parts, temp, report))
     try:
         while True:
-            left = STALL_TIMEOUT - (time.monotonic() - last[0])
+            left = STALL_TIMEOUT - (time.monotonic() - max(last[0], ops.alive))
             if left <= 0:
                 break
             done, _ = await asyncio.wait({task}, timeout=left)
@@ -783,6 +786,7 @@ class _ThreadOps(_Ops):
             if cancel.is_set():
                 raise _Cancelled()
             now = time.monotonic()
+            self.alive = now                    # the stall watchdog: every write counts
             if now - last[0] >= PROGRESS_INTERVAL:
                 last[0] = now
                 loop.call_soon_threadsafe(report, sent)
@@ -811,15 +815,44 @@ def _source(src: Path | bytes):
         raise UploadError(SOURCE_GONE, False) from None
 
 
-def _copy_chunks(fin, write: Callable[[bytes], Any], chunk_done) -> None:
+class _Pace:
+    """Write size that keeps each write short: it starts at SLOW_CHUNK, doubles on a
+    fast link (up to CHUNK) and drops to what the link moves in ``target`` seconds, so
+    a slow link still shows progress well within STALL_TIMEOUT (and SMB's answer
+    timeout) while a fast one is not slowed by tiny writes."""
+
+    def __init__(self) -> None:
+        self.size = SLOW_CHUNK
+
+    @staticmethod
+    def target() -> float:
+        return STALL_TIMEOUT / 20
+
+    def done(self, n: int, elapsed: float) -> None:
+        fit = n * self.target() / elapsed if elapsed > 0 else CHUNK
+        self.size = int(max(SLOW_CHUNK, min(CHUNK, self.size * 2, fit)))
+
+
+def _copy_chunks(fin, write: Callable[[memoryview], Any], chunk_done) -> None:
+    """Copy ``fin`` with ``write`` (it may write less than given: a raw SMB write),
+    calling ``chunk_done(sent)`` after every write."""
+    pace = _Pace()
     sent = 0
     while True:
-        block = fin.read(CHUNK)
+        block = fin.read(pace.size)
         if not block:
             break
-        write(block)
-        sent += len(block)
-        chunk_done(sent)
+        view = memoryview(block)
+        while view:
+            start = time.monotonic()
+            n = write(view)
+            n = len(view) if n is None else n
+            if n <= 0:
+                raise OSError(errno.EIO, "scrittura non riuscita")
+            view = view[n:]
+            sent += n
+            pace.done(n, time.monotonic() - start)
+            chunk_done(sent)
 
 
 _NO_HARD_LINKS = {errno.EPERM, errno.EXDEV, errno.EMLINK, errno.ENOSYS,
@@ -1081,7 +1114,8 @@ class _FtpOps(_ThreadOps):
         self._stored = None
         with _source(src) as fin:
             self._dirty = True
-            reply = self.ftp.storbinary(f"STOR {path}", fin, CHUNK, callback)
+            # small blocks: a slow link still reports progress (TCP streams them anyway)
+            reply = self.ftp.storbinary(f"STOR {path}", fin, SLOW_CHUNK, callback)
             self._dirty = False
         self._stored = (path, reply or "", sent)
 
@@ -1211,7 +1245,20 @@ class _SmbOps(_ThreadOps):
         if self.smb is not None:
             self.smb.reset_connection_cache(fail_on_error=False, connection_cache=self.cache)
 
-    _abort = _close
+    def _abort(self):
+        """A send stuck in smbprotocol holds the transport's _sock_lock, which the
+        reset (disconnect) needs too: shutting the raw socket down first makes that
+        send fail at once. Without the attribute (another smbprotocol): reset only."""
+        for conn in list(self.cache.values()):
+            sock = getattr(getattr(conn, "transport", None), "_sock", None)
+            shutdown = getattr(sock, "shutdown", None)
+            if shutdown is None:
+                continue
+            try:
+                shutdown(socket.SHUT_RDWR)
+            except Exception:                     # already closed, or not a socket
+                pass
+        self._close()
 
     def _makedirs(self, parts):
         if parts:
@@ -1227,8 +1274,9 @@ class _SmbOps(_ThreadOps):
         return True
 
     def _put(self, src, parts, name, chunk_done):
+        # unbuffered: each write is one SMB request (smbclient buffers 64 KiB otherwise)
         with _source(src) as fin, self.smb.open_file(self._path(parts, name), mode="wb",
-                                                     **self._kw()) as fout:
+                                                     buffering=0, **self._kw()) as fout:
             _copy_chunks(fin, fout.write, chunk_done)
 
     def _size(self, parts, name):
@@ -1293,8 +1341,7 @@ def _asyncssh():
     try:
         import asyncssh
     except ImportError:
-        raise UploadError("SFTP non disponibile: manca il componente asyncssh",
-                          False) from None
+        raise UploadError("SFTP non disponibile su questo sistema", False) from None
     return asyncssh
 
 
@@ -1383,14 +1430,18 @@ class _SftpOps(_Ops):
             async with asyncio.timeout(TIMEOUT):
                 remote = await self.sftp.open(self._path(parts, name), "wb")
             try:
+                pace = _Pace()
                 sent = 0
                 while True:
-                    block = await _to_thread(fin.read, CHUNK)
+                    block = await _to_thread(fin.read, pace.size)
                     if not block:
                         break
+                    start = time.monotonic()
                     async with asyncio.timeout(TIMEOUT):
                         await remote.write(block, sent)
                     sent += len(block)
+                    self.alive = time.monotonic()
+                    pace.done(len(block), self.alive - start)
                     report(sent)
             finally:
                 await _quietly(remote.close())
@@ -1413,9 +1464,12 @@ class _SftpOps(_Ops):
         return self._path(parts, name)
 
     def error(self, exc):
-        import asyncssh
         if isinstance(exc, UploadError):
             return exc
+        try:
+            import asyncssh
+        except ImportError:                       # pragma: no cover
+            return _common_error(exc, self.phase)
         if isinstance(exc, asyncssh.KeyExchangeFailed) and _certificates_only(str(exc)):
             return UploadError(SFTP_CERT_ONLY, False)
         if self.untrusted or isinstance(exc, asyncssh.HostKeyNotVerifiable):

@@ -303,14 +303,20 @@ class DownloadManager:
         dest = get_destination(self._settings, destination)
         if dest is None:
             raise ValueError("Destinazione sconosciuta.")
+        local = Path(item.final_file)
+        to_local = dest.id == LOCAL_DESTINATION
+        if to_local and not local.is_file():         # nothing would be there: say so
+            raise ValueError("il file scaricato non c'è più sul disco: riscaricalo")
         self._forget_retry(item.id)
         self._uploads.forget_retry(item.id)
         item.destination, item.destination_name = dest.id, dest.name
         self._log(f"{item.pack.filename}: ora la copia va su {dest.name}")
-        local = Path(item.final_file)
-        if dest.id == LOCAL_DESTINATION and local.is_file():
+        if to_local:
+            # no copy any more: nothing of the failed one stays (found_local still says
+            # whether the file was there before; the local folder keeps it either way)
             self._set(item, State.DONE, error="", upload_failed=False, upload_temporary=False,
-                      upload_sent=0, upload_speed=0, remote_path="")
+                      upload_sent=0, upload_total=0, upload_speed=0, remote_path="",
+                      upload_waiting=False)
             self._done(item)
             return item
         self._changed(item, save=True)

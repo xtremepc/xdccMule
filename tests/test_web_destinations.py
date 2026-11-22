@@ -462,6 +462,13 @@ async def test_failed_copy_to_a_deleted_destination_goes_elsewhere(web, tmp_path
     assert r.status == 409
     assert (await c.post("/api/downloads/nessuno/destination",
                          json={"destination": d["id"]})).status == 404
+    # «Questo computer» with the file gone: refused with the reason, nothing changed
+    lost = _copy_item(c, tmp_path, "perso.mkv")
+    Path(lost.final_file).unlink()
+    r = await c.post(f"/api/downloads/{lost.id}/destination", json={"destination": "locale"})
+    assert r.status == 409
+    assert (await r.json())["error"] == "il file scaricato non c'è più sul disco: riscaricalo"
+    assert lost.state == State.ERROR and lost.upload_failed and lost.destination != "locale"
     # «Questo computer»: the file is already there, the item is done
     local = _copy_item(c, tmp_path, "qui.mkv")
     r = await c.post(f"/api/downloads/{local.id}/destination", json={"destination": "locale"})
