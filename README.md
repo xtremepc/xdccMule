@@ -150,7 +150,7 @@ del tuo Paese.
 
 ## Prove eseguite
 
-Data: 22/11/2026, macOS Apple Silicon, versione 1.3.0.
+Data: 22/11/2026, macOS Apple Silicon, versione 1.3.1 (icone colorate; il resto come la 1.3.0).
 
 - Suite di test automatici: 464 test, tutti verdi (`pytest -q -W error`), eseguita tre volte di
   fila con esito sempre verde.
@@ -161,7 +161,7 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.3.0.
   XDCC finti in locale: divisione in pezzi, controllo delle sovrapposizioni, fonti con contenuti
   diversi, ripresa dopo il riavvio, unione). **Non è stato provato con bot reali**: va verificato
   a mano (vedi sotto).
-- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.3.0-arm64.dmg`.
+- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.3.1-arm64.dmg`.
 - Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
   traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
   stata avviata, per non toccare la coda reale dell'utente; l'avvio e la chiusura dei sorgenti sono
