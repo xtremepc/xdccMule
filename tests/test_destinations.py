@@ -719,6 +719,7 @@ class FakeSmb:
         self.threads = set()
         self.closed = 0
         self.rate = None           # bytes/s: a slow link (each write waits its share)
+        self.slow_from = 0         # the rate applies from this offset on (a speed drop)
         self.stuck_send = False    # writes block like a send under smbprotocol's _sock_lock
         self.sock_down = threading.Event()      # the raw socket was shut down
         self.write_returned = threading.Event()  # the blocked write came back
@@ -786,7 +787,7 @@ class FakeSmb:
                     fake.write_returned.set()
                     from smbprotocol.exceptions import SMBConnectionClosed
                     raise SMBConnectionClosed("SMB socket was closed")
-                if fake.rate is not None:
+                if fake.rate is not None and fh.tell() >= fake.slow_from:
                     import time as _time
                     _time.sleep(len(data) / fake.rate)
                 if fake.hang_after is not None and fh.tell() >= fake.hang_after:
@@ -1006,6 +1007,7 @@ async def test_smb_send_stuck_in_the_socket_is_released(tmp_path, fake_smb, monk
     assert fake_smb.write_returned.wait(2)           # unstick freed the copy thread
     assert _time.monotonic() - start < 2 + 0.5 + 0.3
     assert fake_smb.sock_down.is_set()
+    assert src.exists() and not (fake_smb.root / "Download" / "film.mkv").exists()
 
 
 async def test_smb_stuck_send_cancelled_like_engine_stop(tmp_path, fake_smb, monkeypatch):
@@ -1026,6 +1028,7 @@ async def test_smb_stuck_send_cancelled_like_engine_stop(tmp_path, fake_smb, mon
     assert task.cancelled()
     assert fake_smb.write_returned.wait(2) and _time.monotonic() - start < 3
     assert fake_smb.sock_down.is_set()
+    assert src.exists() and not (fake_smb.root / "Download" / "film.mkv").exists()
 
 
 def test_smb_abort_without_the_socket_attribute(monkeypatch):
@@ -1051,6 +1054,29 @@ async def test_smb_slow_copy_is_not_aborted(tmp_path, fake_smb, monkeypatch):
     remote = await upload(src, _smb_dest(), "")
     assert remote.endswith(r"\film.mkv")
     assert (fake_smb.root / "Download" / "film.mkv").read_bytes() == src.read_bytes()
+
+
+async def test_smb_speed_drop_mid_copy_is_not_aborted(tmp_path, fake_smb, monkeypatch):
+    """A fast link (writes grown to the largest size) that drops to 200 KB/s: the
+    largest write still moves within STALL_TIMEOUT, the copy completes."""
+    monkeypatch.setattr(dmod, "STALL_TIMEOUT", 0.6)
+    fake_smb.rate, fake_smb.slow_from = 200 * 1024, 2_000_000
+    src = _file(tmp_path / "dl" / "film.mkv", 2_300_000)
+    await upload(src, _smb_dest(), "")
+    assert (fake_smb.root / "Download" / "film.mkv").read_bytes() == src.read_bytes()
+
+
+def test_pace_stays_small_enough():
+    """Largest write 64 KiB, sized to ~STALL_TIMEOUT/60 of transfer: a write grown on
+    a fast link is aborted only by a drop of more than ~60x."""
+    assert dmod.CHUNK <= 64 * 1024
+    pace = dmod._Pace()
+    for _ in range(20):
+        pace.done(pace.size, 0.0001)
+    assert pace.size == dmod.CHUNK
+    pace.done(pace.size, dmod.CHUNK / 1024)          # 1 KiB/s now
+    assert pace.size == dmod.SLOW_CHUNK
+    assert dmod._Pace.target() == pytest.approx(dmod.STALL_TIMEOUT / 60)
 
 
 async def test_sftp_slow_copy_is_not_aborted(tmp_path, sftp_factory, monkeypatch):

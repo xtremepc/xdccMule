@@ -65,7 +65,7 @@ TIMEOUT = 30.0                 # seconds: connection and every network operation
 STALL_TIMEOUT = TIMEOUT * 2    # a transfer with no progress for this long is aborted
 CLEANUP_TIMEOUT = 5.0          # removing the temp file after an error or a cancel
 COPY_THREADS = 4               # threads of the copy pool (MAX_UPLOADS copies + tests)
-CHUNK = 256 * 1024             # largest write (a fast link)
+CHUNK = 64 * 1024              # largest write (a fast link): small, see _Pace
 SLOW_CHUNK = 16 * 1024         # smallest write: on a slow link progress is still seen
 PROGRESS_INTERVAL = 0.25       # at most ~4 progress calls per second (+ the final one)
 MAX_NAME_TRIES = 1000          # a (1) … a (999)
@@ -817,16 +817,18 @@ def _source(src: Path | bytes):
 
 class _Pace:
     """Write size that keeps each write short: it starts at SLOW_CHUNK, doubles on a
-    fast link (up to CHUNK) and drops to what the link moves in ``target`` seconds, so
-    a slow link still shows progress well within STALL_TIMEOUT (and SMB's answer
-    timeout) while a fast one is not slowed by tiny writes."""
+    fast link (up to CHUNK) and drops to what the link moves in ``target`` seconds
+    (STALL_TIMEOUT/60), so a slow link still shows progress well within STALL_TIMEOUT
+    (and SMB's answer timeout) while a fast one is not slowed by tiny writes. A write
+    grown on a fast link outlasts STALL_TIMEOUT only after a drop of more than ~60x
+    (64 KiB at 64 KiB/s → under ~1 KiB/s) during that single write."""
 
     def __init__(self) -> None:
         self.size = SLOW_CHUNK
 
     @staticmethod
     def target() -> float:
-        return STALL_TIMEOUT / 20
+        return STALL_TIMEOUT / 60
 
     def done(self, n: int, elapsed: float) -> None:
         fit = n * self.target() / elapsed if elapsed > 0 else CHUNK
