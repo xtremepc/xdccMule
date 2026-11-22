@@ -116,18 +116,18 @@ pacchetti di sistema e le parti di Python); il programma viaggia nel pacchetto.
 bash packaging/build_linux.sh
 ```
 
-crea `dist/xdccmule-1.6.0-linux.tar.gz` (dentro: `install.sh`, il programma, `LEGGIMI.txt`).
+crea `dist/xdccmule-1.7.0-linux.tar.gz` (dentro: `install.sh`, il programma, `LEGGIMI.txt`).
 Copialo sul Raspberry con una chiavetta o con `scp`:
 
 ```
-scp dist/xdccmule-1.6.0-linux.tar.gz pi@raspberrypi.local:
+scp dist/xdccmule-1.7.0-linux.tar.gz pi@raspberrypi.local:
 ```
 
 **Installazione**, sul Raspberry:
 
 ```
-tar xzf xdccmule-1.6.0-linux.tar.gz
-cd xdccmule-1.6.0
+tar xzf xdccmule-1.7.0-linux.tar.gz
+cd xdccmule-1.7.0
 sudo bash install.sh
 ```
 
@@ -196,6 +196,71 @@ sul Raspberry collegati alla stessa rete IRC: molti server accettano poche conne
 stesso indirizzo (in casa escono tutti con lo stesso IP) e rifiutano le altre. xdccMule lo
 riconosce ("il server accetta poche connessioni dal tuo indirizzo: forse xdccMule è aperto anche
 su un altro dispositivo") e riprova dopo 5 minuti, ma intanto quella rete resta scollegata.
+
+## Android
+
+xdccMule gira anche sul telefono, in verticale: dentro l'app ci sono lo stesso motore e la stessa
+pagina della versione web, raggiungibile solo dal telefono stesso (`127.0.0.1`, con una chiave
+nuova a ogni avvio: niente password da creare, nessun altro dispositivo può entrare). Il telefono
+si collega a IRC da solo, anche a schermo spento, senza un computer acceso. Dati propri: coda,
+archivio e impostazioni non sono condivisi con l'app per Mac né con il Raspberry.
+
+**Requisiti.** Android 10 o successivo, telefono a **64 bit** (ARM64: quasi tutti i telefoni dal
+2017). Sui telefoni a 32 bit l'app non si installa.
+
+**Costruire l'APK**, sul Mac (serve Android Studio con l'SDK Android 36 e i build-tools):
+
+```
+bash packaging/build_android.sh
+```
+
+crea `dist/xdccMule-1.7.0.apk`. La prima volta crea anche la chiave di firma in
+`~/.xdccmule-android` (`firma.jks` e `firma.properties`) e poi la riusa. **Fai una copia di
+questa cartella** (chiavetta, disco di backup): senza la stessa chiave gli APK futuri non si
+installano sopra quello vecchio, e per aggiornare bisognerebbe disinstallare l'app perdendo coda e
+impostazioni. Lo script non crea mai una chiave nuova se trova quella vecchia incompleta.
+
+**Copiare l'APK sul telefono**, in uno di questi modi:
+- con il cavo USB: copia il file nella cartella Download del telefono (sul Mac serve un programma
+  come Android File Transfer o OpenMTP);
+- con un servizio cloud (Google Drive, iCloud Drive…) o mandandolo a te stesso, poi aprilo dal
+  telefono;
+- con `adb install dist/xdccMule-1.7.0.apk` (debug USB attivo nelle Opzioni sviluppatore).
+
+**Installare.** Apri il file `.apk` dal telefono. Android chiede di consentire l'installazione da
+fonti sconosciute all'app con cui l'hai aperto (File, Chrome, Drive…): consentila, torna indietro
+e premi Installa. Play Protect può avvisare che l'app non è nota: scegli di installarla comunque.
+
+**Permessi.** Al primo avvio l'app chiede di mostrare le notifiche (Android 13 e successivi):
+consentilo, è la notifica che tiene acceso xdccMule. Su Android 10 chiede anche l'accesso ai file,
+per scrivere nella cartella Download.
+
+**La notifica fissa.** Mentre xdccMule è acceso resta una notifica "xdccMule · in attesa" (o
+"xdccMule · 2 download in corso · 1.2 MB/s"). Con Home o Indietro l'app va in secondo piano ma
+**il motore resta acceso** e la notifica resta "in attesa", finché premi **Esci** nella notifica o
+togli l'app dalle app recenti. Esci salva la coda e chiude tutto (con una copia sul NAS in corso
+può volerci un po': la notifica dice "chiusura in corso…"). Tolta dalle recenti, con niente in
+corso o in coda, si ferma da sola dopo un minuto; con download in corso continua fino alla fine.
+Mentre scarica il telefono non si addormenta.
+
+**Dove finiscono i file.** Nella cartella **Download/xdccMule** del telefono: compaiono subito
+nelle app File, Galleria e nei lettori. Le destinazioni di rete (NAS) funzionano come nella
+versione web: il file viene copiato e, se non chiedi di tenerlo, tolto dal telefono.
+
+**Aggiornare.** Costruisci il nuovo APK (con la stessa chiave), copialo e aprilo: Android lo
+installa sopra il vecchio e coda, archivio e impostazioni restano. Prima premi Esci nella notifica.
+
+**Ottimizzazione della batteria.** Alcuni produttori (Xiaomi, Huawei, Samsung, Oppo, OnePlus…)
+chiudono le app in secondo piano anche con la notifica fissa. Se i download si fermano a schermo
+spento, apri Impostazioni → App → xdccMule → Batteria e scegli "Senza restrizioni" (o togli
+l'ottimizzazione); su alcuni telefoni serve anche consentire l'avvio automatico o "bloccare" l'app
+nelle recenti. Indicazioni per marca su [dontkillmyapp.com](https://dontkillmyapp.com).
+
+**Se non parte.** La pagina mostra l'errore con il pulsante **Riprova**, e la notifica sparisce.
+Se la cartella Download non è scrivibile, l'errore lo dice con il percorso.
+
+**Telefono e altri insieme.** Come per Mac e Raspberry: non tenere collegati alla stessa rete IRC
+nello stesso momento il telefono e gli altri, il server potrebbe rifiutare la seconda connessione.
 
 ## Destinazioni di rete
 
@@ -402,7 +467,7 @@ bash packaging/build_mac.sh
 Serve il `.venv` con il gruppo `desktop` (PySide6, qasync) e PyInstaller (gruppo `dev`):
 se mancano, lo script li installa con `.venv/bin/pip install -e '.[dev,desktop]'`.
 
-Produce `dist/xdccMule.app` e `dist/xdccMule-1.6.0-arm64.dmg` (con dentro l'app, il collegamento
+Produce `dist/xdccMule.app` e `dist/xdccMule-1.7.0-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
 `.venv/bin/python packaging/make_icons.py`.
 
@@ -424,7 +489,14 @@ del tuo Paese.
 
 ## Prove eseguite
 
-Data: 22/11/2026, macOS Apple Silicon, versione 1.6.0 (app Mac come la 1.3.x, più la versione web, le destinazioni di rete e l'installazione su Raspberry e Debian).
+Data: 22/11/2026, macOS Apple Silicon, versione 1.7.0 (app Mac come la 1.3.x, più la versione web, le destinazioni di rete, l'installazione su Raspberry e Debian e l'app Android).
+
+- App Android: provata sull'emulatore (Android 15): la pagina si apre con la chiave,
+  il servizio resta acceso 75 secondi a schermo spento, Esci lo ferma, riaprendo l'app riparte,
+  la tastiera ridimensiona la pagina. Nessuna rete IRC vera e nessun download nella prova.
+  **Non è stata provata su un telefono vero**: vanno verificati a mano un download a schermo
+  spento (anche la velocità), la copia sul NAS, Esci durante una copia e l'aggiornamento sopra
+  un APK già installato.
 
 - Installazione su Raspberry e Debian: provati con test automatici la costruzione del pacchetto,
   gli argomenti che `avvia` passa al programma, le direttive del servizio e i controlli delle
@@ -441,7 +513,7 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.6.0 (app Mac come la 1.3.x, pi
   asyncssh per SFTP, SMB con un client sostituito da una cartella) e con la demo. **Non sono
   state provate con un NAS vero**, né con un SMB reale: va verificato a mano (aggiungi una
   destinazione, «Prova connessione», un download di prova, controlla il file sul NAS).
-- Suite di test automatici: 827 test verdi e 5 saltati (le prove `shellcheck`, che qui non è
+- Suite di test automatici: 872 test verdi e 5 saltati (le prove `shellcheck`, che qui non è
   installato) con `pytest -q -W error`, su Python 3.13 e su Python 3.11.
 - Novità: l'elenco è stato letto da una risposta reale di xdccmule.org del 22/11/2026 (salvata in
   `tests/data/news_full.txt`) e il lettore è provato su quel testo; le quattro pagine sono state
@@ -450,8 +522,9 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.6.0 (app Mac come la 1.3.x, pi
   XDCC finti in locale: divisione in pezzi, controllo delle sovrapposizioni, fonti con contenuti
   diversi, ripresa dopo il riavvio, unione). **Non è stato provato con bot reali**: va verificato
   a mano (vedi sotto).
-- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.6.0-arm64.dmg`;
-  `bash packaging/build_linux.sh` produce `xdccmule-1.6.0-linux.tar.gz`.
+- Costruzione: `bash packaging/build_android.sh` produce `xdccMule-1.7.0.apk` e
+  `bash packaging/build_linux.sh` produce `xdccmule-1.7.0-linux.tar.gz`; `bash packaging/build_mac.sh`
+  è stato eseguito sulla 1.6.0 e non rilanciato per la 1.7.0 (impacchettamento Mac invariato).
 - Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
   traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
   stata avviata, per non toccare la coda reale dell'utente; l'avvio e la chiusura dei sorgenti sono

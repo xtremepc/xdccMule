@@ -3,15 +3,16 @@
 ## Dove si trova
 Cartella del progetto: `/Users/carlo.alberto/Documents/PROGETTI-VibeCoding/xdccMule`
 
-- `dist/xdccMule-1.6.0-arm64.dmg` — app per Mac (la più recente; le altre .dmg sono versioni vecchie)
-- `dist/xdccmule-1.6.0-linux.tar.gz` — pacchetto per Raspberry e Debian (si crea con
+- `dist/xdccMule-1.7.0-arm64.dmg` — app per Mac (la più recente; le altre .dmg sono versioni vecchie)
+- `dist/xdccmule-1.7.0-linux.tar.gz` — pacchetto per Raspberry e Debian (si crea con
   `bash packaging/build_linux.sh`)
+- `dist/xdccMule-1.7.0.apk` — app per Android (si crea con `bash packaging/build_android.sh`)
 - `README.md` — istruzioni complete
 - `src/xdccmule/` — codice del programma
 - I file scaricati finiscono in `~/Downloads/xdccMule` (cambiabile nelle Impostazioni)
 
 ## App per Mac
-1. Apri `dist/xdccMule-1.6.0-arm64.dmg`.
+1. Apri `dist/xdccMule-1.7.0-arm64.dmg`.
 2. Trascina xdccMule in Applicazioni.
 3. La prima volta macOS la blocca perché non è firmata: prova ad aprirla, poi vai in
    **Impostazioni di Sistema → Privacy e sicurezza**, in fondo premi **Apri comunque** e conferma
@@ -50,12 +51,12 @@ dopo una copia verificata, a meno che tu scelga "Tieni anche una copia sul disco
    ```
    cd ~/Documents/PROGETTI-VibeCoding/xdccMule
    bash packaging/build_linux.sh
-   scp dist/xdccmule-1.6.0-linux.tar.gz pi@raspberrypi.local:
+   scp dist/xdccmule-1.7.0-linux.tar.gz pi@raspberrypi.local:
    ```
 2. Sul Raspberry (serve internet durante l'installazione):
    ```
-   tar xzf xdccmule-1.6.0-linux.tar.gz
-   cd xdccmule-1.6.0
+   tar xzf xdccmule-1.7.0-linux.tar.gz
+   cd xdccmule-1.7.0
    sudo bash install.sh
    ```
    La prima volta chiede la cartella dei download (predefinita `/srv/xdccmule`).
@@ -73,3 +74,30 @@ dopo una copia verificata, a meno che tu scelga "Tieni anche una copia sul disco
 - Su un sistema a 32 bit qualcosa può mancare (di solito SFTP): lo script lo dice alla fine.
 
 Dettagli in `README.md`, sezione "Raspberry e Debian", e in `LEGGIMI.txt` dentro il pacchetto.
+
+## Android (sul telefono)
+Solo telefoni a 64 bit con Android 10 o successivo.
+
+1. Sul Mac crea l'APK (serve Android Studio con l'SDK 36):
+   ```
+   cd ~/Documents/PROGETTI-VibeCoding/xdccMule
+   bash packaging/build_android.sh
+   ```
+   Esce `dist/xdccMule-1.7.0.apk`.
+2. **Fai un backup della cartella `~/.xdccmule-android`** (la chiave di firma): senza, gli APK
+   futuri non si installano sopra quello vecchio.
+3. Copia l'APK sul telefono: con il cavo USB nella cartella Download, con un cloud (Drive,
+   iCloud…), oppure con `adb install dist/xdccMule-1.7.0.apk`.
+4. Sul telefono apri il file, consenti l'installazione da fonti sconosciute all'app che lo apre
+   (File, Chrome…) e premi Installa. Al primo avvio consenti le notifiche.
+
+- La pagina è la stessa della versione web, senza password (entra solo il telefono stesso).
+- I file finiscono in **Download/xdccMule** sul telefono.
+- Con Home o Indietro xdccMule resta acceso: la notifica resta "xdccMule · in attesa" finché premi
+  **Esci** nella notifica o togli l'app dalle app recenti. Esci salva la coda.
+- Se i download si fermano a schermo spento: Impostazioni → App → xdccMule → Batteria →
+  "Senza restrizioni" (alcune marche chiudono le app per risparmiare batteria).
+- **Aggiornare:** premi Esci, poi installa il nuovo APK sopra il vecchio: dati e coda restano.
+- Se qualcosa non va la pagina mostra l'errore e il pulsante **Riprova**.
+
+Dettagli in `README.md`, sezione "Android".
