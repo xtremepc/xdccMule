@@ -47,6 +47,7 @@ class Servizio:
         self._fermare = threading.Event()
         self._chiave: str | None = None
         self._porta: int | None = None
+        self._errore: str | None = None              # the engine stopped by itself after starting
 
     # ------------------------------------------------------------------ start
     def avvia(self, timeout: float = 30) -> dict:
@@ -58,6 +59,7 @@ class Servizio:
         self._fermare.clear()
         self._loop = self._stop = None
         self._porta = None
+        self._errore = None
         self._chiave = secrets.token_urlsafe(32)         # new at every start
         ready = threading.Event()
         result: dict = {}
@@ -68,6 +70,10 @@ class Servizio:
             ready.set()
 
         def on_error(msg: str) -> None:
+            if ready.is_set() and "porta" in result:    # it was running: tell stato()
+                if not self._fermare.is_set():
+                    self._errore = self._errore or msg
+                return
             result.setdefault("errore", msg)
             ready.set()
 
@@ -78,17 +84,19 @@ class Servizio:
                 log.exception("motore Android fermato da un errore")
                 on_error(f"Avvio di xdccMule non riuscito: {e}")
             finally:
+                if "porta" in result and not self._fermare.is_set() and self._errore is None:
+                    self._errore = "xdccMule si è fermato da solo: riapri l'app per riavviarlo."
                 self._porta = None
                 ready.set()
 
         self._thread = threading.Thread(target=run, name="xdccmule-motore", daemon=True)
         self._thread.start()
         if not ready.wait(timeout):
-            self.ferma()
+            self.ferma(timeout=5)                       # do not hold the caller much longer
             return {"errore": f"xdccMule non si è avviato entro {timeout:g} secondi."}
         if "porta" in result and "errore" not in result:
             return {"porta": result["porta"], "chiave": self._chiave}
-        self._thread.join(10)
+        self._thread.join(5)
         return {"errore": result.get("errore") or "Avvio di xdccMule non riuscito."}
 
     async def _main(self, on_ready, on_error) -> None:
@@ -124,8 +132,12 @@ class Servizio:
             log.exception("avviso del file completato non riuscito: %s", path)
 
     # ------------------------------------------------------------------ stop
-    def ferma(self, timeout: float = 60) -> None:
-        """Stop and wait: the queue is saved, the data folder unlocked."""
+    def ferma(self, timeout: float = 60) -> bool:
+        """Stop and wait: the queue is saved, the data folder unlocked.
+
+        True when the engine is no longer running (stopped cleanly or never started), False
+        when it is still stopping after ``timeout`` seconds or this is the engine's own thread.
+        """
         self._fermare.set()
         loop, stop = self._loop, self._stop
         if loop is not None and stop is not None:
@@ -134,14 +146,24 @@ class Servizio:
             except RuntimeError:                        # the loop has already closed
                 pass
         thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout)
-            if thread.is_alive():
-                log.warning("il motore non si è fermato entro %g secondi", timeout)
+        if thread is None or not thread.is_alive():
+            return True
+        if thread is threading.current_thread():
+            return False
+        thread.join(timeout)
+        if thread.is_alive():
+            log.warning("il motore non si è fermato entro %g secondi", timeout)
+            return False
+        return True
 
     # ------------------------------------------------------------------ status
     def stato(self) -> dict:
-        """``{"attivi", "in_coda", "velocita"}`` for the notification (any thread)."""
+        """``{"attivi", "in_coda", "velocita"}`` for the notification (any thread).
+
+        With ``"errore"`` (Italian) too when the engine stopped by itself after starting.
+        """
+        if self._errore is not None:
+            return {**_IDLE, "errore": self._errore}
         loop, engine = self._loop, self.motore
         if loop is None or engine is None or self._porta is None or loop.is_closed():
             return dict(_IDLE)

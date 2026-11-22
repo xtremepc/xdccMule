@@ -54,8 +54,8 @@ else:
         info_plist={
             "CFBundleName": "xdccMule",
             "CFBundleDisplayName": "xdccMule",
-            "CFBundleShortVersionString": "1.6.0",
-            "CFBundleVersion": "1.6.0",
+            "CFBundleShortVersionString": "1.7.0",
+            "CFBundleVersion": "1.7.0",
             "NSHighResolutionCapable": True,
         },
     )

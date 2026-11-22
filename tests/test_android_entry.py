@@ -247,3 +247,60 @@ def test_on_file_done_gets_the_local_path_and_its_errors_are_logged(tmp_path, ca
     finally:
         _in_thread(s.ferma)
 
+
+
+def test_ferma_says_whether_the_engine_stopped(tmp_path):
+    s = _servizio(tmp_path)
+    assert _in_thread(s.ferma) is True                       # never started: nothing running
+    assert "porta" in _in_thread(s.avvia)
+    assert _in_thread(s.ferma) is True
+    assert _in_thread(s.ferma) is True                       # twice is fine
+
+
+def test_ferma_false_while_the_engine_is_still_stopping(tmp_path, monkeypatch):
+    from xdccmule.android import Servizio
+
+    async def stubborn(self, on_ready, on_error):          # ignores the stop for a while
+        self._loop = asyncio.get_running_loop()
+        self._stop = asyncio.Event()
+        on_ready(1234)
+        await asyncio.sleep(1.5)
+    monkeypatch.setattr(Servizio, "_main", stubborn)
+    s = _servizio(tmp_path)
+    assert "porta" in _in_thread(s.avvia)
+    assert _in_thread(s.ferma, 0.1) is False
+    assert _in_thread(s.ferma, 10) is True
+
+
+def test_stato_reports_an_engine_that_stopped_by_itself(tmp_path):
+    s = _servizio(tmp_path)
+    assert "porta" in _in_thread(s.avvia)
+    _on_loop(s, lambda: s._stop.set())                       # not through ferma()
+    s._thread.join(30)
+    assert not s._thread.is_alive()
+    st = s.stato()
+    assert st["attivi"] == 0 and st["in_coda"] == 0
+    assert "fermato" in st["errore"]
+    assert "porta" in _in_thread(s.avvia)                    # a new start clears it
+    try:
+        assert "errore" not in s.stato()
+    finally:
+        _in_thread(s.ferma)
+    assert "errore" not in s.stato()                         # stopped on purpose
+
+
+def test_avvia_does_not_wait_much_past_its_timeout(tmp_path, monkeypatch):
+    import time
+    from xdccmule.android import Servizio
+
+    async def never_ready(self, on_ready, on_error):
+        self._loop = asyncio.get_running_loop()
+        self._stop = asyncio.Event()
+        await self._stop.wait()
+    monkeypatch.setattr(Servizio, "_main", never_ready)
+    s = _servizio(tmp_path)
+    t0 = time.monotonic()
+    out = _in_thread(s.avvia, 0.5)
+    assert time.monotonic() - t0 < 4
+    assert set(out) == {"errore"} and "0.5 secondi" in out["errore"]
+    assert not s._thread.is_alive()
