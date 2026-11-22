@@ -8,8 +8,9 @@ used: the desktop app runs without them.
 Copies write ``<name>.parte-xdccmule`` first, check the remote size, then rename to the
 first free name (``a.mkv``, ``a (1).mkv`` …): never overwrite, never a half file under
 the final name. Two copies of the same name to the same folder run one after the other.
-Blocking libraries (ftplib, smbclient, local copy) run in a thread that stops between
-chunks when the asyncio task is cancelled.
+Blocking libraries (ftplib, smbclient, local copy) run in a thread of their own pool
+(``xdcc-copy``, never the default executor) that stops between chunks when the asyncio
+task is cancelled. A transfer that makes no progress for STALL_TIMEOUT is aborted.
 
 Errors are ``UploadError`` with an Italian ``reason`` (never a secret) and ``temporary``:
 a network problem is worth retrying, wrong credentials or a folder that cannot be
@@ -28,6 +29,7 @@ import asyncio
 import contextlib
 import errno
 import ftplib
+import functools
 import hashlib
 import io
 import logging
@@ -40,6 +42,7 @@ import string
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
@@ -59,7 +62,9 @@ TEMP_SUFFIX = ".parte-xdccmule"
 NAME_MAX = 60
 NAME_BYTES = 255               # file name limit (UTF-8 bytes; SMB: 255 UTF-16 units, looser)
 TIMEOUT = 30.0                 # seconds: connection and every network operation
+STALL_TIMEOUT = TIMEOUT * 2    # a transfer with no progress for this long is aborted
 CLEANUP_TIMEOUT = 5.0          # removing the temp file after an error or a cancel
+COPY_THREADS = 4               # threads of the copy pool (MAX_UPLOADS copies + tests)
 CHUNK = 256 * 1024
 PROGRESS_INTERVAL = 0.25       # at most ~4 progress calls per second (+ the final one)
 MAX_NAME_TRIES = 1000          # a (1) … a (999)
@@ -67,6 +72,10 @@ OK_MESSAGE = "Connessione riuscita"
 SOURCE_GONE = "il file da copiare non è più sul disco locale"
 SFTP_UNCONFIRMED = "impronta del server non ancora confermata: usa «Prova connessione»"
 SFTP_CHANGED = "l'impronta del server è cambiata"
+SFTP_CERT_ONLY = ("il server usa certificati SSH: non supportati, usa una chiave del "
+                  "server")
+FTP_NO_SIZE = "il server FTP non permette di verificare la dimensione"
+SSHKEYS_HINT = "pip install 'xdccmule[sshkeys]'"
 TLS_UNVERIFIED = ("certificato del server non verificabile: usa «Prova connessione» "
                   "per fidarti")
 TLS_CHANGED = "il certificato del server è cambiato"
@@ -78,6 +87,45 @@ TRUST_CHANGED = ("L'impronta del server è cambiata: se non l'hai cambiato tu, q
                  "potrebbe spacciarsi per lui")
 
 ProgressCallback = Callable[[int, int], None]
+
+# blocking destination work never runs in the default executor (web password hashing,
+# multi-source joins): a dead NAS must not starve them
+_EXECUTOR = ThreadPoolExecutor(max_workers=COPY_THREADS, thread_name_prefix="xdcc-copy")
+
+
+async def _to_thread(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(
+        _EXECUTOR, functools.partial(fn, *args))
+
+
+def _side_thread(fn) -> asyncio.Future:
+    """Run ``fn`` in a new daemon thread (aborting a stuck copy must not queue behind
+    the stuck threads of the pool)."""
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
+
+    def settle(result, exc) -> None:
+        if fut.done():
+            return
+        if exc is not None:
+            fut.set_exception(exc)
+        else:
+            fut.set_result(result)
+
+    def run() -> None:
+        try:
+            result, exc = fn(), None
+        except BaseException as e:      # handed to the future
+            result, exc = None, e
+        with contextlib.suppress(RuntimeError):     # the loop is gone
+            loop.call_soon_threadsafe(settle, result, exc)
+
+    threading.Thread(target=run, name="xdcc-copy-abort", daemon=True).start()
+    return fut
+
+
+def stalled_message() -> str:
+    return f"connessione interrotta (nessun dato da {max(1, round(STALL_TIMEOUT))} s)"
 
 _CTRL = re.compile(r"[\x00-\x1f\x7f]")
 _SHARE_BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f]')
@@ -301,8 +349,8 @@ def _key_message(exc: Exception) -> str:
     """Italian text for an asyncssh key import error (its message has no secret)."""
     text = str(exc).lower()
     if "bcrypt" in text:       # encrypted OpenSSH keys need the bcrypt package
-        return ("Chiave privata cifrata in formato OpenSSH non supportata: "
-                "togli la passphrase o usa il formato PEM")
+        return ("Chiave privata cifrata in formato OpenSSH: serve il componente bcrypt "
+                f"({SSHKEYS_HINT}), oppure togli la passphrase o usa il formato PEM")
     if "passphrase must be specified" in text:
         return "La chiave privata richiede la passphrase"
     if type(exc).__name__ == "KeyEncryptionError" or "decrypt" in text or \
@@ -324,7 +372,7 @@ async def key_problem(dest: Destination) -> str:
     if not dest.key.strip():
         return ""
     try:
-        await asyncio.to_thread(_import_key, dest.key, dest.passphrase)
+        await _to_thread(_import_key, dest.key, dest.passphrase)
     except UploadError as e:
         return e.reason
     return ""
@@ -413,6 +461,9 @@ class _Ops:
 
     async def open(self) -> None: ...
     async def close(self) -> None: ...
+    async def unstick(self) -> None:
+        """After a stalled transfer was cancelled: break what still hangs, so that the
+        cleanup can run."""
     async def makedirs(self, parts: list[str]) -> None: ...
     async def exists(self, parts: list[str], name: str) -> bool: ...
     async def put(self, src: Path | bytes, parts: list[str], name: str,
@@ -537,7 +588,7 @@ async def upload(local: Path, dest: Destination, subdir: str = "",
                 await ops.makedirs(parts)
                 ops.phase = "write"
                 written = True
-                await ops.put(local, parts, temp, rep.update)
+                await _put_watched(ops, local, parts, temp, rep)
                 if await ops.size(parts, temp) != total:
                     raise UploadError("la copia sulla destinazione è incompleta", True)
                 ops.phase = "rename"
@@ -558,6 +609,38 @@ async def upload(local: Path, dest: Destination, subdir: str = "",
         await _quietly(ops.close())
     rep.finish()
     return ops.display(parts, final)
+
+
+async def _put_watched(ops: _Ops, local: Path, parts: list[str], temp: str,
+                       rep: _Progress) -> None:
+    """``ops.put`` aborted (temporary UploadError) when no byte goes through for
+    STALL_TIMEOUT: a server that stops answering mid-transfer."""
+    last = [time.monotonic()]
+
+    def report(sent: int) -> None:
+        last[0] = time.monotonic()
+        rep.update(sent)
+
+    task = asyncio.ensure_future(ops.put(local, parts, temp, report))
+    try:
+        while True:
+            left = STALL_TIMEOUT - (time.monotonic() - last[0])
+            if left <= 0:
+                break
+            done, _ = await asyncio.wait({task}, timeout=left)
+            if done:
+                return task.result()
+    except asyncio.CancelledError:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+        raise
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+    log.info("copia su %s ferma da %.0f s: interrotta", label(ops.dest), STALL_TIMEOUT)
+    await ops.unstick()
+    raise UploadError(stalled_message(), True)
 
 
 async def test(dest: Destination, trust: str = "") -> ProbeResult:
@@ -637,7 +720,7 @@ class _ThreadOps(_Ops):
     async def _run(self, fn, *args, cancel: threading.Event | None = None):
         if self._stuck:
             raise UploadError("connessione interrotta", True)
-        task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        task = asyncio.ensure_future(_to_thread(fn, *args))
         self._pending = task
         try:
             return await asyncio.shield(task)
@@ -661,10 +744,20 @@ class _ThreadOps(_Ops):
         if not self._stuck:
             await self._run(self._close)
             return
-        aborting = asyncio.ensure_future(asyncio.to_thread(self._abort))
+        await self._break()
+
+    async def _break(self) -> None:
+        aborting = _side_thread(self._abort)
         aborting.add_done_callback(_consume)
         waiting = {aborting} | ({self._pending} if self._pending else set())
         await asyncio.wait(waiting, timeout=CLEANUP_TIMEOUT)
+
+    async def unstick(self) -> None:
+        if not self._stuck:
+            return
+        await self._break()
+        if self._pending is None or self._pending.done():
+            self._stuck = False                  # the thread is free: cleanup can run
 
     async def makedirs(self, parts):
         await self._run(self._makedirs, parts)
@@ -795,14 +888,27 @@ def _cert_fp(sock: ssl.SSLSocket) -> str:
     return tls_fingerprint_of(der) if der else ""
 
 
+class _FTP(ftplib.FTP):
+    """Remembers the data connection: a stuck transfer is broken from outside."""
+
+    data_conn = None
+
+    def ntransfercmd(self, cmd, rest=None):
+        conn, size = super().ntransfercmd(cmd, rest)
+        self.data_conn = conn
+        return conn, size
+
+
 class _FTP_TLS(ftplib.FTP_TLS):
     """FTP_TLS that reuses the TLS session on data connections (vsftpd's
     require_ssl_reuse) and checks their certificate against the pinned fingerprint."""
 
     pin = ""
+    data_conn = None
 
     def ntransfercmd(self, cmd, rest=None):
         conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
+        self.data_conn = conn
         if self._prot_p:
             try:
                 conn = self.context.wrap_socket(
@@ -813,6 +919,7 @@ class _FTP_TLS(ftplib.FTP_TLS):
             except BaseException:
                 conn.close()
                 raise
+            self.data_conn = conn
         return conn, size
 
 
@@ -823,6 +930,7 @@ class _FtpOps(_ThreadOps):
         self._connecting: ftplib.FTP | None = None
         self.home = ""
         self._dirty = False       # a transfer broke: the control channel is out of step
+        self._stored: tuple[str, str, int] | None = None   # last STOR: path, reply, bytes
 
     def _pin_value(self) -> str:
         return self.trust or self.dest.tls_fingerprint
@@ -847,7 +955,7 @@ class _FtpOps(_ThreadOps):
                            timeout=timeout)
             ftp.pin = pin
         else:
-            ftp = ftplib.FTP(timeout=timeout)
+            ftp = _FTP(timeout=timeout)
         self._connecting = ftp
         try:
             self.phase = "connect"
@@ -913,8 +1021,9 @@ class _FtpOps(_ThreadOps):
 
     def _abort(self):
         for ftp in (self.ftp, self._connecting):
-            sock = getattr(ftp, "sock", None)
-            if sock is not None:
+            for sock in (getattr(ftp, "data_conn", None), getattr(ftp, "sock", None)):
+                if sock is None:
+                    continue
                 try:
                     sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
@@ -968,13 +1077,55 @@ class _FtpOps(_ThreadOps):
             sent += len(block)
             chunk_done(sent)
 
+        path = self._path(parts, name)
+        self._stored = None
         with _source(src) as fin:
             self._dirty = True
-            self.ftp.storbinary(f"STOR {self._path(parts, name)}", fin, CHUNK, callback)
+            reply = self.ftp.storbinary(f"STOR {path}", fin, CHUNK, callback)
             self._dirty = False
+        self._stored = (path, reply or "", sent)
 
     def _size(self, parts, name):
-        return self.ftp.size(self._path(parts, name))
+        """SIZE, else MLST, else the listing; a server with none of them: the bytes
+        sent, but only when the transfer ended with 226 (complete)."""
+        path = self._path(parts, name)
+        size = None
+        with contextlib.suppress(ftplib.error_perm, ftplib.error_reply, ValueError):
+            size = self.ftp.size(path)
+        if size is None:
+            size = self._mlst_size(path)
+        if size is None:
+            size = self._list_size(parts, name)
+        if size is not None:
+            return size
+        stored = self._stored
+        if stored and stored[0] == path and stored[1].startswith("226"):
+            return stored[2]
+        raise UploadError(FTP_NO_SIZE, False)
+
+    def _mlst_size(self, path):
+        try:
+            reply = self.ftp.sendcmd(f"MLST {path}")
+        except (ftplib.error_perm, ftplib.error_temp, ftplib.error_reply):
+            return None
+        found = re.search(r"(?i)(?:^|[\s;])size=(\d+)", reply)
+        return int(found.group(1)) if found else None
+
+    def _list_size(self, parts, name):
+        lines: list[str] = []
+        try:
+            self.ftp.retrlines(f"LIST {self._list_path(parts)}", lines.append)
+        except (ftplib.error_perm, ftplib.error_temp, ftplib.error_reply):
+            return None
+        for line in lines:
+            unix = line.split(None, 8)            # -rw-r--r-- 1 u g SIZE Mon DD HH:MM name
+            if len(unix) == 9 and unix[0][:1] == "-" and unix[4].isdigit() and \
+                    unix[8] == name:
+                return int(unix[4])
+            dos = line.split(None, 3)             # 11-22-26  10:00AM  SIZE name
+            if len(dos) == 4 and dos[2].isdigit() and dos[3] == name:
+                return int(dos[2])
+        return None
 
     def _rename(self, parts, old, new):
         self.ftp.rename(self._path(parts, old), self._path(parts, new))
@@ -1013,7 +1164,14 @@ class _FtpOps(_ThreadOps):
         return _common_error(exc, self.phase)
 
 
+def _smb_env() -> None:
+    """Every SMB answer within TIMEOUT (smbprotocol waits 600 s by default; read when
+    a connection is created)."""
+    os.environ.setdefault("SMB_EXPERIMENTAL_TRANSPORT_RECEIVE_TIMEOUT", str(int(TIMEOUT)))
+
+
 def _smbclient():
+    _smb_env()
     try:
         import smbclient
     except ImportError:
@@ -1039,6 +1197,7 @@ class _SmbOps(_ThreadOps):
         return "\\".join([f"\\\\{self.dest.host.strip()}", self.dest.share.strip(), *items])
 
     def _open(self):
+        _smb_env()
         self.smb = _smbclient()
         self.smb.register_session(self.dest.host.strip(), connection_timeout=TIMEOUT,
                                   **self._kw())
@@ -1139,6 +1298,21 @@ def _asyncssh():
     return asyncssh
 
 
+def _plain_host_key_algs(asyncssh) -> list[str]:
+    """Plain host keys only: a fingerprint can be pinned, an SSH certificate cannot
+    (a server with both is reached with its plain key)."""
+    from asyncssh.public_key import get_default_public_key_algs
+    return [a.decode("ascii") for a in get_default_public_key_algs()]
+
+
+def _certificates_only(text: str) -> bool:
+    """A key exchange that failed because the server offers only SSH certificates as
+    host keys (seen by us, or reported by an asyncssh server)."""
+    if "compatible server host key" in text:
+        return True
+    return "host key" in text and "-cert-v01@openssh.com" in text.rsplit("received", 1)[-1]
+
+
 class _SftpOps(_Ops):
     def __init__(self, dest: Destination) -> None:
         super().__init__(dest)
@@ -1148,7 +1322,7 @@ class _SftpOps(_Ops):
     async def open(self):
         asyncssh = _asyncssh()
         d = self.dest
-        keys = [await asyncio.to_thread(_import_key, d.key, d.passphrase)] \
+        keys = [await _to_thread(_import_key, d.key, d.passphrase)] \
             if d.key.strip() else None
         expected = self.trust or d.host_key
         ops = self
@@ -1166,7 +1340,7 @@ class _SftpOps(_Ops):
             self.conn, _ = await asyncssh.create_connection(
                 _Client, d.host.strip(), port_of(d), username=d.user.strip(),
                 password=d.password or None, client_keys=keys, known_hosts=([], [], []),
-                server_host_key_algs="default", config=None, agent_path=None,
+                server_host_key_algs=_plain_host_key_algs(asyncssh), config=None, agent_path=None,
                 connect_timeout=TIMEOUT, login_timeout=TIMEOUT, keepalive_interval=15)
             self.sftp = await self.conn.start_sftp_client()
 
@@ -1204,14 +1378,14 @@ class _SftpOps(_Ops):
             return await self.sftp.exists(self._path(parts, name))
 
     async def put(self, src, parts, name, report):
-        fin = await asyncio.to_thread(_source, src)
+        fin = await _to_thread(_source, src)
         try:
             async with asyncio.timeout(TIMEOUT):
                 remote = await self.sftp.open(self._path(parts, name), "wb")
             try:
                 sent = 0
                 while True:
-                    block = await asyncio.to_thread(fin.read, CHUNK)
+                    block = await _to_thread(fin.read, CHUNK)
                     if not block:
                         break
                     async with asyncio.timeout(TIMEOUT):
@@ -1242,6 +1416,8 @@ class _SftpOps(_Ops):
         import asyncssh
         if isinstance(exc, UploadError):
             return exc
+        if isinstance(exc, asyncssh.KeyExchangeFailed) and _certificates_only(str(exc)):
+            return UploadError(SFTP_CERT_ONLY, False)
         if self.untrusted or isinstance(exc, asyncssh.HostKeyNotVerifiable):
             changed = self.dest.host_key or self.trust
             return UploadError(SFTP_CHANGED if changed else SFTP_UNCONFIRMED, False)

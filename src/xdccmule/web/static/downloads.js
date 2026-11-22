@@ -1,6 +1,6 @@
 // Download page: the queue (rows updated in place), the pieces bar and the sources panel
 // of the selected download (under the queue on a wide screen, a slide-up sheet on a phone).
-import { $, h, clear, setText, kindIcon } from "./dom.js";
+import { $, h, clear, setText, kindIcon, destBadge, destSummary } from "./dom.js";
 import { post } from "./api.js";
 
 const STOPPABLE = new Set(["waiting", "connecting", "requested", "bot_queue", "downloading", "uploading"]);
@@ -17,7 +17,8 @@ let frame = 0;
 function updateBar(track, item) {
   const copying = item.state_key === "uploading" || !!item.upload_failed;
   const failed = !!item.upload_failed;
-  const sig = copying ? `copy${item.upload_percent}${failed ? "f" : ""}`
+  const waiting = !failed && !!item.upload_waiting;
+  const sig = copying ? `copy${item.upload_percent}${failed ? "f" : waiting ? "w" : ""}`
     : JSON.stringify(item.spans) + item.percent;
   if (track._sig === sig) return;
   track._sig = sig;
@@ -28,7 +29,7 @@ function updateBar(track, item) {
     span.style.left = "0";
     span.style.width = failed ? "100%" : `${item.upload_percent}%`;
     track.append(span, h("span", { class: "pieces-label" },
-      failed ? "copia non riuscita" : `copia ${item.upload_percent}%`));
+      failed ? "copia non riuscita" : waiting ? "copia in attesa" : `copia ${item.upload_percent}%`));
     track.setAttribute("aria-valuenow", String(item.upload_percent));
     track.setAttribute("aria-label", `Copia su ${item.destination_name}`);
     return;
@@ -48,8 +49,8 @@ function updateBar(track, item) {
 // ---------------------------------------------------------------------- queue rows
 function primaryAction(item) {
   if (STOPPABLE.has(item.state_key)) return ["stop", "Ferma"];
-  if (item.state_key === "stopped") return ["resume", "Riprendi"];
-  if (item.state_key === "error") return ["retry", item.upload_failed ? "Riprova copia" : "Riprova"];
+  if (item.state_key === "stopped") return ["resume", destinationGone(item) ? "Copia su…" : "Riprendi"];
+  if (item.state_key === "error") return ["retry", retryLabel(item)];
   return null;
 }
 
@@ -210,7 +211,7 @@ function renderActions() {
   };
   for (const b of document.querySelectorAll("#queue-actions [data-act]")) b.disabled = !can[b.dataset.act];
   $("queue-actions").querySelector('[data-act="delete-local"]').hidden = !can["delete-local"];
-  setText($("retry-label"), it && it.upload_failed ? "Riprova copia" : "Riprova");
+  setText($("retry-label"), it ? retryLabel(it) : "Riprova");
 }
 
 /** The downloaded file of a copy that did not happen, deletable (never one found on the disk). */
@@ -280,9 +281,44 @@ export function closeSheet() {
 }
 
 // ---------------------------------------------------------------------- actions
+function retryLabel(item) {
+  if (destinationGone(item)) return "Copia su…";
+  return item.upload_failed ? "Riprova copia" : "Riprova";
+}
+
+function knownDestinations() {
+  return (ctx && ctx.S.settings && ctx.S.settings.destinations) || [];
+}
+
+/** A downloaded file still to copy whose destination was deleted meanwhile. */
+function destinationGone(item) {
+  if (!ctx || !ctx.S.settings || !item.copy_pending) return false;     // settings not known yet
+  return !knownDestinations().some((d) => d.id === item.destination);
+}
+
+/** «Copia su…»: the destination was deleted, the file goes to another one. */
+async function copyElsewhere(item) {
+  const dests = knownDestinations();
+  if (!dests.length) return;
+  let chosen = dests[0].id;
+  const list = h("div", { class: "choices" }, dests.map((d, i) => h("label", { class: "check dest-choice" },
+    h("input", { type: "radio", name: "copy-destination", value: d.id, checked: i === 0,
+      onchange: () => { chosen = d.id; } }),
+    destBadge(d),
+    h("span", { class: "dest-choice-text" }, h("strong", { text: d.name }),
+      h("span", { class: "path muted", text: destSummary(d) })))));
+  const ok = await ctx.dialog({ title: "Copia su…", body: [
+    h("p", { class: "muted", text: `La destinazione «${item.destination_name}» non esiste più: scegli dove copiare «${item.pack.filename}».` }),
+    list,
+  ], buttons: [{ label: "Annulla", value: false }, { label: "Copia", kind: "primary", value: true }] });
+  if (!ok) return;
+  await post(`/api/downloads/${encodeURIComponent(item.id)}/destination`, { destination: chosen });
+}
+
 async function run(act, item) {
   try {
     if (act === "stop") await post(`/api/downloads/${encodeURIComponent(item.id)}/stop`);
+    else if ((act === "resume" || act === "retry") && destinationGone(item)) await copyElsewhere(item);
     else if (act === "resume" || act === "retry") await post(`/api/downloads/${encodeURIComponent(item.id)}/resume`);
     else if (act === "remove" || act === "delete" || act === "delete-local") {
       await post(`/api/downloads/${encodeURIComponent(item.id)}/remove`,

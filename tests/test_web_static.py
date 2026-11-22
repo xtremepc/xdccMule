@@ -280,7 +280,8 @@ def test_failed_copy_bar_is_red_and_says_so():
     js = text(STATIC / "downloads.js")
     assert 'item.state_key === "uploading" || !!item.upload_failed' in js
     assert "piece copy failed" in js and "copia non riuscita" in js
-    assert 'failed ? "f" : ""' in js                      # part of the render signature
+    assert 'failed ? "f" : waiting ? "w" : ""' in js      # part of the render signature
+    assert 'waiting ? "copia in attesa"' in js             # a copy waiting for a slot
     assert ".piece.copy.failed { background: var(--danger); }" in text(STATIC / "app.css")
     assert "--danger" in text(STATIC / "app.css").split("@media")[0]
 

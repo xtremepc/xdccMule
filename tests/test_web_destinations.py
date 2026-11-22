@@ -428,3 +428,50 @@ async def test_ftps_to_plain_ftp_wipes_saved_secrets(web):
     r = await c.put(f"/api/destinations/{e['id']}", json=smb_form(kind="ftp", share="", ftps=True,
                                                                    password="", name="Altro"))
     assert r.status == 200 and stored(c, e["id"]).password == PASSWORD
+
+
+async def test_serialized_copy_waiting_for_a_slot(web, tmp_path):
+    c = await web(require=False)
+    it = _copy_item(c, tmp_path, "attesa.mkv")
+    it.state, it.upload_failed, it.upload_waiting = State.UPLOADING, False, True
+    d = serialize.item_to_dict(it)
+    assert d["state_text"] == "copia su NAS: in attesa" and d["upload_waiting"] is True
+    assert d["upload_text"] == ""
+
+
+async def test_failed_copy_to_a_deleted_destination_goes_elsewhere(web, tmp_path):
+    """Riprova on a copy whose destination was deleted: «Copia su…» another one."""
+    c = await web(require=False)
+    d = await create(c, smb_form())
+    gone = _copy_item(c, tmp_path, "sparita.mkv",
+                      upload_temporary=False)
+    gone.error = "la destinazione «NAS» non esiste più"
+    url = f"/api/downloads/{gone.id}/destination"
+    assert (await c.post(url, json={})).status == 400
+    r = await c.post(url, json={"destination": "sconosciuta"})
+    assert r.status == 400 and "Destinazione sconosciuta" in (await r.json())["error"]
+    r = await c.post(url, json={"destination": d["id"]})
+    assert r.status == 200, await r.text()
+    item = (await r.json())["item"]
+    assert item["destination"] == d["id"] and item["destination_name"] == "NAS di casa"
+    assert item["state_key"] == "uploading" and not item["upload_failed"]
+    assert item["state_text"] == "copia su NAS di casa: in attesa"
+    assert Path(gone.final_file).is_file()
+    # only for a copy that failed or is stopped
+    r = await c.post(url, json={"destination": d["id"]})
+    assert r.status == 409
+    assert (await c.post("/api/downloads/nessuno/destination",
+                         json={"destination": d["id"]})).status == 404
+    # «Questo computer»: the file is already there, the item is done
+    local = _copy_item(c, tmp_path, "qui.mkv")
+    r = await c.post(f"/api/downloads/{local.id}/destination", json={"destination": "locale"})
+    item = (await r.json())["item"]
+    assert item["state_key"] == "done" and item["copy_pending"] is False
+    assert Path(local.final_file).is_file() and item["final_file"] == local.final_file
+
+
+def test_copy_elsewhere_in_the_page():
+    js = (Path(__file__).parents[1] / "src/xdccmule/web/static/downloads.js").read_text()
+    assert "/destination`, { destination: chosen }" in js
+    assert 'destinationGone(item)) await copyElsewhere(item)' in js
+    assert '"Copia su…"' in js

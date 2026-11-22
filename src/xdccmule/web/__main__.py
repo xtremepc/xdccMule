@@ -14,6 +14,14 @@ from xdccmule.web.server import serve
 
 log = logging.getLogger("xdccmule.web")
 
+# network libraries of the destinations: their INFO lines (every SSH/SMB step) are noise
+NOISY_LOGGERS = ("asyncssh", "smbprotocol", "smbclient", "spnego")
+
+
+def quiet_network_logs() -> None:
+    for name in NOISY_LOGGERS:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
 
 def default_data_dir() -> Path:
     base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
@@ -67,6 +75,7 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     logging.basicConfig(stream=sys.stdout, level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
+    quiet_network_logs()
     # the Engine locks the data folder (engine.lock) when it starts: serve() exits with 1
     # and an Italian message if the Mac app or another service already uses it
     if args.demo:

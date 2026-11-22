@@ -654,6 +654,26 @@ async def download_action(request: web.Request) -> web.Response:
     return web.json_response({"item": ser.item_to_dict(item)})
 
 
+async def download_destination(request: web.Request) -> web.Response:
+    """«Copia su…»: another destination for a downloaded file whose copy failed."""
+    st = _st(request)
+    id = request.match_info["id"]
+    body = await _object(request)
+    item = _item(st, id)
+    destination = body.get("destination")
+    if not isinstance(destination, str) or not destination:
+        raise ApiError(400, MSG_BAD_REQUEST)
+    if dmod.get_destination(st.settings, destination) is None:
+        raise ApiError(400, "Destinazione sconosciuta: scegline un'altra.")
+    try:
+        st.engine.manager.set_destination(id, destination)
+    except LookupError:
+        raise ApiError(404, "Download non trovato.") from None
+    except ValueError as e:
+        raise ApiError(409, str(e)) from None
+    return web.json_response({"item": ser.item_to_dict(item)})
+
+
 # ---------------------------------------------------------------------- archive
 def _text(d: dict, key: str, default: str = "") -> str:
     v = d.get(key, default)
@@ -1102,6 +1122,7 @@ def create_app(engine: Engine, *, static_dir: Path = STATIC_DIR, icons_dir: Path
     r.add_post("/api/search/{sid}/close", search_close)
     r.add_post("/api/downloads", download_add)
     r.add_post("/api/downloads/{id}/{action:stop|resume|remove}", download_action)
+    r.add_post("/api/downloads/{id}/destination", download_destination)
     r.add_get("/api/archive", archive_get)
     r.add_put("/api/archive", archive_put)
     r.add_post("/api/archive/import", archive_import)

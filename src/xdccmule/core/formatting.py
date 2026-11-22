@@ -123,7 +123,10 @@ def eta_text(it: DownloadItem) -> str:
 
 def state_text(it: DownloadItem) -> str:
     if it.state == State.UPLOADING:
-        return f"copia su {it.destination_name or it.destination} {upload_percent(it)}%"
+        name = it.destination_name or it.destination
+        if it.upload_waiting:                      # no free copy slot yet
+            return f"copia su {name}: in attesa"
+        return f"copia su {name} {upload_percent(it)}%"
     if it.state == State.BOT_QUEUE and it.queue_position is not None:
         return f"{it.state.value} (posizione {it.queue_position})"
     if it.state == State.ERROR:

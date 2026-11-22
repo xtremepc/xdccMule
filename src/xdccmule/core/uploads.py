@@ -78,7 +78,7 @@ class Uploader:
         self._mgr._set(item, State.UPLOADING, speed=0, queue_position=None, error="",
                        upload_sent=0, upload_total=_size(Path(item.final_file)),
                        upload_speed=0, upload_failed=False, upload_temporary=False,
-                       remote_path="", **changes)
+                       remote_path="", upload_waiting=True, **changes)
         self.pump()
 
     def restart(self, item: DownloadItem) -> None:
@@ -97,6 +97,9 @@ class Uploader:
                 break
             if item.state == State.UPLOADING and item.id not in self._tasks:
                 self._tasks[item.id] = asyncio.create_task(self._copy(item))
+                if item.upload_waiting:
+                    item.upload_waiting = False
+                    mgr._changed(item)
 
     def cancel(self, item: DownloadItem) -> asyncio.Task | None:
         """Drop a pending retry and cancel a running copy (the backend removes its temp file)."""
@@ -191,7 +194,7 @@ class Uploader:
         mgr._log(f"copiato su {dest.name}: {remote}")
         mgr._set(item, State.DONE, remote_path=remote, upload_sent=item.upload_total,
                  upload_speed=0, upload_failed=False, upload_temporary=False, error="",
-                 final_file=str(local) if local.exists() else "")
+                 upload_waiting=False, final_file=str(local) if local.exists() else "")
         mgr._done(item)
 
     def _failed(self, item: DownloadItem, text: str, *, temporary: bool) -> None:
@@ -214,7 +217,7 @@ class Uploader:
             self._attempts.pop(item.id, None)
         mgr._log(f"errore su {item.pack.filename}: {error}")
         mgr._set(item, State.ERROR, error=error, upload_failed=True,
-                 upload_temporary=temporary, upload_speed=0)
+                 upload_temporary=temporary, upload_speed=0, upload_waiting=False)
 
     def _retry_due(self, id: str) -> None:
         from xdccmule.core.downloads import State

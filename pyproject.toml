@@ -12,9 +12,11 @@ dependencies = ["httpx", "certifi"]
 
 [project.optional-dependencies]
 desktop = ["PySide6>=6.9", "qasync"]
-web = ["aiohttp>=3.9", "smbprotocol>=1.13", "asyncssh>=2.14", "bcrypt>=4"]
+web = ["aiohttp>=3.9", "smbprotocol>=1.13", "asyncssh>=2.14"]
+# encrypted private keys in OpenSSH format (SFTP); apart from web: Android has bcrypt <= 3.2
+sshkeys = ["bcrypt>=3.1.7"]
 dev = ["pytest", "pytest-asyncio", "pytest-qt", "pyinstaller", "pytest-aiohttp", "pyftpdlib",
-       "pyopenssl"]
+       "pyopenssl", "bcrypt>=3.1.7"]
 
 [project.scripts]
 xdccmule = "xdccmule.__main__:main"

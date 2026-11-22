@@ -525,8 +525,10 @@ async def test_ftps_trust_on_first_use(tmp_path, ftp_factory, monkeypatch):
 # --- SFTP -----------------------------------------------------------------------------
 
 class SftpServer:
-    def __init__(self, root: Path, host_key, client_key=None, cut_after=None):
+    def __init__(self, root: Path, host_key, client_key=None, cut_after=None,
+                 server_keys=None):
         self.root = root
+        self.server_keys = server_keys or [host_key]
         root.mkdir(parents=True, exist_ok=True)
         self.host_key = host_key
         self.client_key = client_key
@@ -567,7 +569,7 @@ class SftpServer:
                 return super().write(file_obj, offset, data)
 
         self.listener = await asyncssh.listen(
-            "127.0.0.1", 0, server_host_keys=[self.host_key], server_factory=_Server,
+            "127.0.0.1", 0, server_host_keys=self.server_keys, server_factory=_Server,
             sftp_factory=_Sftp, allow_scp=False)
         self.port = self.listener.sockets[0].getsockname()[1]
         return self
@@ -705,6 +707,9 @@ class FakeSmb:
         self.sessions = []
         self.fail = {}             # function name → exception
         self.cut_after = None      # bytes written before the "network" goes away
+        self.hang_after = None     # bytes written before the NAS stops answering
+        self.released = threading.Event()   # set when the connection is reset (abort)
+        self.threads = set()
         self.closed = 0
 
     def _local(self, path):
@@ -718,10 +723,12 @@ class FakeSmb:
 
     def register_session(self, server, **kw):
         self._maybe_fail("register_session")
+        self.threads.add(threading.current_thread().name)
         self.sessions.append((server, kw["username"], kw["port"]))
 
     def reset_connection_cache(self, fail_on_error=True, connection_cache=None):
         self.closed += 1
+        self.released.set()
 
     def stat(self, path, **kw):
         self._maybe_fail("stat")
@@ -747,6 +754,10 @@ class FakeSmb:
                 fh.close()
 
             def write(self, data):
+                if fake.hang_after is not None and fh.tell() >= fake.hang_after:
+                    fake.released.wait(10)          # a dead NAS: no answer until reset
+                    from smbprotocol.exceptions import SMBConnectionClosed
+                    raise SMBConnectionClosed("SMB socket was closed")
                 if fake.cut_after is not None and fh.tell() >= fake.cut_after:
                     from smbprotocol.exceptions import SMBConnectionClosed
                     raise SMBConnectionClosed("SMB socket was closed")
@@ -905,3 +916,158 @@ def test_ftps_data_channel_is_checked_against_the_pin(monkeypatch):
     with pytest.raises(UploadError) as e:
         ftp.ntransfercmd("STOR x")
     assert e.value.reason == dmod.TLS_CHANGED and not e.value.temporary
+
+
+# --- a server that stops answering, thread pool, SMB timeout ---------------------------
+
+async def test_copy_threads_are_not_the_default_executor(tmp_path, fake_smb):
+    src = _file(tmp_path / "dl" / "a.bin", 1000)
+    await upload(src, _smb_dest(), "")
+    assert fake_smb.threads and all(n.startswith("xdcc-copy") for n in fake_smb.threads)
+    assert dmod._EXECUTOR._max_workers == 4
+
+
+async def test_smb_receive_timeout_is_set(tmp_path, fake_smb, monkeypatch):
+    monkeypatch.setenv("SMB_EXPERIMENTAL_TRANSPORT_RECEIVE_TIMEOUT", "x")
+    monkeypatch.delenv("SMB_EXPERIMENTAL_TRANSPORT_RECEIVE_TIMEOUT")
+    await upload(_file(tmp_path / "dl" / "a.bin", 10), _smb_dest(), "")
+    assert os.environ["SMB_EXPERIMENTAL_TRANSPORT_RECEIVE_TIMEOUT"] == "30"
+    monkeypatch.setenv("SMB_EXPERIMENTAL_TRANSPORT_RECEIVE_TIMEOUT", "90")
+    dmod._smb_env()                              # a value chosen by the user stays
+    assert os.environ["SMB_EXPERIMENTAL_TRANSPORT_RECEIVE_TIMEOUT"] == "90"
+
+
+async def test_smb_stalled_transfer_is_aborted(tmp_path, fake_smb, monkeypatch):
+    import time as _time
+    monkeypatch.setattr(dmod, "STALL_TIMEOUT", 0.5)
+    monkeypatch.setattr(dmod, "CLEANUP_TIMEOUT", 0.3)
+    fake_smb.hang_after = 300_000
+    src = _file(tmp_path / "dl" / "film.mkv", 1_000_000)
+    start = _time.monotonic()
+    with pytest.raises(UploadError) as e:
+        await upload(src, _smb_dest(), "")
+    assert e.value.reason.startswith("connessione interrotta (nessun dato da ")
+    assert e.value.temporary and _time.monotonic() - start < 5
+    assert fake_smb.released.is_set()                   # the hung call was broken
+    assert not list(fake_smb.root.rglob("*.parte-xdccmule"))
+    assert not (fake_smb.root / "Download" / "film.mkv").exists() and src.exists()
+    assert dmod.stalled_message() == "connessione interrotta (nessun dato da 1 s)"
+    monkeypatch.setattr(dmod, "STALL_TIMEOUT", dmod.TIMEOUT * 2)
+    assert dmod.stalled_message() == "connessione interrotta (nessun dato da 60 s)"
+
+
+async def test_ftp_stalled_transfer_is_aborted(tmp_path, ftp_factory, monkeypatch):
+    import time as _time
+    from pyftpdlib.handlers import FTPHandler, ThrottledDTPHandler
+    monkeypatch.setattr(dmod, "STALL_TIMEOUT", 0.5)
+    monkeypatch.setattr(dmod, "CLEANUP_TIMEOUT", 0.3)
+    dtp = type("Stuck", (ThrottledDTPHandler,), {"read_limit": 1_000})
+    server = ftp_factory(handler=type("H", (FTPHandler,), {"dtp_handler": dtp}))
+    src = _file(tmp_path / "dl" / "film.mkv", 30_000_000)
+    start = _time.monotonic()
+    with pytest.raises(UploadError) as e:
+        await upload(src, _ftp_dest(server), "")
+    assert e.value.reason.startswith("connessione interrotta (nessun dato") and e.value.temporary
+    assert _time.monotonic() - start < 10
+    for _ in range(100):
+        if not list(server.root.iterdir()):
+            break
+        await asyncio.sleep(0.05)
+    assert list(server.root.iterdir()) == []              # the temp file was removed
+
+
+# --- FTP servers that do not tell the size ---------------------------------------------
+
+def _no_size_handler(drop=("SIZE",), stor_reply=None):
+    from pyftpdlib.handlers import FTPHandler
+
+    def respond(self, resp, logfun=None):
+        if stor_reply and resp.startswith("226"):
+            resp = stor_reply + resp[3:]
+        return FTPHandler.respond(self, resp) if logfun is None else \
+            FTPHandler.respond(self, resp, logfun)
+
+    cmds = {k: v for k, v in FTPHandler.proto_cmds.items() if k not in drop}
+    return type("NoSize", (FTPHandler,), {"proto_cmds": cmds, "respond": respond})
+
+
+@pytest.mark.parametrize("drop, stor_reply", [
+    (("SIZE",), "250"),                       # MLST tells the size
+    (("SIZE", "MLST"), "250"),                # the listing tells it
+    (("SIZE", "MLST", "LIST"), None),         # nothing: complete transfer (226) and bytes
+])
+async def test_ftp_without_size(tmp_path, ftp_factory, drop, stor_reply):
+    server = ftp_factory(handler=_no_size_handler(drop, stor_reply))
+    src = _file(tmp_path / "dl" / "film.mkv", 700_000)
+    assert await upload(src, _ftp_dest(server, path="video"), "") == "video/film.mkv"
+    assert (server.root / "video" / "film.mkv").read_bytes() == src.read_bytes()
+    assert await upload(src, _ftp_dest(server, path="video"), "") == "video/film (1).mkv"
+
+
+async def test_ftp_size_cannot_be_checked(tmp_path, ftp_factory):
+    server = ftp_factory(handler=_no_size_handler(("SIZE", "MLST", "LIST"), "250"))
+    src = _file(tmp_path / "dl" / "film.mkv", 70_000)
+    with pytest.raises(UploadError) as e:
+        await upload(src, _ftp_dest(server), "")
+    assert e.value.reason == "il server FTP non permette di verificare la dimensione"
+    assert not e.value.temporary
+    assert list(server.root.iterdir()) == []
+
+
+def test_ftp_list_sizes():
+    ops = dmod._FtpOps(_ftp())
+
+    class Listing:
+        def retrlines(self, cmd, cb):
+            for line in ("drwxr-xr-x 1 u g 0 Nov 22 10:00 film.mkv dir",
+                         "-rw-r--r--   1 owner group   1234 Nov 22 10:00 film con spazi.mkv",
+                         "11-22-26  10:00AM               99 vecchio.txt"):
+                cb(line)
+    ops.ftp = Listing()
+    assert ops._list_size([], "film con spazi.mkv") == 1234
+    assert ops._list_size([], "vecchio.txt") == 99
+    assert ops._list_size([], "altro") is None
+
+
+# --- SFTP host certificates, bcrypt ----------------------------------------------------
+
+async def test_sftp_host_certificates(tmp_path, sftp_factory):
+    host_key = asyncssh.generate_private_key("ssh-ed25519")
+    ca = asyncssh.generate_private_key("ssh-ed25519")
+    cert = ca.generate_host_certificate(host_key, "127.0.0.1", principals=["127.0.0.1"])
+    keypair = (host_key, cert)
+    src = _file(tmp_path / "dl" / "a.bin", 1000)
+    # certificate and plain key: the plain key is used (and its fingerprint pinned)
+    both = await sftp_factory(host_key=host_key, server_keys=[keypair])
+    probe = await dmod.test(_sftp_dest(both, host_key=""))
+    assert probe.needs_trust and probe.fingerprint == host_key.get_fingerprint("sha256")
+    assert await upload(src, _sftp_dest(both), "") == "/upload/a.bin"
+    # certificate only: a clear message, not "fingerprint not confirmed"
+    cert_only = asyncssh.load_keypairs([keypair])[0]
+    assert cert_only.host_key_algorithms == (b"ssh-ed25519-cert-v01@openssh.com",)
+    only = await sftp_factory(host_key=host_key, server_keys=[cert_only])
+    with pytest.raises(UploadError) as e:
+        await upload(src, _sftp_dest(only), "")
+    assert e.value.reason == dmod.SFTP_CERT_ONLY and not e.value.temporary
+    probe = await dmod.test(_sftp_dest(only, host_key=""))
+    assert (probe.ok, probe.message, probe.needs_trust) == (False, dmod.SFTP_CERT_ONLY, False)
+
+
+def test_encrypted_openssh_key_without_bcrypt_says_how(monkeypatch):
+    pytest.importorskip("bcrypt")
+    import asyncssh.public_key as pk
+    key = asyncssh.generate_private_key("ssh-ed25519")
+    text = key.export_private_key("openssh", passphrase="frase").decode()
+    monkeypatch.setattr(pk, "_bcrypt_available", False)
+    with pytest.raises(UploadError) as e:
+        dmod._import_key(text, "frase")
+    assert "pip install 'xdccmule[sshkeys]'" in e.value.reason and not e.value.temporary
+
+
+def test_certificates_only_seen_by_the_client():
+    assert dmod._certificates_only(
+        "No matching host key algorithm found, sent ssh-ed25519,rsa-sha2-256 and received "
+        "ssh-ed25519-cert-v01@openssh.com")
+    assert not dmod._certificates_only(
+        "No matching host key algorithm found, sent ssh-ed25519-cert-v01@openssh.com and "
+        "received ssh-dss")

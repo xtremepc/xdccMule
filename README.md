@@ -108,7 +108,9 @@ che tenerli sul disco del computer. Si gestiscono in Impostazioni → Destinazio
 - **SMB** (condivisioni di Windows, Mac, Synology, QNAP...): server, porta (445), condivisione,
   cartella, utente, password, dominio (facoltativo).
 - **SFTP** (SSH): server, porta (22), cartella, utente, password oppure chiave privata (PEM o
-  OpenSSH, anche con passphrase).
+  OpenSSH, anche con passphrase; una chiave OpenSSH *con passphrase* richiede il componente
+  `bcrypt`, vedi **Dipendenze**). I server che hanno solo certificati SSH come chiave del server
+  non sono supportati ("il server usa certificati SSH"): serve una chiave del server normale.
 - **FTP**: server, porta (21), cartella, utente (vuoto = anonimo), password, e la casella
   "Connessione cifrata (FTPS)".
 
@@ -118,9 +120,10 @@ che tenerli sul disco del computer. Si gestiscono in Impostazioni → Destinazio
 La prova non salva nulla. Per SFTP e FTPS un server mai visto non è creduto in silenzio: la
 pagina mostra la sua **impronta** (SFTP: quella della chiave del server; FTPS: quella del
 certificato, entrambe SHA256) e il pulsante **«Fidati di questo server»**. L'impronta è
-un'identificativo del server: confrontala con quella che il NAS mostra da solo (in genere nelle impostazioni di sicurezza o certificati del NAS; per SFTP con `ssh-keygen -lf` sul file della
-chiave pubblica del server, di solito `/etc/ssh/ssh_host_ed25519_key.pub`). Se coincide, premi
-«Fidati»: l'impronta viene salvata e da quel momento le copie vanno solo a quel server. Se
+un identificativo del server: confrontala con quella che il NAS mostra da solo (in genere nelle
+impostazioni di sicurezza o dei certificati del NAS; per SFTP con `ssh-keygen -lf` sul file
+della chiave pubblica del server, di solito `/etc/ssh/ssh_host_ed25519_key.pub`). Se coincide,
+premi «Fidati»: l'impronta viene salvata e da quel momento le copie vanno solo a quel server. Se
 l'impronta cambia, la copia si ferma ("l'impronta del server è cambiata") prima di mandare la
 password. Un FTPS con certificato regolare (di una CA) non richiede nulla.
 
@@ -128,18 +131,35 @@ password. Un FTPS con certificato regolare (di una CA) non richiede nulla.
 predefinita"). Con «Chiedi la cartella…» attivo e almeno due destinazioni, a ogni download si
 può scegliere dove copiarlo.
 
-**Cosa succede ai file.** Il file viene scaricato sempre sul disco locale; finito, viene copiato
-sulla destinazione con un nome provvisorio (`.parte-xdccmule`), si controlla che la dimensione
-remota sia uguale e solo allora prende il nome definitivo (mai sopra un file esistente: in caso
-di nome già usato diventa "nome (1)"). Dopo la verifica il file locale viene cancellato, salvo
-che la destinazione abbia "Tieni anche una copia sul disco locale". Durante la copia la barra è
-viola ("copia N%").
+**Cosa succede ai file.** Il file viene scaricato sempre sul disco locale, per intero: sul
+disco del computer (per esempio la scheda SD di un Raspberry) serve spazio libero per tutto il
+file, anche se poi finisce sul NAS. Finito, viene copiato sulla destinazione con un nome
+provvisorio (`.parte-xdccmule`), si controlla che la dimensione remota sia uguale e solo allora
+prende il nome definitivo (mai sopra un file esistente: in caso di nome già usato diventa
+"nome (1)"). Con "Una sottocartella per categoria" la stessa sottocartella (per esempio
+`Serie TV`) viene creata anche sulla destinazione. Dopo la verifica il file locale viene
+cancellato, salvo che la destinazione abbia "Tieni anche una copia sul disco locale"; un file
+che era già nella cartella dei download prima del download (stesso nome e stessa dimensione)
+viene copiato e lasciato dov'era, mai cancellato. Durante la copia la barra è viola
+("copia N%"); al massimo due copie alla volta, le altre aspettano ("copia su NAS: in attesa").
+
+**Server FTP senza SIZE.** Per controllare la dimensione remota si usa il comando SIZE, se
+manca MLST, se manca anche quello l'elenco della cartella. Se il server non ne offre nessuno, la
+copia vale solo se il trasferimento si è chiuso con "226" (completo) e i byte inviati sono
+quanti quelli del file; altrimenti si ferma con "il server FTP non permette di verificare la
+dimensione". Su FTP il nome definitivo si dà con un rinomina (RNTO) dopo aver controllato che
+il nome sia libero: se nello stesso istante un altro programma crea un file con lo stesso nome
+nella stessa cartella, alcuni server lo sovrascrivono (xdccMule non lo può impedire su FTP).
 
 **Errori.** Se la copia fallisce la barra diventa rossa ("copia non riuscita"), il file locale
 resta e il motivo è nel dettaglio. Gli errori temporanei (server spento, rete) si ritentano da
-soli; per gli altri compare **Riprova copia**. Se il file è completo e non esiste altrove,
-«Rimuovi ed elimina file locale» lo cancella davvero (con conferma): «Rimuovi» da solo non lo
-cancella mai.
+soli; **Riprova copia** compare per ogni copia non riuscita, anche mentre si aspetta il nuovo
+tentativo automatico (lo anticipa). Un server che smette di rispondere a metà copia viene
+lasciato dopo 60 secondi senza dati ("connessione interrotta (nessun dato da 60 s)") e la copia
+si ritenta. Se la destinazione è stata cancellata nel frattempo, al posto di Riprova copia c'è
+**«Copia su…»**: si sceglie un'altra destinazione (anche "Questo computer", che chiude lì il
+download). Se il file è completo e non esiste altrove, «Rimuovi ed elimina file locale» lo
+cancella davvero (con conferma): «Rimuovi» da solo non lo cancella mai.
 
 **Password e chiavi.** Sono salvate in `settings.json` nella cartella dati, leggibili solo
 dall'utente del servizio (permessi 0600) ma **non cifrate**; la pagina non le mostra e non le
@@ -150,8 +170,23 @@ puntare la destinazione su un server proprio e ricevere la password. Senza passw
 sia sulla rete di casa può anche usare «Prova connessione» per far contattare al servizio altri
 dispositivi della rete.
 
-**Dipendenze.** Il gruppo `web` aggiunge `smbprotocol` (SMB), `asyncssh` (SFTP) e `bcrypt`
-(chiavi OpenSSH cifrate). L'app desktop non le importa.
+**Dipendenze.** Il gruppo `web` aggiunge `smbprotocol` (SMB) e `asyncssh` (SFTP). Le chiavi
+private OpenSSH con passphrase richiedono anche `bcrypt`, in un gruppo a parte perché su
+alcune piattaforme (per esempio Android) non c'è una versione recente:
+
+```
+.venv/bin/pip install -e '.[web,sshkeys]'
+```
+
+(da un pacchetto: `pip install 'xdccmule[sshkeys]'`). Senza `bcrypt` una chiave del genere è
+rifiutata con un messaggio che dice come aggiungerlo; le chiavi PEM o senza passphrase vanno
+comunque.
+
+**App per Mac e destinazioni.** L'app per Mac (`.dmg`) non contiene i componenti SMB e SFTP:
+se un giorno usasse la stessa cartella dati della versione web con destinazioni SMB o SFTP, le
+copie verso quelle destinazioni fallirebbero ("SMB non disponibile…", "SFTP non
+disponibile…"); FTP e FTPS invece funzionano (usano solo Python). Meglio non condividere la
+cartella dati (vedi **Le cartelle**).
 
 ## Le pagine
 
@@ -301,8 +336,8 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.5.0 (app Mac come la 1.3.x, pi
   asyncssh per SFTP, SMB con un client sostituito da una cartella) e con la demo. **Non sono
   state provate con un NAS vero**, né con un SMB reale: va verificato a mano (aggiungi una
   destinazione, «Prova connessione», un download di prova, controlla il file sul NAS).
-- Suite di test automatici: 734 test, tutti verdi (`pytest -q -W error`), eseguita due volte di
-  fila con esito sempre verde.
+- Suite di test automatici: 751 test, tutti verdi (`pytest -q -W error`), eseguita due volte di
+  fila su Python 3.13 e una su Python 3.11, con esito sempre verde.
 - Novità: l'elenco è stato letto da una risposta reale di xdccmule.org del 22/11/2026 (salvata in
   `tests/data/news_full.txt`) e il lettore è provato su quel testo; le quattro pagine sono state
   controllate con schermate offscreen, in tema chiaro e scuro.

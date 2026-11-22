@@ -113,6 +113,7 @@ def item_to_dict(it: DownloadItem) -> dict:
         "remote_path": it.remote_path,
         "upload_failed": it.upload_failed,
         "upload_temporary": it.upload_temporary,
+        "upload_waiting": it.state == State.UPLOADING and it.upload_waiting,
         "found_local": it.found_local,
         "copy_pending": copy_pending(it),
     }
@@ -120,7 +121,7 @@ def item_to_dict(it: DownloadItem) -> dict:
 
 def _upload_text(it: DownloadItem) -> str:
     """ "1,2 GB di 4,3 GB copiati" while the copy runs, "" otherwise."""
-    if it.state != State.UPLOADING or it.upload_total <= 0:
+    if it.state != State.UPLOADING or it.upload_total <= 0 or it.upload_waiting:
         return ""
     return f"{fmt.format_size(it.upload_sent)} di {fmt.format_size(it.upload_total)} copiati"
 

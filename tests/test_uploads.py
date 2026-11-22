@@ -304,7 +304,9 @@ async def test_at_most_two_copies_and_downloads_go_on(env, fake):
     await poll(lambda: len(fake.calls) == 2)
     await asyncio.sleep(0.1)
     assert len(fake.calls) == 2 and fake.max_running == 2
-    assert formatting.state_text(items[2]) == "copia su NAS 0%"   # waits for a free slot
+    assert formatting.state_text(items[2]) == "copia su NAS: in attesa"   # no free slot
+    assert items[2].upload_waiting and not items[0].upload_waiting
+    assert formatting.state_text(items[0]) == "copia su NAS 50%"
     fourth = m.add(pack_for("Quattro", payloads[3], filename="f3.bin"))
     await env.wait_state(fourth, State.UPLOADING)    # copies hold no download slot
     fake.gate.set()
@@ -518,3 +520,44 @@ def test_formatting_during_copy():
     assert formatting.eta_seconds(item) == 15.0
     assert formatting.percent(item) == 100
     assert State.UPLOADING.value == "copia"
+
+
+async def test_file_of_a_pending_copy_is_not_taken_as_already_downloaded(env, fake):
+    """Another item's downloaded file, still to be copied (then deleted), is never
+    adopted: the second download gets a file of its own."""
+    data = payload_of(5_000)
+    FakeXdccBot(env.server, "Uno", payload=data, filename="film.mkv")
+    FakeXdccBot(env.server, "Due", payload=data, filename="film.mkv")
+    m = await env.manager()
+    fake.gate = asyncio.Event()
+    first = m.add(pack_for("Uno", data, filename="film.mkv"))
+    await asyncio.wait_for(fake.started.wait(), 3)
+    second = m.add(pack_for("Due", data, filename="film.mkv"), destination="locale")
+    await env.wait_state(second, State.DONE)
+    assert second.final_file == str(env.dl / "film (1).mkv")
+    assert sends(env) == 2
+    fake.gate.set()
+    await env.wait_state(first, State.DONE)
+    assert not (env.dl / "film.mkv").exists()                 # copied, then deleted
+    assert (env.dl / "film (1).mkv").read_bytes() == data     # the second one's stays
+
+
+async def test_deleted_destination_then_copy_elsewhere(env, fake):
+    data = payload_of(5_000)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    env.settings.destinations = []                       # deleted before the copy
+    item = m.add(pack_for("Bot", data), destination=None)
+    item.destination, item.destination_name = NAS, "NAS"
+    await env.wait_for(lambda: item.state == State.ERROR and "non esiste" in item.error)
+    m.resume(item.id)                                    # Riprova: still gone
+    await env.wait_for(lambda: item.state == State.ERROR and "non esiste" in item.error)
+    env.settings.destinations = [nas(id="altro001", name="Altro NAS")]
+    with pytest.raises(ValueError, match="Destinazione sconosciuta"):
+        m.set_destination(item.id, NAS)
+    m.set_destination(item.id, "altro001")
+    await env.wait_state(item, State.DONE)
+    assert item.destination_name == "Altro NAS" and item.remote_path == "ftp://nas/file.bin"
+    assert fake.calls[-1][1] == "altro001" and sends(env) == 1
+    with pytest.raises(ValueError):
+        m.set_destination(item.id, "altro001")           # done: nothing to change

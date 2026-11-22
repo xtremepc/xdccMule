@@ -8,6 +8,7 @@ import ipaddress
 import json
 import logging
 import math
+import os
 import time
 import uuid
 from dataclasses import asdict, dataclass, field, fields
@@ -94,6 +95,7 @@ class DownloadItem:
     upload_failed: bool = False    # ERROR of the copy: Riprova copies again, no download
     upload_temporary: bool = False  # that error was temporary (retried, also after a restart)
     found_local: bool = False      # the local file was already there: kept after the copy
+    upload_waiting: bool = False   # UPLOADING, waiting for a free copy slot (not saved)
 
 
 class _Fail(Exception):
@@ -155,6 +157,7 @@ def _tolerate_upload_fields(item: DownloadItem) -> None:
         if not isinstance(getattr(item, name), bool):
             setattr(item, name, False)
     item.upload_speed = 0
+    item.upload_waiting = False
 
 
 def _size(path: Path) -> int:
@@ -270,6 +273,34 @@ class DownloadManager:
             item.upload_failed = item.upload_temporary = False
         self._set(item, State.WAITING, error="")
         self.schedule()
+
+    def set_destination(self, id: str, destination: str) -> DownloadItem:
+        """«Copia su…»: a downloaded file whose copy failed or was stopped (e.g. its
+        destination was deleted) goes to ``destination`` instead, right away. The local
+        folder ends the item there. Raises LookupError (no such item) or ValueError."""
+        from xdccmule.core.destinations import get_destination
+        item = self._find(id)
+        if item is None:
+            raise LookupError(id)
+        if not copy_pending(item) or item.state not in (State.ERROR, State.STOPPED):
+            raise ValueError("Si può cambiare destinazione solo a un file già scaricato "
+                             "la cui copia non è riuscita o è ferma.")
+        dest = get_destination(self._settings, destination)
+        if dest is None:
+            raise ValueError("Destinazione sconosciuta.")
+        self._forget_retry(item.id)
+        self._uploads.forget_retry(item.id)
+        item.destination, item.destination_name = dest.id, dest.name
+        self._log(f"{item.pack.filename}: ora la copia va su {dest.name}")
+        local = Path(item.final_file)
+        if dest.id == LOCAL_DESTINATION and local.is_file():
+            self._set(item, State.DONE, error="", upload_failed=False, upload_temporary=False,
+                      upload_sent=0, upload_speed=0, remote_path="")
+            self._done(item)
+            return item
+        self._changed(item, save=True)
+        self.resume(item.id)
+        return item
 
     def remove(self, id: str, delete_partial: bool = False, delete_local: bool = False) -> None:
         """Drop an item. ``delete_partial`` deletes only its ``.part`` pieces, never a
@@ -507,7 +538,8 @@ class DownloadManager:
             self._save_handle = None
         self._last_save = time.monotonic()
         data = {"version": 1, "items": [
-            {**asdict(i), "state": i.state.value, "speed": 0, "upload_speed": 0}
+            {**asdict(i), "state": i.state.value, "speed": 0, "upload_speed": 0,
+             "upload_waiting": False}
             for i in self._items]}
         try:
             write_json_atomic(self._queue_path, data)
@@ -575,6 +607,7 @@ class DownloadManager:
         if copying or item.upload_temporary:
             if self._settings.autostart_queue:
                 item.state, item.error, item.upload_failed = State.UPLOADING, "", False
+                item.upload_waiting = True
             elif copying:
                 item.state, item.error = State.STOPPED, ""
         return True
@@ -705,8 +738,26 @@ class DownloadManager:
             raise _Fail(f"rete sconosciuta: {name}")
         return net
 
+    def _copy_source_of_other(self, item: DownloadItem, final: Path) -> bool:
+        """``final`` is the downloaded file of another item whose copy is pending: it
+        will be deleted after that copy, so it cannot count as this item's file."""
+        for other in self._items:
+            if other is item or not copy_pending(other):
+                continue
+            theirs = Path(other.final_file)
+            try:
+                if theirs == final or os.path.samefile(theirs, final):
+                    return True
+            except OSError:
+                continue
+        return False
+
     def _already_done(self, item: DownloadItem, final: Path, size: int) -> bool:
         if size > 0 and final.is_file() and _size(final) == size:
+            if self._copy_source_of_other(item, final):
+                self._log(f"{final.name} è già presente ma è in copia per un altro "
+                          "download: lo scarico con un altro nome")
+                return False
             self._log(f"{final.name} è già presente: niente da scaricare")
             if needs_copy(item):          # copied, but a file we did not write stays here
                 item.final_file = str(final)

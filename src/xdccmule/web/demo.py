@@ -344,6 +344,7 @@ class _Demo:
         mgr = self.engine.manager
         total = item.upload_total or item.total or 500 * MB
         item.upload_total = total
+        item.upload_waiting = False
         item.upload_speed = max(2 * MB, (item.upload_speed or 9 * MB) * (0.9 + rnd.random() * 0.2))
         item.upload_sent = min(total, item.upload_sent + int(item.upload_speed * TICK))
         if item.upload_sent < total:
