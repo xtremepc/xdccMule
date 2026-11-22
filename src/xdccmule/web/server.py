@@ -14,6 +14,7 @@ import re
 import signal
 import socket
 import sys
+import threading
 from collections import deque
 from dataclasses import fields, replace
 from datetime import datetime
@@ -55,6 +56,8 @@ _PUBLIC_API = {"/api/auth/state", "/api/auth/login", "/api/auth/logout", "/api/a
 MSG_ORIGIN = "Richiesta rifiutata: proviene da un altro sito."
 MSG_LOGIN = "Accesso richiesto."
 MSG_SETUP = "Crea una password per proteggere xdccMule."
+MSG_APP_KEY = "Accesso riservato all'app xdccMule."
+MSG_APP_NO_PASSWORD = "Nell'app xdccMule la password non serve."
 MSG_BAD_REQUEST = "Richiesta non valida."
 MSG_TOO_MANY = "Troppi tentativi sbagliati: riprova fra un minuto."
 MSG_VERIFYING = "Verifica delle liste in corso: riprova al termine."
@@ -183,9 +186,13 @@ class SearchTab:
 
 class WebState:
     def __init__(self, engine: Engine, *, secret_path: Path,
-                 allowed_hosts: tuple[str, ...] = ()) -> None:
+                 allowed_hosts: tuple[str, ...] = (), app_key: str | None = None) -> None:
+        if app_key is not None and not app_key:
+            raise ValueError("app_key vuota")
         self.engine = engine
         self.allowed_hosts = allowed_hosts
+        # the Android app: its key (a cookie) is the only way in, the password never counts
+        self.app_key = app_key
         for path in (engine.settings_path, engine.archive.path):   # written by older versions
             try:
                 if path.exists() and path.stat().st_mode & 0o077:
@@ -196,7 +203,8 @@ class WebState:
         # first start: whoever reaches the page first must also read the service log
         self.shutting_down = False
         self.setup_code: str | None = (
-            new_setup_code() if s.web_require_password and not s.web_password_hash else None)
+            new_setup_code() if s.web_require_password and not s.web_password_hash
+            and app_key is None else None)
         self.hub = Hub()
         self.sessions = Sessions(secret_path)
         self.limiter = LoginLimiter()
@@ -220,6 +228,9 @@ class WebState:
         return self.engine.settings
 
     def token_ok(self, token: str | None) -> bool:
+        if self.app_key is not None:
+            return isinstance(token, str) and hmac.compare_digest(
+                token.encode("utf-8", "surrogateescape"), self.app_key.encode("utf-8"))
         s = self.settings
         if not s.web_require_password:
             return True
@@ -288,7 +299,7 @@ class WebState:
             "folders": [s.download_dir],
             "lists": self.engine.list_count(),
             "verifying": self.verifying(),
-            "auth": {"require_password": s.web_require_password,
+            "auth": {"require_password": s.web_require_password and self.app_key is None,
                      "password_set": bool(s.web_password_hash)},
         }
 
@@ -395,8 +406,10 @@ def _save_settings(st: WebState) -> None:
 
 
 # ---------------------------------------------------------------------- middleware
-def _needs_session(path: str) -> bool:
-    return path == "/ws" or (path.startswith("/api/") and path not in _PUBLIC_API)
+def _needs_session(path: str, app_key: bool = False) -> bool:
+    if path == "/ws" or (app_key and path.startswith("/api/")):
+        return True                         # with the app key even the auth routes need it
+    return path.startswith("/api/") and path not in _PUBLIC_API
 
 
 def _host_page_text(host: str | None) -> str:
@@ -429,7 +442,9 @@ async def guard(request: web.Request, handler):
         log.warning("richiesta da un altro sito rifiutata: %s %s (Origin %s)", request.method,
                     path, request.headers.get("Origin"))
         return _error(403, MSG_ORIGIN)
-    if _needs_session(path) and not st.authorized(request):
+    if _needs_session(path, st.app_key is not None) and not st.authorized(request):
+        if st.app_key is not None:
+            return _error(401, MSG_APP_KEY)
         if not st.settings.web_password_hash:
             return _error(401, MSG_SETUP, setup=True)
         return _error(401, MSG_LOGIN, login=True)
@@ -461,6 +476,10 @@ async def _security_headers(request: web.Request, response: web.StreamResponse) 
 async def auth_state(request: web.Request) -> web.Response:
     st = _st(request)
     s = st.settings
+    if st.app_key is not None:              # only reached with the key (see guard)
+        return web.json_response({"require_password": False, "password_set": False,
+                                  "authenticated": st.authorized(request),
+                                  "setup_needed": False})
     return web.json_response({
         "require_password": s.web_require_password,
         "password_set": bool(s.web_password_hash),
@@ -472,7 +491,7 @@ async def auth_state(request: web.Request) -> web.Response:
 async def auth_login(request: web.Request) -> web.Response:
     st = _st(request)
     s = st.settings
-    if not s.web_require_password:
+    if not s.web_require_password or st.app_key is not None:
         return web.json_response({"ok": True})
     ip = request.remote or "?"
     if st.limiter.blocked(ip):
@@ -493,6 +512,8 @@ async def auth_login(request: web.Request) -> web.Response:
 
 async def auth_logout(request: web.Request) -> web.Response:
     resp = web.json_response({"ok": True})
+    if _st(request).app_key is not None:
+        return resp                         # the key cookie belongs to the app, not the page
     resp.del_cookie(COOKIE, path="/")
     return resp
 
@@ -500,6 +521,8 @@ async def auth_logout(request: web.Request) -> web.Response:
 async def auth_setup(request: web.Request) -> web.Response:
     st = _st(request)
     s = st.settings
+    if st.app_key is not None:
+        return _error(409, MSG_APP_NO_PASSWORD)
     if not s.web_require_password or s.web_password_hash:
         return _error(409, "La password è già impostata.")
     body = await _object(request)
@@ -835,6 +858,9 @@ async def settings_put(request: web.Request) -> web.Response:
         new = updated_settings(s, changes)
     except SettingsError as e:
         raise ApiError(400, e.message) from None
+    if st.app_key is not None:              # the app never asks for a password
+        new.web_require_password = s.web_require_password
+        new.web_password_hash = s.web_password_hash
     enabling = new.web_require_password and not s.web_require_password
     if enabling and not new.web_password_hash:
         raise ApiError(400, "Imposta prima una password.")
@@ -870,6 +896,8 @@ async def settings_put(request: web.Request) -> web.Response:
 async def settings_password(request: web.Request) -> web.Response:
     st = _st(request)
     s = st.settings
+    if st.app_key is not None:
+        return _error(409, MSG_APP_NO_PASSWORD)
     body = await _object(request)
     ip = request.remote or "?"
     if st.limiter.blocked(ip):
@@ -1104,9 +1132,10 @@ def _page(static_dir: Path):
 # ---------------------------------------------------------------------- app
 def create_app(engine: Engine, *, static_dir: Path = STATIC_DIR, icons_dir: Path = ICONS_DIR,
                tick_interval: float = TICK_INTERVAL, secret_path: Path | None = None,
-               allowed_hosts: Iterable[str] = ()) -> web.Application:
+               allowed_hosts: Iterable[str] = (), app_key: str | None = None
+               ) -> web.Application:
     st = WebState(engine, secret_path=secret_path or engine.data_dir / "web_secret",
-                  allowed_hosts=tuple(allowed_hosts))
+                  allowed_hosts=tuple(allowed_hosts), app_key=app_key)
     app = web.Application(middlewares=[guard], client_max_size=MAX_UPLOAD)
     app[STATE] = st
     app[HUB] = st.hub
@@ -1180,12 +1209,26 @@ def _lan_address() -> str | None:
 
 async def serve(engine: Engine, host: str, port: int, *, static_dir: Path = STATIC_DIR,
                 on_ready: Callable[[int], None] | None = None,
-                allowed_hosts: Iterable[str] = ()) -> int:
-    """Run server and engine until SIGINT/SIGTERM; returns the process exit code.
+                allowed_hosts: Iterable[str] = (), stop: asyncio.Event | None = None,
+                app_key: str | None = None,
+                on_error: Callable[[str], None] | None = None) -> int:
+    """Run server and engine until SIGINT/SIGTERM or ``stop``; returns the exit code.
 
-    The port is taken before the engine starts: a busy port starts no download.
+    The port is taken before the engine starts: a busy port starts no download. Port 0
+    takes a free one (``on_ready`` gets the real one). Signals are only handled on the
+    main thread; elsewhere (the Android service) ``stop`` is the way to end. ``on_error``
+    gets the Italian message when it cannot start (busy port, locked data folder).
     """
-    app = create_app(engine, static_dir=static_dir, allowed_hosts=allowed_hosts)
+    def fail(msg: str) -> int:
+        print(msg, file=sys.stderr, flush=True)
+        if on_error is not None:
+            try:
+                on_error(msg)
+            except Exception:
+                log.exception("on_error fallito")
+        return 1
+    app = create_app(engine, static_dir=static_dir, allowed_hosts=allowed_hosts,
+                     app_key=app_key)
     runner = web.AppRunner(app, handle_signals=False, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, host, port)
@@ -1198,24 +1241,24 @@ async def serve(engine: Engine, host: str, port: int, *, static_dir: Path = STAT
                    f"oppure avvia xdccMule web con un'altra porta (--port).")
         else:
             msg = f"Impossibile mettersi in ascolto su {host}:{port}: {e.strerror or e}"
-        print(msg, file=sys.stderr)
-        return 1
+        return fail(msg)
     bound = site._server.sockets[0].getsockname()[1] if site._server else port
-    stop = asyncio.Event()
+    if stop is None:
+        stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     installed = []
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop.set)
-            installed.append(sig)
-        except (NotImplementedError, RuntimeError, ValueError):
-            pass
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+                installed.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
     try:
         try:
             await engine.start()
         except DataDirLocked as e:            # the Mac app or another service on this folder
-            print(str(e), file=sys.stderr, flush=True)
-            return 1                  # stop() below leaves that folder alone
+            return fail(str(e))       # stop() below leaves that folder alone
         engine.refresh_news()
         log.info("xdccMule web in ascolto su http://%s:%d", host, bound)
         if host in ("0.0.0.0", "::"):
