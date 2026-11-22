@@ -3,6 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# PySide6/qasync sono nel gruppo "desktop" e PyInstaller in "dev": senza, il bundle non parte
+if ! .venv/bin/python -c "import PySide6, qasync, PyInstaller" 2>/dev/null; then
+    .venv/bin/pip install -e '.[dev,desktop]'
+fi
+
 .venv/bin/pyinstaller --noconfirm --clean packaging/xdccmule.spec
 
 STAGING="$(mktemp -d)"

@@ -7,7 +7,6 @@ from PySide6.QtCore import QObject, Signal
 
 from xdccmule.core import news as _news  # noqa: F401  (tests patch _news.fetch_news here)
 from xdccmule.core.engine import LOG_BACKLOG, Engine, describe_event  # noqa: F401
-from xdccmule.core.search import search_all
 
 
 class EngineBridge(QObject):
@@ -24,9 +23,10 @@ class EngineBridge(QObject):
     lists_verified = Signal(int, int)  # (answering, checked) after the archive check
 
     def __init__(self, data_dir: Path, default_download_dir: Path, parent=None, *,
-                 search_fn=search_all, news_fn=None) -> None:
+                 search_fn=None, news_fn=None) -> None:
         super().__init__(parent)
         self._log_drained = False
+        # search_fn None: the Engine looks search_all up at call time
         self.engine = Engine(data_dir, default_download_dir,
                              search_fn=search_fn, news_fn=news_fn)
         self._signals = {
@@ -94,7 +94,11 @@ class EngineBridge(QObject):
         self.engine.emit_log(line)
 
     def drain_log_backlog(self) -> list[str]:
-        """Lines logged so far, once: call it right after connecting to ``log``."""
+        """Lines logged so far, once: call it right after connecting to ``log``.
+
+        The Engine keeps the last LOG_BACKLOG lines on purpose (every web client that
+        connects gets them); only the desktop window takes them once, hence the flag.
+        """
         if self._log_drained:
             return []
         self._log_drained = True

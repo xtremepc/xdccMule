@@ -118,7 +118,7 @@ riavvio. Un `settings.json` della 1.0 si carica senza problemi (le opzioni nuove
 ## Eseguire dai sorgenti
 
 ```
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev,desktop]' && .venv/bin/python -m xdccmule
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev,desktop,web]' && .venv/bin/python -m xdccmule
 ```
 
 ## Test
@@ -132,6 +132,9 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev,desktop]' && .venv/bin/
 ```
 bash packaging/build_mac.sh
 ```
+
+Serve il `.venv` con il gruppo `desktop` (PySide6, qasync) e PyInstaller (gruppo `dev`):
+se mancano, lo script li installa con `.venv/bin/pip install -e '.[dev,desktop]'`.
 
 Produce `dist/xdccMule.app` e `dist/xdccMule-1.3.2-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
