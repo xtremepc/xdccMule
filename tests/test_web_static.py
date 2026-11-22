@@ -158,6 +158,12 @@ def test_responsive_and_themes():
     "Richiedi password", "Cambia password", "Esci", "Password attuale",
     "chiunque sia collegato alla rete di casa", "Codice di configurazione",
     "registro del servizio", "Crea password", "Entra",
+    "Destinazioni", "Aggiungi destinazione", "Prova connessione", "Fidati di questo server",
+    "Imposta come predefinita", "predefinita", "Tieni anche una copia sul disco locale",
+    "Password e chiavi sono salvate su questo dispositivo, leggibili solo dall'utente del "
+    "servizio, non cifrate.", "AFP non è tra i tipi", "Riprova copia",
+    "Rimuovi ed elimina file locale", "Copiato in ", "••• salvata", "copia ",
+    "Eliminare la destinazione?", "Dove salvare il file?",
 ])
 def test_italian_texts(phrase):
     assert phrase in all_text()
@@ -220,3 +226,51 @@ async def test_demo_engine_never_starts_a_transfer(tmp_path):
     finally:
         await engine.stop()
     assert "lists_verified" in events
+
+
+def test_copy_actions_never_delete_a_complete_file_by_mistake():
+    """«elimina file parziale» never for a copy still pending, «elimina file locale» only
+    for one, never for a file that was already on the disk."""
+    js = text(STATIC / "downloads.js")
+    assert "delete: !!it && it.state_key !== \"done\" && !it.copy_pending" in js
+    assert "return !!it && !!it.copy_pending && !it.found_local;" in js
+    assert "if (item.copy_pending) {" in js and "delete_local: act === \"delete-local\"" in js
+
+
+def test_destination_secrets_are_never_put_in_the_page():
+    """The form never fills a secret field: they stay empty with a placeholder."""
+    js = text(STATIC / "pages.js")
+    assert "password: secret()" in js and "passphrase: secret()" in js
+    assert 'autocomplete: "new-password"' in js
+    assert "saved.has_password ? SECRET_SAVED" in js
+    for name in ("password", "key", "passphrase"):
+        assert f"orig.{name}" not in js and f"d.{name}" not in js
+
+
+async def test_demo_destinations_and_copies_without_network(tmp_path, monkeypatch):
+    from xdccmule.core import destinations as dmod
+
+    async def no_network(*a, **kw):
+        raise AssertionError("la demo non deve collegarsi")
+    monkeypatch.setattr(dmod, "upload", no_network)
+    monkeypatch.setattr(dmod, "test", no_network)
+    engine = demo.demo_engine(tmp_path / "dati", tmp_path / "scaricati")
+    s = engine.settings
+    assert [d["name"] for d in s.destinations] == ["NAS di casa", "Server"]
+    assert s.default_destination == demo.NAS_ID
+    await engine.start()
+    try:
+        items = {i.id: i for i in engine.manager.items()}
+        assert items["demo-copy"].state == State.UPLOADING
+        failed = items["demo-copy-failed"]
+        assert failed.upload_failed and Path(failed.final_file).is_file()
+        assert items["demo-done"].remote_path
+        engine.manager.resume(failed.id)                       # Riprova copia: still fake
+        assert failed.state == State.UPLOADING and engine.manager._uploads.running() == 0
+        srv = dmod.get_destination(s, demo.SERVER_ID)
+        r = await engine.probe_destination(srv)
+        assert r.needs_trust and r.fingerprint == demo.FAKE_FINGERPRINT
+        r = await engine.probe_destination(srv, trust=r.fingerprint)
+        assert r.ok and r.pinned and srv.host_key == demo.FAKE_FINGERPRINT
+    finally:
+        await engine.stop()

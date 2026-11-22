@@ -1,6 +1,7 @@
 // Novità, Archivio, Registro and Impostazioni.
-import { $, h, clear, setText, kindIcon, fileKind, linkOrText } from "./dom.js";
-import { get, post, put, api } from "./api.js";
+import { $, h, clear, setText, kindIcon, fileKind, linkOrText, destSummary, destBadge,
+  DEST_KINDS, DEST_PORTS } from "./dom.js";
+import { get, post, put, api, ApiError } from "./api.js";
 import { startSearch } from "./search.js";
 
 let ctx = null;
@@ -442,8 +443,9 @@ export function settingsTab(name) {
     b.setAttribute("aria-selected", on ? "true" : "false");
   }
   for (const p of document.querySelectorAll(".stab")) p.hidden = p.dataset.tab !== stab;
-  $("settings-buttons").hidden = stab === "accesso";
-  $("settings-error").hidden = stab === "accesso";
+  const own = stab === "accesso" || stab === "destinazioni";    // they save by themselves
+  $("settings-buttons").hidden = own;
+  $("settings-error").hidden = own;
 }
 
 function loadSettings(force = false) {
@@ -464,6 +466,7 @@ function loadSettings(force = false) {
     setText($("settings-error"), "");
   }
   renderAccess();
+  renderDestinations();
 }
 
 function changes() {
@@ -594,13 +597,13 @@ function initSettings() {
     b.addEventListener("click", () => settingsTab(b.dataset.tab));
   }
   form().addEventListener("input", (e) => {
-    if (e.target.closest(".stab[data-tab=accesso]")) return;
+    if (e.target.closest(".stab[data-tab=accesso], .stab[data-tab=destinazioni]")) return;
     dirty = true;
   });
   input("multi_source").addEventListener("change", (e) => { input("max_sources").disabled = !e.target.checked; });
   form().addEventListener("submit", (e) => {
     e.preventDefault();
-    if (stab !== "accesso") saveSettings();
+    if (stab !== "accesso" && stab !== "destinazioni") saveSettings();
   });
   $("settings-reset").addEventListener("click", () => loadSettings(true));
   $("require-password").addEventListener("change", (e) => {
@@ -609,8 +612,220 @@ function initSettings() {
     if (want) enablePassword(); else disablePassword();
   });
   $("pw-save").addEventListener("click", changePassword);
+  $("dest-add").addEventListener("click", () => destForm(null));
   $("logout").addEventListener("click", () => ctx.logout());
   settingsTab("download");
+}
+
+// ====================================================================== Destinazioni
+const SECRET_SAVED = "••• salvata";
+
+function renderDestinations() {
+  const s = ctx.S.settings;
+  const box = $("dest-list");
+  if (!s || !box) return;
+  clear(box);
+  for (const d of s.destinations || []) {
+    const isDefault = d.id === s.default_destination;
+    const local = d.kind === "local";
+    const buttons = [];
+    if (!local) buttons.push(h("button", { class: "btn", type: "button", onclick: () => destForm(d) }, "Modifica"));
+    if (!isDefault) buttons.push(h("button", { class: "btn", type: "button", onclick: () => setDefault(d) }, "Imposta come predefinita"));
+    if (!local) buttons.push(h("button", { class: "btn danger", type: "button", onclick: () => removeDest(d) }, "Elimina"));
+    const note = local ? "La cartella si cambia nella scheda Download."
+      : d.keep_local ? "Tiene anche una copia sul disco locale." : "";
+    box.append(h("div", { class: isDefault ? "dest-row default" : "dest-row", role: "listitem" },
+      destBadge(d),
+      h("div", { class: "dest-main" },
+        h("div", { class: "dest-name" }, h("strong", { text: d.name }),
+          isDefault ? h("span", { class: "pill", text: "predefinita" }) : null),
+        h("div", { class: "dest-target path", text: destSummary(d) }),
+        note ? h("div", { class: "hint dest-note", text: note }) : null),
+      h("div", { class: "dest-actions" }, buttons)));
+  }
+}
+
+async function setDefault(d) {
+  try {
+    ctx.S.settings = await put("/api/settings", { default_destination: d.id });
+    renderDestinations();
+    ctx.toast(`«${d.name}» è ora la destinazione predefinita`);
+  } catch (e) {
+    ctx.toast(e.message, "error");
+  }
+}
+
+async function removeDest(d) {
+  const ok = await ctx.confirmDialog("Eliminare la destinazione?",
+    `«${d.name}» viene tolta dalle destinazioni con la sua password. I download già in coda per questa destinazione si fermano con un errore al momento della copia: i file restano sul disco locale.`,
+    "Elimina", true);
+  if (!ok) return;
+  try {
+    await api("DELETE", `/api/destinations/${encodeURIComponent(d.id)}`);
+    ctx.toast(`Destinazione «${d.name}» eliminata`);
+  } catch (e) {
+    ctx.toast(e.message, "error");
+  }
+}
+
+/** "SHA256:AB:CD:…" or "SHA256:base64" in small groups, easier to compare by eye. */
+function groupedFingerprint(fp) {
+  const [algo, rest] = fp.includes(":") ? [fp.slice(0, fp.indexOf(":")), fp.slice(fp.indexOf(":") + 1)] : ["", fp];
+  const groups = rest.includes(":") ? rest.split(":") : rest.match(/.{1,4}/g) || [];
+  return (algo ? algo + " " : "") + groups.join(" ");
+}
+
+function portOf(value, kind) {
+  const n = Number(String(value).trim());
+  return String(value).trim() === "" || n === 0 ? DEST_PORTS[kind] : n;
+}
+
+async function destForm(orig) {
+  let saved = orig;                    // public form (no secrets) of the saved destination
+  const kindNow = orig ? orig.kind : "smb";
+  const text = (value, attrs = {}) => h("input", { type: "text", value: value || "", spellcheck: "false",
+    autocapitalize: "off", autocomplete: "off", ...attrs });
+  const secret = () => h("input", { type: "password", autocomplete: "new-password", spellcheck: "false" });
+  const f = {
+    kind: h("select", {}, ["smb", "sftp", "ftp"].map((k) => h("option", { value: k, selected: k === kindNow }, DEST_KINDS[k]))),
+    name: text(orig ? orig.name : "", { autocapitalize: "sentences" }),
+    host: text(orig && orig.host, { placeholder: "nas oppure 192.168.1.10" }),
+    port: h("input", { type: "number", min: "1", max: "65535", step: "1", inputmode: "numeric",
+      value: String(orig && orig.port ? orig.port : DEST_PORTS[kindNow]) }),
+    share: text(orig && orig.share, { placeholder: "Film" }),
+    path: text(orig && orig.path, { placeholder: "xdcc" }),
+    user: text(orig && orig.user, { autocomplete: "off" }),
+    password: secret(),
+    domain: text(orig && orig.domain),
+    key: h("textarea", { rows: "4", class: "mono", spellcheck: "false", autocapitalize: "off", autocomplete: "off",
+      placeholder: "-----BEGIN … PRIVATE KEY-----" }),
+    passphrase: secret(),
+    ftps: h("input", { type: "checkbox", checked: !!(orig && orig.ftps) }),
+    keep_local: h("input", { type: "checkbox", checked: !!(orig && orig.keep_local) }),
+  };
+  const rows = {
+    kind: field("Tipo", f.kind), name: field("Nome", f.name), host: field("Server", f.host),
+    port: field("Porta", f.port), share: field("Condivisione", f.share), path: field("Cartella", f.path),
+    user: field("Utente", f.user), password: field("Password", f.password),
+    domain: field("Dominio (facoltativo)", f.domain),
+    key: field("Chiave privata (al posto della password)", f.key),
+    passphrase: field("Passphrase della chiave (se ne ha una)", f.passphrase),
+    ftps: check("Connessione cifrata (FTPS)", f.ftps),
+    keep_local: check("Tieni anche una copia sul disco locale", f.keep_local),
+  };
+  const SHOWN = {
+    smb: ["host", "port", "share", "path", "user", "password", "domain"],
+    sftp: ["host", "port", "path", "user", "password", "key", "passphrase"],
+    ftp: ["host", "port", "path", "user", "password", "ftps"],
+  };
+  const userHint = h("p", { class: "hint", text: "Vuoto per l'accesso anonimo." });
+  const secretHint = h("p", { class: "hint", text: "Lascia vuoti password e chiave per tenere quelle salvate." });
+  const movedHint = h("p", { class: "warning small", text: "Hai cambiato server: la password e la chiave salvate non gli vengono mandate, scrivile di nuovo." });
+  const result = h("div", { class: "probe", role: "status", hidden: true });
+  let lastKind = kindNow;
+
+  const sameServer = () => !!saved && f.kind.value === saved.kind && f.host.value.trim() === saved.host
+    && portOf(f.port.value, f.kind.value) === portOf(saved.port, saved.kind);
+  const hasSecret = () => !!saved && (saved.has_password || saved.has_key);
+  function refresh() {
+    const k = f.kind.value;
+    if (k !== lastKind) {
+      if (portOf(f.port.value, lastKind) === DEST_PORTS[lastKind]) f.port.value = String(DEST_PORTS[k]);
+      lastKind = k;
+    }
+    for (const [name, row] of Object.entries(rows)) {
+      if (name === "kind" || name === "name" || name === "keep_local") continue;
+      row.hidden = !SHOWN[k].includes(name);
+    }
+    userHint.hidden = k !== "ftp";
+    const keep = sameServer();
+    f.password.placeholder = keep && saved.has_password ? SECRET_SAVED : "";
+    f.key.placeholder = keep && saved.has_key ? SECRET_SAVED : "-----BEGIN … PRIVATE KEY-----";
+    f.passphrase.placeholder = keep && saved.has_passphrase ? SECRET_SAVED : "";
+    secretHint.hidden = !(keep && hasSecret());
+    movedHint.hidden = keep || !hasSecret();
+  }
+  for (const el of [f.kind, f.host, f.port]) el.addEventListener("input", refresh);
+  f.kind.addEventListener("change", refresh);
+  refresh();
+
+  function body() {
+    const out = { name: f.name.value, kind: f.kind.value, host: f.host.value, share: f.share.value,
+      path: f.path.value, user: f.user.value, password: f.password.value, domain: f.domain.value,
+      key: f.key.value, passphrase: f.passphrase.value, ftps: f.ftps.checked, keep_local: f.keep_local.checked };
+    const raw = f.port.value.trim();
+    if (raw !== "" && !/^\d+$/.test(raw)) throw new ApiError(400, "Porta non valida (1-65535).");
+    out.port = raw === "" ? 0 : Number(raw);
+    if (f.kind.value !== "smb") out.share = out.domain = "";
+    if (f.kind.value !== "ftp") out.ftps = false;
+    return out;
+  }
+
+  async function save() {
+    const data = body();
+    const r = saved ? await put(`/api/destinations/${encodeURIComponent(saved.id)}`, data)
+      : await post("/api/destinations", data);
+    saved = r.destination;
+    for (const k of ["password", "key", "passphrase"]) f[k].value = "";   // kept by the server now
+    refresh();
+    return r;
+  }
+
+  function showProbe(r, { trusted = false } = {}) {
+    clear(result);
+    result.hidden = false;
+    result.className = `probe ${r.ok ? "ok" : "bad"}`;
+    const msg = r.ok ? (trusted ? `${r.message}: server confermato e salvato.` : `${r.message}.`) : r.message;
+    result.append(h("p", { class: "probe-msg", text: msg }));
+    if (!r.ok && r.needs_trust && r.fingerprint) {
+      const fp = r.fingerprint;
+      const trust = h("button", { class: "btn primary", type: "button" }, "Fidati di questo server");
+      trust.addEventListener("click", async () => {
+        trust.disabled = true;
+        try {
+          await save();                // the confirmed fingerprint belongs to a saved destination
+          const t = await post(`/api/destinations/${encodeURIComponent(saved.id)}/test`, { trust: fp });
+          showProbe(t, { trusted: t.pinned });
+        } catch (e) {
+          trust.disabled = false;
+          clear(result);
+          result.className = "probe bad";
+          result.append(h("p", { class: "probe-msg", text: e.message }));
+        }
+      });
+      result.append(h("p", { class: "muted", text: "Impronta presentata dal server:" }),
+        h("code", { class: "fingerprint", text: groupedFingerprint(fp) }),
+        h("p", { class: "hint", text: "Confrontala con quella mostrata dal server (o da chi lo gestisce). Fidandoti la destinazione viene salvata e le copie useranno solo questo server." }),
+        trust);
+    }
+  }
+
+  await ctx.dialog({ title: orig ? `Modifica «${orig.name}»` : "Nuova destinazione", body: [
+    rows.kind, rows.name, rows.host, rows.port, rows.share, rows.path, rows.user, userHint, rows.password,
+    rows.key, rows.passphrase, secretHint, movedHint, rows.domain, rows.ftps, rows.keep_local, result,
+  ], buttons: [
+    { label: "Annulla", value: false },
+    { label: "Prova connessione", value: false, action: async () => {
+      clear(result);
+      result.hidden = false;
+      result.className = "probe";
+      result.append(h("p", { class: "probe-msg", text: "Prova in corso…" }));
+      const data = body();
+      if (saved) data.id = saved.id;
+      try {
+        showProbe(await post("/api/destinations/test", data));
+      } catch (e) {
+        result.hidden = true;
+        throw e;
+      }
+      return false;
+    } },
+    { label: "Salva", kind: "primary", value: true, action: async () => {
+      await save();
+      ctx.toast("Destinazione salvata");
+      return true;
+    } }] });
+  renderDestinations();
 }
 
 // ====================================================================== wiring

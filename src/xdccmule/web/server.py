@@ -15,7 +15,7 @@ import signal
 import socket
 import sys
 from collections import deque
-from dataclasses import fields
+from dataclasses import fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable
@@ -24,12 +24,16 @@ from aiohttp import WSCloseCode, WSMsgType, web
 
 from xdccmule.core.archive import parse_database_db, read_text_tolerant, validate_channel
 from xdccmule.core.archive import disable_failing, validate_network
+from xdccmule.core import destinations as dmod
 from xdccmule.core.datalock import DataDirLocked
 from xdccmule.core.downloads import State
 from xdccmule.core.engine import Engine
 from xdccmule.core.formatting import ACTIVE
 from xdccmule.core.models import Channel, Network
-from xdccmule.core.settings import Settings, SettingsError, add_history, updated_settings
+from xdccmule.core.settings import (
+    LOCAL_DESTINATION, Settings, SettingsError, add_history, updated_settings,
+)
+from xdccmule.core.uploads import copy_pending
 from xdccmule.web import serialize as ser
 from xdccmule.web.auth import (
     COOKIE, SESSION_SECONDS, LoginLimiter, Sessions, hash_password, host_allowed,
@@ -61,6 +65,10 @@ MSG_SHUTDOWN = "Servizio in arresto"
 _ASCII_CODE = re.compile(r"[0-9]{6}", re.ASCII)
 MSG_SETUP_CODE = "Codice di configurazione errato: lo trovi nel registro del servizio."
 QUERY_MAX = 200
+MAX_PROBES = 3              # connection tests running at the same time
+MSG_DEST_UNKNOWN = "Destinazione non trovata."
+MSG_DEST_LOCAL = "La cartella locale si cambia nella scheda Download e non si può eliminare."
+MSG_PROBES = "Troppe prove di connessione in corso: attendi che finiscano."
 
 
 class ApiError(Exception):
@@ -204,6 +212,7 @@ class WebState:
         self.detach: Callable[[], None] = lambda: None
         self.ticker: asyncio.Future | None = None
         self._tasks: set[asyncio.Future] = set()
+        self.probes = 0                     # connection tests running
 
     # -------------------------------------------------------------- auth
     @property
@@ -604,7 +613,13 @@ async def download_add(request: web.Request) -> web.Response:
         allowed = {str(Path(st.settings.download_dir).expanduser())}
         if not isinstance(dest, str) or str(Path(dest).expanduser()) not in allowed:
             raise ApiError(400, "Cartella non consentita.")
-    item = st.engine.manager.add(pack, dest_dir=dest or None)
+    destination = body.get("destination")
+    if destination is not None and not isinstance(destination, str):
+        raise ApiError(400, MSG_BAD_REQUEST)
+    try:
+        item = st.engine.manager.add(pack, dest_dir=dest or None, destination=destination or None)
+    except ValueError:
+        raise ApiError(400, "Destinazione sconosciuta: scegline un'altra.") from None
     return web.json_response({"item": ser.item_to_dict(item)})
 
 
@@ -627,9 +642,13 @@ async def download_action(request: web.Request) -> web.Response:
         mgr.resume(id)
     else:
         delete_partial = body.get("delete_partial", False)
-        if not isinstance(delete_partial, bool):
+        delete_local = body.get("delete_local", False)
+        if not isinstance(delete_partial, bool) or not isinstance(delete_local, bool):
             raise ApiError(400, MSG_BAD_REQUEST)
-        mgr.remove(id, delete_partial=delete_partial)
+        # delete_local: the complete file of a copy that did not happen (the manager deletes it
+        # only for a pending copy, never a file that was already on the disk)
+        mgr.remove(id, delete_partial=delete_partial,
+                   delete_local=delete_local and copy_pending(item) and not item.found_local)
         st.hub.broadcast({"type": "item_removed", "id": id})
         return web.json_response({"ok": True, "id": id})
     return web.json_response({"item": ser.item_to_dict(item)})
@@ -808,6 +827,10 @@ async def settings_put(request: web.Request) -> web.Response:
         if not await st.attempt(request.remote or "?", check):
             raise ApiError(403, "Per disattivare la password scrivi quella attuale.")
     old = updated_settings(s, {})
+    # destinations may have changed while the password was checked: keep the current ones
+    new.destinations = [dict(d) for d in s.destinations]
+    if dmod.get_destination(s, new.default_destination) is None:
+        new.default_destination = LOCAL_DESTINATION
     _apply(s, new)
     try:
         _save_settings(st)
@@ -855,6 +878,175 @@ async def settings_password(request: web.Request) -> web.Response:
     settings = ser.settings_to_dict(s)
     st.hub.broadcast({"type": "settings_changed", "settings": settings})
     return st.login_response(request, {"ok": True, "settings": settings})
+
+
+# ---------------------------------------------------------------------- destinations
+def _destinations_payload(s: Settings) -> dict:
+    return {"destinations": [dmod.public(d) for d in dmod.list_destinations(s)],
+            "default_destination": s.default_destination}
+
+
+def _settings_changed(st: WebState) -> None:
+    st.hub.broadcast({"type": "settings_changed", "settings": ser.settings_to_dict(st.settings)})
+
+
+def _stored(s: Settings, dest_id: str) -> dmod.Destination | None:
+    """A saved network destination (never the local folder)."""
+    entry = next((d for d in s.destinations if d.get("id") == dest_id), None)
+    return dmod.from_stored(entry) if entry is not None else None
+
+
+def _network_dest(s: Settings, dest_id: str) -> dmod.Destination:
+    if dest_id == LOCAL_DESTINATION:
+        raise ApiError(400, MSG_DEST_LOCAL)
+    dest = _stored(s, dest_id)
+    if dest is None:
+        raise ApiError(404, MSG_DEST_UNKNOWN)
+    return dest
+
+
+def _same_server(a: dmod.Destination, b: dmod.Destination) -> bool:
+    return (a.kind, a.host, dmod.port_of(a)) == (b.kind, b.host, dmod.port_of(b))
+
+
+def _from_form(previous: dmod.Destination | None, body: dict, s: Settings) -> dmod.Destination:
+    """``merged`` of what the page sent; a saved password or key is kept only for the same
+    server: one changed to another server never receives it (it has to be typed again)."""
+    ids = {d.get("id") for d in s.destinations}
+    dest = dmod.merged(previous, body, ids)
+    if previous is not None and not _same_server(dest, previous):
+        wiped = replace(previous, password="", key="", passphrase="")
+        dest = dmod.merged(wiped, body, ids)
+    return dest
+
+
+async def _checked(dest: dmod.Destination) -> None:
+    errors = dmod.validate(dest)
+    if not errors and dest.kind == "sftp" and dest.key:
+        problem = await dmod.key_problem(dest)
+        if problem:
+            errors = [problem]
+    if errors:
+        raise ApiError(400, "; ".join(errors) + ".")
+
+
+def _save_destinations(st: WebState, entries: list[dict], default: str | None = None) -> None:
+    s = st.settings
+    old, old_default = s.destinations, s.default_destination
+    s.destinations = entries
+    if default is not None:
+        s.default_destination = default
+    try:
+        _save_settings(st)
+    except ApiError:
+        s.destinations, s.default_destination = old, old_default
+        raise
+    _settings_changed(st)
+
+
+async def destinations_get(request: web.Request) -> web.Response:
+    return web.json_response(_destinations_payload(_st(request).settings))
+
+
+async def destination_create(request: web.Request) -> web.Response:
+    st = _st(request)
+    body = await _object(request)
+    dest = _from_form(None, body, st.settings)
+    await _checked(dest)
+    s = st.settings
+    if dest.id in {d.get("id") for d in s.destinations}:     # taken while the key was read
+        dest.id = dmod.new_id({d.get("id") for d in s.destinations})
+    _save_destinations(st, [*s.destinations, dmod.to_stored(dest)])
+    log.info("destinazione aggiunta: %s (%s)", dest.name, dmod.label(dest))
+    return web.json_response({"destination": dmod.public(dest), **_destinations_payload(s)})
+
+
+async def destination_update(request: web.Request) -> web.Response:
+    st = _st(request)
+    dest_id = request.match_info["id"]
+    body = await _object(request)
+    dest = _from_form(_network_dest(st.settings, dest_id), body, st.settings)
+    await _checked(dest)
+    s = st.settings
+    if _stored(s, dest_id) is None:                           # deleted meanwhile
+        raise ApiError(404, MSG_DEST_UNKNOWN)
+    entries = [dmod.to_stored(dest) if d.get("id") == dest_id else d for d in s.destinations]
+    _save_destinations(st, entries)
+    log.info("destinazione modificata: %s (%s)", dest.name, dmod.label(dest))
+    return web.json_response({"destination": dmod.public(dest), **_destinations_payload(s)})
+
+
+async def destination_delete(request: web.Request) -> web.Response:
+    st = _st(request)
+    s = st.settings
+    dest = _network_dest(s, request.match_info["id"])
+    # items already queued for it keep their place: their copy fails with a clear message
+    default = LOCAL_DESTINATION if s.default_destination == dest.id else None
+    _save_destinations(st, [d for d in s.destinations if d.get("id") != dest.id], default)
+    log.info("destinazione eliminata: %s", dest.name)
+    return web.json_response({"ok": True, **_destinations_payload(s)})
+
+
+def _probe_fn(st: WebState):
+    return getattr(st.engine, "probe_destination", None) or dmod.test
+
+
+async def _probe(st: WebState, dest: dmod.Destination, trust: str | None) -> dmod.ProbeResult:
+    if st.probes >= MAX_PROBES:
+        raise ApiError(429, MSG_PROBES)
+    st.probes += 1
+    try:
+        probe = _probe_fn(st)
+        # a server is trusted only when the person said so for the fingerprint shown
+        return await (probe(dest) if trust is None else probe(dest, trust=trust))
+    finally:
+        st.probes -= 1
+
+
+def _probe_dict(r: dmod.ProbeResult) -> dict:
+    return {"ok": r.ok, "message": r.message, "temporary": r.temporary,
+            "fingerprint": r.fingerprint, "needs_trust": r.needs_trust, "pinned": r.pinned}
+
+
+async def destination_test_unsaved(request: web.Request) -> web.Response:
+    """Test what the form holds, before saving it (``id``: the destination being edited,
+    whose saved password or key is used when the field is left empty)."""
+    st = _st(request)
+    body = await _object(request)
+    dest_id = body.get("id")
+    if dest_id is not None and not isinstance(dest_id, str):
+        raise ApiError(400, MSG_BAD_REQUEST)
+    previous = _network_dest(st.settings, dest_id) if dest_id else None
+    dest = _from_form(previous, body, st.settings)
+    r = await _probe(st, dest, None)              # nothing is pinned: it is not saved
+    return web.json_response({**_probe_dict(r), "pinned": False})
+
+
+async def destination_test(request: web.Request) -> web.Response:
+    st = _st(request)
+    dest_id = request.match_info["id"]
+    body = await _object(request)
+    trust = body.get("trust")
+    if trust is not None and not isinstance(trust, str):
+        raise ApiError(400, MSG_BAD_REQUEST)
+    dest = _network_dest(st.settings, dest_id)
+    before = (dest.host_key, dest.tls_fingerprint)
+    r = await _probe(st, dest, trust.strip() if trust and trust.strip() else None)
+    pinned = r.pinned and (dest.host_key, dest.tls_fingerprint) != before
+    if pinned:
+        s = st.settings
+        now = _stored(s, dest_id)
+        # saved only onto the same server (the form may have been saved meanwhile)
+        if now is not None and _same_server(now, dest) and now.ftps == dest.ftps:
+            now.host_key, now.tls_fingerprint = dest.host_key, dest.tls_fingerprint
+            entries = [dmod.to_stored(now) if d.get("id") == dest_id else d
+                       for d in s.destinations]
+            _save_destinations(st, entries)
+            log.info("impronta del server confermata per %s", dmod.label(now))
+        else:
+            pinned = False
+    return web.json_response({**_probe_dict(r), "pinned": pinned,
+                              **_destinations_payload(st.settings)})
 
 
 async def news_refresh(request: web.Request) -> web.Response:
@@ -918,6 +1110,12 @@ def create_app(engine: Engine, *, static_dir: Path = STATIC_DIR, icons_dir: Path
     r.add_put("/api/settings", settings_put)
     r.add_post("/api/settings/password", settings_password)
     r.add_post("/api/news/refresh", news_refresh)
+    r.add_get("/api/destinations", destinations_get)
+    r.add_post("/api/destinations", destination_create)
+    r.add_post("/api/destinations/test", destination_test_unsaved)
+    r.add_put("/api/destinations/{id}", destination_update)
+    r.add_delete("/api/destinations/{id}", destination_delete)
+    r.add_post("/api/destinations/{id}/test", destination_test)
     r.add_get("/ws", websocket)
     r.add_get("/", _page(Path(static_dir)))
     r.add_static("/static", Path(static_dir), follow_symlinks=False)

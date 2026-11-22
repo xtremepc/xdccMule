@@ -1,6 +1,6 @@
 // Cerca page: one tab per search, filters, Fonti column and a windowed results list
 // (only the rows on screen exist in the page, so 40 000 results stay smooth on a phone).
-import { $, h, clear, setText, icon, kindIcon, normName } from "./dom.js";
+import { $, h, clear, setText, icon, kindIcon, normName, destSummary, destBadge } from "./dom.js";
 import { post } from "./api.js";
 
 export const EVENTS = new Set(["search_started", "search_stopped", "search_finished",
@@ -432,9 +432,30 @@ async function chooseFolder() {
   return ok ? chosen : null;
 }
 
+/** The destination of this download: this computer or a network folder (its id). */
+async function chooseDestination(dests) {
+  const s = ctx.S.settings;
+  let chosen = dests.some((d) => d.id === s.default_destination) ? s.default_destination : dests[0].id;
+  const list = h("div", { class: "choices" }, dests.map((d) => h("label", { class: "check dest-choice" },
+    h("input", { type: "radio", name: "destination", value: d.id, checked: d.id === chosen,
+      onchange: () => { chosen = d.id; } }),
+    destBadge(d),
+    h("span", { class: "dest-choice-text" }, h("strong", { text: d.name }),
+      h("span", { class: "path muted", text: destSummary(d) })))));
+  const ok = await ctx.dialog({ title: "Dove salvare il file?", body: [list], buttons: [
+    { label: "Annulla", value: false }, { label: "Scarica", kind: "primary", value: true }] });
+  return ok ? chosen : null;
+}
+
 async function queuePack(p) {
   const body = { pack: packBody(p) };
-  if (ctx.S.settings && ctx.S.settings.ask_each_time) {
+  const s = ctx.S.settings;
+  const dests = (s && s.destinations) || [];
+  if (s && s.ask_each_time && dests.length >= 2) {
+    const id = await chooseDestination(dests);
+    if (id === null) return;
+    body.destination = id;
+  } else if (s && s.ask_each_time) {
     const dest = await chooseFolder();
     if (dest === null) return;
     body.dest = dest;

@@ -3,7 +3,7 @@
 import { $, h, clear, setText, kindIcon } from "./dom.js";
 import { post } from "./api.js";
 
-const STOPPABLE = new Set(["waiting", "connecting", "requested", "bot_queue", "downloading"]);
+const STOPPABLE = new Set(["waiting", "connecting", "requested", "bot_queue", "downloading", "uploading"]);
 
 let ctx = null;
 const items = new Map();       // id -> item, in queue order
@@ -15,10 +15,22 @@ let frame = 0;
 
 // ---------------------------------------------------------------------- pieces bar
 function updateBar(track, item) {
-  const sig = JSON.stringify(item.spans) + item.percent;
+  const copying = item.state_key === "uploading";
+  const sig = copying ? `copy${item.upload_percent}` : JSON.stringify(item.spans) + item.percent;
   if (track._sig === sig) return;
   track._sig = sig;
   clear(track);
+  track.classList.toggle("copying", copying);
+  if (copying) {                       // the download is complete: the bar shows the copy
+    const span = h("span", { class: "piece copy" });
+    span.style.left = "0";
+    span.style.width = `${item.upload_percent}%`;
+    track.append(span, h("span", { class: "pieces-label" }, `copia ${item.upload_percent}%`));
+    track.setAttribute("aria-valuenow", String(item.upload_percent));
+    track.setAttribute("aria-label", `Copia su ${item.destination_name}`);
+    return;
+  }
+  track.removeAttribute("aria-label");
   for (const [a, b, state] of item.spans || []) {
     if (state === "missing" || b <= a) continue;
     const span = h("span", { class: `piece ${state}` });
@@ -34,7 +46,7 @@ function updateBar(track, item) {
 function primaryAction(item) {
   if (STOPPABLE.has(item.state_key)) return ["stop", "Ferma"];
   if (item.state_key === "stopped") return ["resume", "Riprendi"];
-  if (item.state_key === "error") return ["retry", "Riprova"];
+  if (item.state_key === "error") return ["retry", item.upload_failed ? "Riprova copia" : "Riprova"];
   return null;
 }
 
@@ -90,6 +102,7 @@ function fillRow(el, item) {
   c.file.title = item.pack.filename;
   setText(c.size, item.size_text);
   updateBar(el._bar, item);
+  el._bar.title = item.upload_text || "";
   setText(c.speed, item.speed_text);
   setText(c.eta, item.eta_text);
   setText(c.state, item.state_text);
@@ -97,6 +110,7 @@ function fillRow(el, item) {
   setText(c.src, `${item.sources_text}`);
   c.src.dataset.label = "Fonti";
   el.classList.toggle("multi", item.sources_count >= 2);
+  el.classList.toggle("uploading", item.state_key === "uploading");
   const act = primaryAction(item);
   el._primary.hidden = !act;
   if (act) setText(el._primary, act[1]);
@@ -187,9 +201,27 @@ function renderActions() {
     resume: !!it && it.state_key === "stopped",
     retry: !!it && it.state_key === "error",
     remove: !!it,
-    delete: !!it && it.state_key !== "done",
+    // a complete file waiting for its copy is never a "partial" one
+    delete: !!it && it.state_key !== "done" && !it.copy_pending,
+    "delete-local": canDeleteLocal(it),
   };
   for (const b of document.querySelectorAll("#queue-actions [data-act]")) b.disabled = !can[b.dataset.act];
+  $("queue-actions").querySelector('[data-act="delete-local"]').hidden = !can["delete-local"];
+  setText($("retry-label"), it && it.upload_failed ? "Riprova copia" : "Riprova");
+}
+
+/** The downloaded file of a copy that did not happen, deletable (never one found on the disk). */
+function canDeleteLocal(it) {
+  return !!it && !!it.copy_pending && !it.found_local;
+}
+
+function copyLine(it) {
+  if (it.state_key === "done" && it.remote_path) return `Copiato in ${it.destination_name}: ${it.remote_path}`;
+  if (it.state_key === "uploading") {
+    return `Copia su ${it.destination_name}: ${it.upload_text || "in attesa"}${it.speed ? ` · ${it.speed_text}` : ""}`;
+  }
+  if (it.copy_pending) return `Scaricato, da copiare su ${it.destination_name}: il file è sul disco locale.`;
+  return "";
 }
 
 function segCell(text, label, cls = "") {
@@ -202,6 +234,9 @@ function renderSources() {
   $("sources-details").hidden = !it;
   setText($("sources-title"), it ? it.pack.filename : "Fonti");
   if (!it) return;
+  const copy = copyLine(it);
+  setText($("copy-info"), copy);
+  $("copy-info").hidden = !copy;
   const segs = it.segments || [];
   setText($("sources-hint"), it.single_source_text);
   $("sources-hint").hidden = segs.length > 0;
@@ -246,8 +281,9 @@ async function run(act, item) {
   try {
     if (act === "stop") await post(`/api/downloads/${encodeURIComponent(item.id)}/stop`);
     else if (act === "resume" || act === "retry") await post(`/api/downloads/${encodeURIComponent(item.id)}/resume`);
-    else if (act === "remove" || act === "delete") {
-      await post(`/api/downloads/${encodeURIComponent(item.id)}/remove`, { delete_partial: act === "delete" });
+    else if (act === "remove" || act === "delete" || act === "delete-local") {
+      await post(`/api/downloads/${encodeURIComponent(item.id)}/remove`,
+        { delete_partial: act === "delete", delete_local: act === "delete-local" });
       onRemoved(item.id);
     }
   } catch (e) {
@@ -262,14 +298,28 @@ async function confirmDelete(item) {
   if (ok) run("delete", item);
 }
 
+async function confirmDeleteLocal(item) {
+  const ok = await ctx.confirmDialog("Eliminare il file scaricato?",
+    `«${item.pack.filename}» è completo ma non è stato copiato su ${item.destination_name}: quello sul disco locale è l'unico esemplare. Viene tolto dalla coda e cancellato. Non si può annullare.`,
+    "Rimuovi ed elimina file locale", true);
+  if (ok) run("delete-local", item);
+}
+
 async function removeAsk(item) {
   const buttons = [{ label: "Annulla", value: null }, { label: "Rimuovi", kind: "primary", value: "remove" }];
-  if (item.state_key !== "done") buttons.splice(1, 0, { label: "Rimuovi ed elimina file parziale", kind: "danger", value: "delete" });
+  if (item.copy_pending) {
+    if (canDeleteLocal(item)) buttons.splice(1, 0, { label: "Rimuovi ed elimina file locale", kind: "danger", value: "delete-local" });
+  } else if (item.state_key !== "done") {
+    buttons.splice(1, 0, { label: "Rimuovi ed elimina file parziale", kind: "danger", value: "delete" });
+  }
+  const keeps = item.copy_pending ? "lascia sul disco locale il file scaricato, che non verrà più copiato."
+    : "lascia sul disco quanto già scaricato.";
   const choice = await ctx.dialog({ title: "Rimuovere il download?", body: [
     h("p", { class: "path", text: item.pack.filename }),
-    h("p", { class: "muted", text: "«Rimuovi» toglie il download dalla coda e lascia sul disco quanto già scaricato." }),
+    h("p", { class: "muted", text: `«Rimuovi» toglie il download dalla coda e ${keeps}` }),
   ], buttons });
   if (choice === "delete") confirmDelete(item);
+  else if (choice === "delete-local") confirmDeleteLocal(item);
   else if (choice === "remove") run("remove", item);
 }
 
@@ -309,6 +359,7 @@ export function init(c) {
       const it = selectedId ? items.get(selectedId) : null;
       if (!it) return;
       if (b.dataset.act === "delete") confirmDelete(it);
+      else if (b.dataset.act === "delete-local") confirmDeleteLocal(it);
       else run(b.dataset.act, it);
     });
   }

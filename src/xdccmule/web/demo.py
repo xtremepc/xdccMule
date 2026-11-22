@@ -1,8 +1,9 @@
 """Hidden ``--demo`` mode: an Engine with fake search, news, lists and downloads.
 
 Nothing touches the network: searches and news are generated here, the list check is
-simulated and the download manager never starts a real transfer (a timer moves the fake
-downloads forward). Used for screenshots and to try the web page by hand.
+simulated, the download manager never starts a real transfer or copy (a timer moves the
+fake downloads and copies forward) and the two network destinations are only tested by a
+fake that answers without connecting. Used for screenshots and to try the web page by hand.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import logging
 import random
 from pathlib import Path
 
+from xdccmule.core import destinations as dmod
 from xdccmule.core.downloads import DownloadItem, State
 from xdccmule.core.engine import Engine
 from xdccmule.core.models import Channel, Network
@@ -142,6 +144,35 @@ async def fake_check(channel: Channel, timeout: float) -> bool:
     return channel.name != "#vecchi-film"
 
 
+NAS_ID, SERVER_ID = "demonas1", "demosrv1"
+FAKE_FINGERPRINT = "SHA256:q3J8Zk1mVx7Rb2NcT9wYpLs4HdE6fGu0aKoXiMjQnWc"
+
+
+def demo_destinations() -> list[dict]:
+    """An SMB NAS (already working) and an SFTP server never confirmed (its test asks
+    whether to trust the fingerprint). The passwords are fake and never leave the folder."""
+    nas = dmod.Destination(NAS_ID, "NAS di casa", "smb", host="nas", share="Film",
+                           path="xdcc", user="casa", password="demo-non-usata")
+    srv = dmod.Destination(SERVER_ID, "Server", "sftp", host="server.example", path="/srv/xdcc",
+                           user="utente", password="demo-non-usata", keep_local=True)
+    return [dmod.to_stored(nas), dmod.to_stored(srv)]
+
+
+async def fake_probe(dest: dmod.Destination, trust: str = "") -> dmod.ProbeResult:
+    """The connection test of the demo: no network."""
+    await asyncio.sleep(0.6)
+    if dest.kind == "sftp" and not dest.host_key:
+        if trust != FAKE_FINGERPRINT:
+            return dmod.ProbeResult(False, dmod.TRUST_NEW_SFTP, fingerprint=FAKE_FINGERPRINT,
+                                    needs_trust=True)
+        dest.host_key = FAKE_FINGERPRINT
+        return dmod.ProbeResult(True, dmod.OK_MESSAGE, fingerprint=FAKE_FINGERPRINT,
+                                pinned=True)
+    if dest.host.endswith(".invalid"):
+        return dmod.ProbeResult(False, "server non trovato", temporary=True)
+    return dmod.ProbeResult(True, dmod.OK_MESSAGE, fingerprint=dest.host_key)
+
+
 def _pack(net, chan, bot, number, name, size, cat="Film") -> Pack:
     return Pack(net, chan, cat, bot, number, _size_text(size), size, name, False)
 
@@ -199,7 +230,25 @@ def demo_items(download_dir: Path) -> list[DownloadItem]:
                                    "Storie di Mare 2024 1080p WEB-DL ITA ENG.mkv", 2_950 * MB),
         state=State.DONE, total=2_950 * MB, received=2_950 * MB,
         final_file=str(download_dir / "Storie di Mare 2024 1080p WEB-DL ITA ENG.mkv"))
-    return [multi, single, queued, waiting, stopped, error, done]
+    done.destination, done.destination_name = NAS_ID, "NAS di casa"
+    done.remote_path = r"\\nas\Film\xdcc\Storie di Mare 2024 1080p WEB-DL ITA ENG.mkv"
+    done.final_file = ""
+    copy_name = "La Valle Incantata 2024 1080p WEB-DL ITA ENG.mkv"
+    copying = DownloadItem(
+        id="demo-copy", pack=_pack("Aurora", "#film-ita", "ITA|Film01", 58, copy_name, 3_640 * MB),
+        state=State.UPLOADING, total=3_640 * MB, received=3_640 * MB,
+        final_file=str(download_dir / copy_name), destination=NAS_ID,
+        destination_name="NAS di casa", upload_sent=1_310 * MB, upload_total=3_640 * MB,
+        upload_speed=11.2 * MB)
+    failed_name = "Ultimo Treno per Roma 2024 720p HDTV ITA.mkv"
+    failed = DownloadItem(
+        id="demo-copy-failed", pack=_pack("Cometa", "#hd", "CMT|HD", 21, failed_name, 1_180 * MB),
+        state=State.ERROR, total=1_180 * MB, received=1_180 * MB,
+        final_file=str(download_dir / failed_name), destination=SERVER_ID,
+        destination_name="Server", upload_total=1_180 * MB, upload_failed=True,
+        error="copia non riuscita su Server: impronta del server non ancora confermata: "
+              "usa «Prova connessione»")
+    return [multi, single, copying, failed, queued, waiting, stopped, error, done]
 
 
 class _Demo:
@@ -211,6 +260,8 @@ class _Demo:
     def install(self) -> None:
         eng, mgr = self.engine, self.engine.manager
         mgr.schedule = lambda: None               # no real transfer ever starts
+        mgr._uploads.pump = lambda: None           # nor a real copy: _tick moves them
+        eng.probe_destination = fake_probe         # read by the web server's test route
         eng.connected_networks = lambda: 2
         original_verify = eng.verify_lists
 
@@ -224,6 +275,8 @@ class _Demo:
             await original_start()
             have = {i.id for i in mgr.items()}
             for item in demo_items(Path(eng.settings.download_dir)):
+                if item.final_file and item.state != State.DONE:
+                    _placeholder(Path(item.final_file))    # "Riprova copia" finds the file
                 if item.id not in have:
                     mgr._items.append(item)
                     mgr._changed(item, save=True)
@@ -260,6 +313,9 @@ class _Demo:
                 item.speed = (0.8 + rnd.random() * 2) * MB
                 mgr._changed(item)
             return
+        if item.state == State.UPLOADING:
+            self._copy(item, rnd)
+            return
         if item.state != State.DOWNLOADING:
             return
         if item.segments:
@@ -284,6 +340,32 @@ class _Demo:
         else:
             mgr._changed(item)
 
+    def _copy(self, item: DownloadItem, rnd: random.Random) -> None:
+        mgr = self.engine.manager
+        total = item.upload_total or item.total or 500 * MB
+        item.upload_total = total
+        item.upload_speed = max(2 * MB, (item.upload_speed or 9 * MB) * (0.9 + rnd.random() * 0.2))
+        item.upload_sent = min(total, item.upload_sent + int(item.upload_speed * TICK))
+        if item.upload_sent < total:
+            mgr._changed(item)
+            return
+        name = item.destination_name or "destinazione"
+        item.remote_path = f"xdcc/{item.pack.filename}"
+        item.state, item.upload_speed, item.final_file = State.DONE, 0, ""
+        mgr._changed(item, save=True)
+        self.engine._emit("item_done", item=item)
+        mgr._log(f"copiato su {name}: {item.remote_path}")
+
+
+def _placeholder(path: Path) -> None:
+    """An empty stand-in for a downloaded file (only in the demo's own folder)."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_bytes(b"")
+    except OSError as e:
+        log.warning("demo: file finto non creato: %s", e)
+
 
 def demo_engine(data_dir: Path, download_dir: Path) -> Engine:
     """An Engine on ``data_dir`` with the demo archive, fake search/news and fake downloads.
@@ -294,6 +376,8 @@ def demo_engine(data_dir: Path, download_dir: Path) -> Engine:
     if first:
         engine.settings.web_require_password = False
         engine.settings.history = ["Il Grande Viaggio", "Notte a Milano"]
+        engine.settings.destinations = demo_destinations()
+        engine.settings.default_destination = NAS_ID
         engine.save_settings()
     if not engine.archive.path.exists() or first:
         engine.archive.save(demo_networks())

@@ -109,3 +109,23 @@ export function plural(n, one, many) {
 export const isNarrow = () => window.matchMedia("(max-width: 899.98px)").matches;
 /** Phone layout or a touch screen (tablet): one tap acts, no double click. */
 export const isTouch = () => isNarrow() || window.matchMedia("(pointer: coarse)").matches;
+
+// ---------------------------------------------------------------------- destinations
+export const DEST_KINDS = { local: "Questo computer", smb: "SMB", sftp: "SFTP", ftp: "FTP" };
+export const DEST_PORTS = { smb: 445, sftp: 22, ftp: 21 };
+
+/** Where a destination copies to, without user or password: "smb://nas/Film/xdcc". */
+export function destSummary(d) {
+  if (d.kind === "local") return d.path || "";
+  const scheme = d.kind === "ftp" && d.ftps ? "ftps" : d.kind;
+  const port = d.port && d.port !== DEST_PORTS[d.kind] ? `:${d.port}` : "";
+  const parts = [d.kind === "smb" ? d.share : "", d.path]
+    .map((s) => String(s || "").replace(/^[/\\]+|[/\\]+$/g, "")).filter(Boolean);
+  return `${scheme}://${d.host}${port}${parts.length ? "/" + parts.join("/") : ""}`;
+}
+
+/** The kind of a destination: the folder icon for this computer, a tag for the others. */
+export function destBadge(d) {
+  if (d.kind === "local") return h("span", { class: "dkind k-local", title: DEST_KINDS.local }, icon("folder", 20));
+  return h("span", { class: `dkind k-${d.kind}`, text: DEST_KINDS[d.kind] || d.kind });
+}

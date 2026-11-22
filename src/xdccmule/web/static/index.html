@@ -126,9 +126,10 @@
           <div class="actions desktop-only" id="queue-actions">
             <button class="btn" data-act="stop" type="button" disabled><img src="/icons/cancel.png" srcset="/icons/cancel@2x.png 2x" alt="" width="18" height="18">Ferma</button>
             <button class="btn" data-act="resume" type="button" disabled>Riprendi</button>
-            <button class="btn" data-act="retry" type="button" disabled><img src="/icons/refresh.png" srcset="/icons/refresh@2x.png 2x" alt="" width="18" height="18">Riprova</button>
+            <button class="btn" data-act="retry" type="button" disabled><img src="/icons/refresh.png" srcset="/icons/refresh@2x.png 2x" alt="" width="18" height="18"><span id="retry-label">Riprova</span></button>
             <button class="btn" data-act="remove" type="button" disabled>Rimuovi</button>
             <button class="btn danger" data-act="delete" type="button" disabled>Rimuovi ed elimina file parziale</button>
+            <button class="btn danger" data-act="delete-local" type="button" hidden>Rimuovi ed elimina file locale</button>
           </div>
         </div>
         <div class="queue" id="queue">
@@ -147,6 +148,7 @@
         </div>
         <div class="empty" id="sources-empty">Seleziona un download per vederne le fonti</div>
         <div class="sources-details" id="sources-details" hidden>
+          <p class="hint-line copy-info" id="copy-info" hidden></p>
           <p class="hint-line" id="sources-hint"></p>
           <div class="segs" id="segs">
             <div class="seg seg-head"><span>Pezzo</span><span>Da</span><span>A</span><span>Fonte</span><span>Canale</span><span>Rete</span><span>Stato</span><span>Velocità</span><span>Ricevuto</span></div>
@@ -194,6 +196,7 @@
     <section class="page" id="page-impostazioni" data-page="impostazioni" hidden>
       <div class="tabs settings-tabs" id="settings-tabs" role="tablist">
         <button class="tab" data-tab="download" type="button" role="tab">Download</button>
+        <button class="tab" data-tab="destinazioni" type="button" role="tab">Destinazioni</button>
         <button class="tab" data-tab="termine" type="button" role="tab">Al termine</button>
         <button class="tab" data-tab="rete" type="button" role="tab">Rete</button>
         <button class="tab" data-tab="aspetto" type="button" role="tab">Aspetto</button>
@@ -210,6 +213,15 @@
           <label class="check"><input name="auto_retry" type="checkbox"><span>Riprova automaticamente dopo un errore</span></label>
           <label class="check"><input name="multi_source" type="checkbox"><span>Scarica da più fonti</span></label>
           <label class="field"><span>Fonti per download</span><input name="max_sources" type="number" min="1" max="5" step="1" inputmode="numeric"></label>
+        </div>
+        <div class="stab" data-tab="destinazioni">
+          <p class="muted dest-intro">Dove finiscono i file scaricati: questo computer oppure una cartella di rete. Verso una cartella di rete il file viene prima scaricato qui e poi copiato.</p>
+          <div class="dest-list" id="dest-list" role="list" aria-label="Destinazioni"></div>
+          <div class="bar dest-bar">
+            <button class="btn" id="dest-add" type="button">Aggiungi destinazione</button>
+          </div>
+          <p class="hint">AFP non è tra i tipi: Apple lo ha abbandonato e i Mac e i NAS di oggi condividono le cartelle anche in SMB, che funziona meglio.</p>
+          <p class="hint">Password e chiavi sono salvate su questo dispositivo, leggibili solo dall'utente del servizio, non cifrate.</p>
         </div>
         <div class="stab" data-tab="termine">
           <label class="check"><input name="notify_done" type="checkbox"><span>Mostra un avviso a download completato</span></label>

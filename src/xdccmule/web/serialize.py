@@ -10,6 +10,7 @@ from xdccmule.core.models import Channel, Network
 from xdccmule.core.news import News, query_from_title
 from xdccmule.core.search import ListOutcome, Pack
 from xdccmule.core.settings import Settings
+from xdccmule.core.uploads import copy_pending
 
 _PACK_TYPES = {"network": str, "channel": str, "category": str, "bot": str, "number": int,
                "size_text": str, "size_bytes": int, "filename": str, "restricted": bool}
@@ -101,7 +102,27 @@ def item_to_dict(it: DownloadItem) -> dict:
         "sources": [pack_to_dict(p) for p in it.sources],
         "failed_sources": [{"raw": f, "text": fmt.failed_source_text(it, f)}
                            for f in it.failed_sources],
+        # copy to a network destination (remote_path never holds a user or a password)
+        "destination": it.destination,
+        "destination_name": it.destination_name,
+        "upload_sent": it.upload_sent,
+        "upload_total": it.upload_total,
+        "upload_percent": fmt.upload_percent(it),
+        "upload_text": _upload_text(it),
+        "upload_speed": it.upload_speed if it.state == State.UPLOADING else 0,
+        "remote_path": it.remote_path,
+        "upload_failed": it.upload_failed,
+        "upload_temporary": it.upload_temporary,
+        "found_local": it.found_local,
+        "copy_pending": copy_pending(it),
     }
+
+
+def _upload_text(it: DownloadItem) -> str:
+    """ "1,2 GB di 4,3 GB copiati" while the copy runs, "" otherwise."""
+    if it.state != State.UPLOADING or it.upload_total <= 0:
+        return ""
+    return f"{fmt.format_size(it.upload_sent)} di {fmt.format_size(it.upload_total)} copiati"
 
 
 def channel_to_dict(c: Channel) -> dict:
