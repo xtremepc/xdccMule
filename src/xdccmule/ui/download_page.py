@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 
 from xdccmule.core.downloads import State
 from xdccmule.core.formatting import ACTIVE  # noqa: F401  (the main window imports it here)
+from xdccmule.core.uploads import copy_pending
 from xdccmule.ui.icons import icon
 from xdccmule.ui.pieces_delegate import PiecesDelegate
 from xdccmule.ui.queue_model import QueueModel
@@ -131,7 +132,8 @@ class DownloadPage(QWidget):
         add("Riprova", lambda i: i.state == State.ERROR, lambda i: mgr.resume(i.id))
         menu.addSeparator()
         add("Rimuovi", lambda i: True, lambda i: self._remove(i, False))
-        add("Rimuovi ed elimina file parziale", lambda i: i.state != State.DONE,
+        add("Rimuovi ed elimina file parziale",
+            lambda i: i.state != State.DONE and not copy_pending(i),
             lambda i: self._remove(i, True))
         menu.addSeparator()
         add("Apri file", lambda i: i.state == State.DONE and i.final_file

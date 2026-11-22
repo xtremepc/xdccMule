@@ -33,7 +33,9 @@ from xdccmule.core.ratelimit import RateLimiter
 from xdccmule.core.search import Pack, search_all
 from xdccmule.core.segments import MIN_SPLIT, Segment, segment_path
 from xdccmule.core.settings import LOCAL_DESTINATION, Settings, write_json_atomic
-from xdccmule.core.uploads import MAX_UPLOADS, Uploader, category_dir, copy_pending, needs_copy
+from xdccmule.core.uploads import (
+    MAX_UPLOADS, RETRY_NOTE, Uploader, category_dir, copy_pending, needs_copy,
+)
 
 log = logging.getLogger(__name__)
 
@@ -256,12 +258,23 @@ class DownloadManager:
             return
         self._forget_retry(item.id)
         if copy_pending(item):                 # downloaded already: only the copy again
-            self._uploads.restart(item)
-            return
+            if Path(item.final_file).is_file():
+                self._uploads.restart(item)
+                return
+            self._log(f"{Path(item.final_file).name} non è più sul disco: lo riscarico")
+            self._uploads.forget_retry(item.id)
+            item.final_file, item.found_local, item.received = "", False, 0
+            item.segments = []
+            item.upload_sent = item.upload_total = 0
+            item.remote_path = ""
+            item.upload_failed = item.upload_temporary = False
         self._set(item, State.WAITING, error="")
         self.schedule()
 
-    def remove(self, id: str, delete_partial: bool = False) -> None:
+    def remove(self, id: str, delete_partial: bool = False, delete_local: bool = False) -> None:
+        """Drop an item. ``delete_partial`` deletes only its ``.part`` pieces, never a
+        complete file; ``delete_local`` (its own, clearly labelled action) deletes the
+        downloaded file of a copy still pending, unless that file was there before."""
         item = self._find(id)
         if item is None:
             return
@@ -271,7 +284,7 @@ class DownloadManager:
         copy = self._uploads.cancel(item)
         run = self._cancel_run(item)
         self._items.remove(item)
-        if delete_partial and pending:            # "elimina file locale"
+        if delete_local and pending and not item.found_local:     # "elimina file locale"
             final = Path(item.final_file)
             if copy is not None and not copy.done():
                 copy.add_done_callback(lambda _t: self._unlink(final))
@@ -558,6 +571,7 @@ class DownloadManager:
                 item.final_file = ""
             return False
         item.upload_sent, item.upload_speed, item.queue_position = 0, 0, None
+        item.error = item.error.split(RETRY_NOTE)[0]      # no timer survives a restart
         if copying or item.upload_temporary:
             if self._settings.autostart_queue:
                 item.state, item.error, item.upload_failed = State.UPLOADING, "", False

@@ -13,8 +13,8 @@ from xdccmule.core.models import Channel
 
 UNKNOWN = "—"
 _UNITS = ("KB", "MB", "GB", "TB")
-# states in which a download is at work (status bar "download attivi", queue title);
-# UPLOADING has its own slots (the copies), not a download slot
+# states counted as at work (status bar "download attivi", queue title). UPLOADING is
+# one of them, though a copy holds no download slot (copies have their own limit)
 ACTIVE = {State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING, State.UPLOADING}
 SEGMENT_STATES = {"pending": "in attesa", "active": "in corso", "done": "completato",
                   "verified": "verificato", "failed": "fallito"}

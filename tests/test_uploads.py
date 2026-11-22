@@ -26,6 +26,7 @@ class FakeUpload:
         self.max_running = 0
         self.cancelled = 0
         self.started = asyncio.Event()
+        self.names: list[str | None] = []
 
     async def __call__(self, local, dest, subdir="", progress=None, *, name=None):
         local = Path(local)
@@ -46,7 +47,8 @@ class FakeUpload:
                 raise action
             if progress:
                 progress(size, size)
-            return "ftp://nas/" + (f"{subdir}/" if subdir else "") + local.name
+            self.names.append(name)
+            return "ftp://nas/" + (f"{subdir}/" if subdir else "") + (name or local.name)
         except asyncio.CancelledError:
             self.cancelled += 1
             raise
@@ -375,17 +377,105 @@ async def test_restart_after_copy_error(env, fake, temporary):
     assert sends(env) == 1
 
 
-@pytest.mark.parametrize("delete", [True, False])
-async def test_remove_failed_copy(env, fake, delete):
+@pytest.mark.parametrize("delete_local", [True, False])
+async def test_remove_failed_copy(env, fake, delete_local):
     data = payload_of(5_000)
     FakeXdccBot(env.server, "Bot", payload=data)
     m = await env.manager()
     fake.plan = [UploadError("accesso negato", False)]
     item = m.add(pack_for("Bot", data))
     await env.wait_state(item, State.ERROR)
-    m.remove(item.id, delete_partial=delete)
+    m.remove(item.id, delete_local=delete_local)
     assert m.items() == []
-    assert (env.dl / "file.bin").exists() is not delete
+    assert (env.dl / "file.bin").exists() is not delete_local
+
+
+async def test_delete_partial_never_deletes_a_complete_file(env, fake):
+    data = payload_of(5_000)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    fake.plan = [UploadError("accesso negato", False)]
+    item = m.add(pack_for("Bot", data))
+    await env.wait_state(item, State.ERROR)
+    m.remove(item.id, delete_partial=True)
+    await asyncio.sleep(0.05)
+    assert (env.dl / "file.bin").read_bytes() == data      # the only complete copy
+
+
+@pytest.mark.parametrize("flags", [dict(delete_partial=True), dict(delete_local=True),
+                                   dict(delete_partial=True, delete_local=True)])
+async def test_remove_never_deletes_a_file_found_there(env, fake, flags):
+    data = payload_of(5_000)
+    env.dl.mkdir(parents=True)
+    (env.dl / "file.bin").write_bytes(data)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    fake.plan = [UploadError("accesso negato", False)]
+    item = m.add(pack_for("Bot", data))
+    await env.wait_state(item, State.ERROR)
+    assert item.found_local
+    m.remove(item.id, **flags)
+    await asyncio.sleep(0.05)
+    assert (env.dl / "file.bin").read_bytes() == data
+
+
+async def test_resume_when_local_file_is_gone_downloads_again(env, fake):
+    data = payload_of(5_000)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    fake.plan = [UploadError("accesso negato", False)]
+    item = m.add(pack_for("Bot", data))
+    await env.wait_state(item, State.ERROR)
+    (env.dl / "file.bin").unlink()
+    m.resume(item.id)
+    assert item.state == State.WAITING and item.final_file == "" and not item.upload_failed
+    await env.wait_state(item, State.DONE)
+    assert sends(env) == 2 and len(fake.calls) == 2
+
+
+async def test_stale_retry_note_dropped_on_load(env, fake):
+    data = payload_of(5_000)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m1 = await env.manager(retry_delays=(30.0,))
+    fake.plan = [UploadError("rete", True)]
+    env.settings.autostart_queue = False
+    item = m1.add(pack_for("Bot", data))
+    await env.wait_state(item, State.ERROR)
+    assert "nuovo tentativo" in item.error
+    await m1.shutdown()
+    await env.pools[0].close_all()
+    m2 = await env.manager()
+    [again] = m2.items()
+    assert again.state == State.ERROR and again.error == "copia non riuscita su NAS: rete"
+
+
+async def test_remote_gets_the_clean_pack_name(env, fake):
+    env.settings.category_subfolders = True
+    data = payload_of(5_000)
+    (env.dl / "Film").mkdir(parents=True)
+    (env.dl / "Film" / "file.bin").write_bytes(b"altro")    # the local move adds " (1)"
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    item = m.add(dataclasses.replace(pack_for("Bot", data), category="Film"))
+    await env.wait_state(item, State.DONE)
+    assert fake.calls[0][0] == env.dl / "Film" / "file (1).bin"
+    assert fake.names == ["file.bin"] and item.remote_path == "ftp://nas/Film/file.bin"
+
+
+async def test_remote_path_saved_before_local_file_goes(env, fake, monkeypatch):
+    data = payload_of(5_000)
+    FakeXdccBot(env.server, "Bot", payload=data)
+    m = await env.manager()
+    seen: list = []
+    real = m._unlink
+
+    def unlink(path):
+        seen.append(json.loads(env.queue_path.read_text(encoding="utf-8"))["items"][0]["remote_path"])
+        real(path)
+    monkeypatch.setattr(m, "_unlink", unlink)
+    item = m.add(pack_for("Bot", data))
+    await env.wait_state(item, State.DONE)
+    assert seen == ["ftp://nas/file.bin"]
 
 
 async def test_remove_during_copy_deletes_after_cancel(env, fake):
@@ -395,7 +485,7 @@ async def test_remove_during_copy_deletes_after_cancel(env, fake):
     fake.gate = asyncio.Event()
     item = m.add(pack_for("Bot", data))
     await asyncio.wait_for(fake.started.wait(), 3)
-    m.remove(item.id, delete_partial=True)
+    m.remove(item.id, delete_local=True)
     async with asyncio.timeout(3):
         while (env.dl / "file.bin").exists():
             await asyncio.sleep(0.01)

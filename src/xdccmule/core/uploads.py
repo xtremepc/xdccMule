@@ -31,6 +31,7 @@ MAX_UPLOADS = 2            # copies running at the same time
 SPEED_WINDOW = 3.0         # seconds of progress the copy speed is measured on
 ERR_COPY = "copia non riuscita su {name}: {reason}"
 ERR_GONE = "la destinazione «{name}» non esiste più"
+RETRY_NOTE = " · nuovo tentativo tra "     # appended to the error while a retry waits
 
 
 def needs_copy(item: DownloadItem) -> bool:
@@ -153,7 +154,7 @@ class Uploader:
             samples.append((time.monotonic(), 0))
             remote = await _dest.upload(Path(item.final_file), dest,
                                         category_dir(mgr._settings, item.pack.category),
-                                        progress)
+                                        progress, name=self._remote_name(item))
         except asyncio.CancelledError:
             raise                      # stopped, removed or shutting down: they set the state
         except _dest.UploadError as e:
@@ -172,11 +173,19 @@ class Uploader:
                 del self._tasks[item.id]
             self.pump()
 
+    @staticmethod
+    def _remote_name(item: DownloadItem) -> str:
+        """The clean pack name (the local one may carry a " (1)" from the category move)."""
+        name = safe_filename(item.pack.filename or "")
+        return name if name != "file" else Path(item.final_file).name
+
     def _succeeded(self, item: DownloadItem, dest: _dest.Destination, remote: str) -> None:
         from xdccmule.core.downloads import State
         mgr = self._mgr
         self._attempts.pop(item.id, None)
         local = Path(item.final_file)
+        item.remote_path = remote
+        mgr._save()                       # where the copy is, before the local file goes
         if not (dest.keep_local or item.found_local):
             mgr._unlink(local)
         mgr._log(f"copiato su {dest.name}: {remote}")
@@ -197,7 +206,7 @@ class Uploader:
                 and used < len(delays):
             delay = delays[used]
             self._attempts[item.id] = used + 1
-            error = f"{text} · nuovo tentativo tra {max(1, math.ceil(delay))} s " \
+            error = f"{text}{RETRY_NOTE}{max(1, math.ceil(delay))} s " \
                     f"({used + 1}/{len(delays)})"
             self._timers[item.id] = asyncio.get_running_loop().call_later(
                 delay, self._retry_due, item.id)
