@@ -451,11 +451,13 @@ async def test_pool_idle_close_and_reconnect(env):
     pool = NetworkPool(lambda: "tester", lambda n, k, d: events.append((n, k)), idle_close=0.1)
     env.pools.append(pool)
     net = net_for(env.server)
+    assert pool.connected_count() == 0
     pool.acquire(net.name)
     conn = await pool.get(net)
+    assert pool.connected_count() == 1
     pool.release(net.name)
     await asyncio.sleep(0.3)
-    assert not conn.connected
+    assert not conn.connected and pool.connected_count() == 0
     assert ("Finta", "disconnected") in events
     pool.acquire(net.name)
     conn2 = await pool.get(net)                 # single-use connections: a new one

@@ -27,9 +27,11 @@ def describe_event(network: str, kind: str, data: dict) -> str | None:
 
 
 class EngineBridge(QObject):
-    packs_found = Signal(list)
-    list_outcome = Signal(object)
-    search_finished = Signal()
+    # every search signal carries the id returned by start_search()
+    packs_found = Signal(int, list)
+    list_outcome = Signal(int, object)
+    search_finished = Signal(int)
+    networks_changed = Signal()        # the number of connected networks changed
     item_changed = Signal(object)
     item_done = Signal(object)
     log = Signal(str)
@@ -50,12 +52,25 @@ class EngineBridge(QObject):
             self.archive, self.settings, data_dir / "queue.json", self.pool,
             self.item_changed.emit, self.emit_log, on_done=self.item_done.emit)
         self._search_task: asyncio.Future | None = None
+        self._search_seq = 0
         self._search_fn = search_fn
+        self._connected = 0
 
     def _on_net_event(self, network: str, kind: str, data: dict) -> None:
         line = describe_event(network, kind, data)
         if line:
             self.emit_log(line)
+        count = self.pool.connected_count()
+        if count != self._connected:
+            self._connected = count
+            self.networks_changed.emit()
+
+    def connected_networks(self) -> int:
+        return self.pool.connected_count()
+
+    def list_count(self) -> int:
+        """Number of lists a search queries now."""
+        return len(self.archive.enabled_channels())
 
     def emit_log(self, line: str) -> None:
         if self._log_backlog is not None:
@@ -72,23 +87,30 @@ class EngineBridge(QObject):
         await self.manager.start()
 
     async def stop(self) -> None:
+        task = self._search_task
         self.cancel_search()
+        if task is not None:            # let it unwind now: no task left behind at exit
+            await asyncio.gather(task, return_exceptions=True)
         await self.manager.shutdown()
         await self.pool.close_all()
 
     def save_settings(self) -> None:
         save_settings(self.settings_path, self.settings)
 
-    def start_search(self, query: str) -> None:
+    def start_search(self, query: str) -> int:
+        """Start a search (cancelling the running one); returns its id."""
         self.cancel_search()
-        self._search_task = asyncio.ensure_future(self._search(query))
+        self._search_seq += 1
+        sid = self._search_seq
+        self._search_task = asyncio.ensure_future(self._search(sid, query))
+        return sid
 
     def cancel_search(self) -> None:
         task, self._search_task = self._search_task, None
         if task is not None and not task.done():
             task.cancel()
 
-    async def _search(self, query: str) -> None:
+    async def _search(self, sid: int, query: str) -> None:
         task = asyncio.current_task()
         try:
             targets = self.archive.enabled_channels()
@@ -97,8 +119,8 @@ class EngineBridge(QObject):
 
             await self._search_fn(
                 targets, query, self.settings.search_timeout,
-                lambda packs: current() and self.packs_found.emit(packs),
-                lambda o: current() and self.list_outcome.emit(o))
+                lambda packs: current() and self.packs_found.emit(sid, packs),
+                lambda o: current() and self.list_outcome.emit(sid, o))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -107,4 +129,4 @@ class EngineBridge(QObject):
             # a cancelled/superseded search has already been detached: no signal
             if self._search_task is task:
                 self._search_task = None
-                self.search_finished.emit()
+                self.search_finished.emit(sid)

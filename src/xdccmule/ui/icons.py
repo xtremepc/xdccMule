@@ -5,7 +5,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QApplication
 
-NAMES = ("search", "stop", "download", "settings", "archive", "log", "folder")
+NAMES = ("search", "stop", "download", "settings", "archive", "log", "folder", "news")
 KINDS = ("video", "audio", "archive", "document", "program", "other")
 _SIZE = 64
 
@@ -45,6 +45,13 @@ def _draw(name: str, p: QPainter, color: QColor) -> None:
         path.moveTo(8, 18); path.lineTo(26, 18); path.lineTo(32, 25)
         path.lineTo(56, 25); path.lineTo(56, 50); path.lineTo(8, 50); path.closeSubpath()
         p.drawPath(path)
+    elif name == "news":                      # folded newspaper: headline block and lines
+        p.drawRoundedRect(QRectF(8, 10, 48, 44), 4, 4)
+        p.setBrush(color)
+        p.drawRect(QRectF(16, 18, 14, 12))
+        p.setBrush(Qt.NoBrush)
+        for x1, y in ((36, 20), (36, 28), (16, 38), (16, 46)):
+            p.drawLine(QPointF(x1, y), QPointF(48, y))
 
 
 def _draw_kind(kind: str, p: QPainter, color: QColor) -> None:

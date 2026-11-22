@@ -7,7 +7,7 @@ from PySide6.QtGui import QDesktopServices
 from xdccmule.core.downloads import DownloadItem, State
 from xdccmule.core.search import Pack
 from xdccmule.core.settings import Settings
-from xdccmule.ui.log_window import LogWindow
+from xdccmule.ui.log_page import LogPage
 from xdccmule.ui.main_window import MainWindow
 from xdccmule.ui.queue_model import QueueModel, format_eta, format_size, format_speed
 
@@ -67,11 +67,12 @@ class QFakeManager:
 
 
 class QFakeBridge(QObject):
-    packs_found = Signal(list)
-    list_outcome = Signal(object)
-    search_finished = Signal()
+    packs_found = Signal(int, list)
+    list_outcome = Signal(int, object)
+    search_finished = Signal(int)
     item_changed = Signal(object)
     item_done = Signal(object)
+    networks_changed = Signal()
     log = Signal(str)
 
     def __init__(self, items=(), download_dir="/tmp/dl"):
@@ -80,8 +81,10 @@ class QFakeBridge(QObject):
         self.settings = Settings(download_dir=download_dir, history=[])
         self.settings_path = None
         self.backlog: list[str] = []
-    def start_search(self, q): pass
+    def start_search(self, q): return 1
     def cancel_search(self): pass
+    def connected_networks(self): return 0
+    def list_count(self): return 0
     def save_settings(self): pass
     def drain_log_backlog(self):
         lines, self.backlog = self.backlog, []
@@ -90,6 +93,7 @@ class QFakeBridge(QObject):
 
 def make_window(qtbot, items=()):
     w = MainWindow(QFakeBridge(items)); qtbot.addWidget(w); w.show()
+    w.show_page("download")
     return w
 
 
@@ -160,8 +164,8 @@ def test_open_file_and_folder(qtbot, tmp_path, monkeypatch):
     assert urls == [str(final), str(tmp_path), str(tmp_path / "sub"), "/tmp/dl"]
 
 
-def test_log_window_caps_lines(qtbot):
-    lw = LogWindow(); qtbot.addWidget(lw)
+def test_log_page_caps_lines(qtbot):
+    lw = LogPage(); qtbot.addWidget(lw)
     for i in range(5100):
         lw.append(f"riga {i}")
     assert lw.text.document().blockCount() == 5000
@@ -175,7 +179,7 @@ def test_log_lines_from_before_the_window_are_shown(qtbot):
     b = QFakeBridge()
     b.backlog = ["coda salvata illeggibile"]
     w = MainWindow(b); qtbot.addWidget(w)
-    assert "coda salvata illeggibile" in w.log_window.text.toPlainText()
+    assert "coda salvata illeggibile" in w.log_page.text.toPlainText()
     assert b.backlog == []
 
 
@@ -193,10 +197,11 @@ def test_log_menu_enabled_and_buffers_before_open(qtbot):
     act = w.tool_actions["Registro…"]
     assert act.isEnabled()
     act.trigger()
-    assert w.log_window.isVisible() and "ciao" in w.log_window.text.toPlainText()
-    first = w.log_window
+    assert w.log_page.isVisible() and "ciao" in w.log_page.text.toPlainText()
+    assert w.current_page() == "registro"
+    first = w.log_page
     act.trigger()
-    assert w.log_window is first
+    assert w.log_page is first and w.current_page() == "registro"
 
 
 def test_progress_delegate_text_legible_light_and_dark(qtbot):
@@ -318,9 +323,9 @@ def test_panel_follows_item_not_row_after_removals(qtbot):
     w = make_window(qtbot, [a, b])
     w.queue_view.selectRow(1)
     assert w.sources_panel.item.id == "b"
-    w._remove(a, False)                          # row of "b" shifts to 0
+    w.download_page._remove(a, False)                          # row of "b" shifts to 0
     assert w.sources_panel.item.id == "b"
-    w._remove(b, False)
+    w.download_page._remove(b, False)
     assert w.sources_panel.item is None
     assert w.sources_panel.empty_label.isVisibleTo(w)
 
@@ -329,7 +334,7 @@ def test_remove_without_selection_clears_panel(qtbot):
     it = multi_item(id="m")
     w = make_window(qtbot, [it])
     w.sources_panel.show_item(it)
-    w._remove(it, False)
+    w.download_page._remove(it, False)
     assert w.sources_panel.item is None
 
 
@@ -338,6 +343,6 @@ def test_details_entry_selects_row_and_focuses_panel(qtbot):
     w = make_window(qtbot, [a, b])
     w.show_sources(b)
     assert w.sources_panel.item.id == "b"
-    assert [i.id for i in w._selected_items()] == ["b"]
+    assert [i.id for i in w.download_page._selected_items()] == ["b"]
     assert w.sources_panel.table.hasFocus() or w.sources_panel.isAncestorOf(
         w.focusWidget())

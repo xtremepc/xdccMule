@@ -1,19 +1,17 @@
-"""Non-modal log window: timestamped read-only lines, capped at 5000."""
+"""Registro page: timestamped read-only lines, capped at 5000."""
 from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget
 
 MAX_LINES = 5000
 
 
-class LogWindow(QWidget):
+class LogPage(QWidget):
     def __init__(self, parent=None) -> None:
-        super().__init__(parent, Qt.Window)    # own window, but owned (and destroyed) by its parent
-        self.setWindowTitle("Registro")
-        self.resize(760, 420)
+        super().__init__(parent)
+        self.setObjectName("logPage")
         self.text = QPlainTextEdit(readOnly=True)
         self.text.setMaximumBlockCount(MAX_LINES)
         self.copy_button = QPushButton("Copia")

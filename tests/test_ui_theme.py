@@ -21,7 +21,7 @@ def test_apply_theme_dark_and_back_to_system(qtbot):
 
 
 @pytest.mark.parametrize("name", ["search", "stop", "download", "settings", "archive",
-                                  "log", "folder"])
+                                  "log", "folder", "news"])
 def test_icons_exist(qtbot, name):
     assert not icon(name).isNull()
     assert not icon(name).pixmap(22, 22).isNull()

@@ -35,7 +35,7 @@ def test_window_close_runs_async_shutdown(qapp, tmp_path):
     windows = []
 
     def on_shown(w):
-        windows.extend([w, w.log_window])
+        windows.extend([w, w.log_page])
         QTimer.singleShot(100, w.close)
 
     loop = qasync.QEventLoop(qapp)
@@ -50,3 +50,29 @@ def test_window_close_runs_async_shutdown(qapp, tmp_path):
     # so nothing Qt-owned is left for interpreter teardown
     assert len(windows) == 2
     assert not any(shiboken6.isValid(w) for w in windows)
+
+
+def test_quit_with_a_running_search_leaves_no_task(qapp, tmp_path):
+    ended = []
+
+    async def endless(*a):
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            ended.append(1)
+    bridge = EngineBridge(tmp_path / "d", tmp_path / "dl", search_fn=endless)
+    tasks = []
+
+    def on_shown(w):
+        w.search_page.start_search("qualcosa")
+        tasks.append(bridge._search_task)
+        QTimer.singleShot(100, w.close)
+
+    loop = qasync.QEventLoop(qapp)
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(run(bridge, on_shown))
+        assert tasks and tasks[0].done() and ended == [1]
+        assert bridge._search_task is None
+    finally:
+        _close_loop(loop)

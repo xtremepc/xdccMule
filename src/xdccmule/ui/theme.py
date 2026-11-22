@@ -51,3 +51,12 @@ def apply_theme(app: QApplication, theme: str) -> None:
         refresh = getattr(widget, "_refresh_icons", None)
         if callable(refresh):
             refresh()
+
+
+def style_table(view) -> None:
+    """Common look of the results and queue tables."""
+    view.verticalHeader().hide()
+    view.verticalHeader().setDefaultSectionSize(26)
+    view.setAlternatingRowColors(True)
+    view.setShowGrid(False)
+    view.setWordWrap(False)

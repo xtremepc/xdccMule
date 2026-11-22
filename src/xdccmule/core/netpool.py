@@ -41,6 +41,10 @@ class NetworkPool:
         conn = self._current.get(self._key(network_name))
         return conn if conn is not None and conn.connected else None
 
+    def connected_count(self) -> int:
+        """Networks whose current connection is registered and open."""
+        return sum(1 for conn in self._current.values() if conn.connected)
+
     # ------------------------------------------------------------------ connections
     async def get(self, network: Network) -> IrcConnection:
         key = self._key(network.name)
