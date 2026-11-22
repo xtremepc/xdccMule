@@ -28,6 +28,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="cartella di impostazioni, coda e archivio")
     p.add_argument("--download-dir", type=Path, default=Path.home() / "Downloads" / "xdccMule",
                    help="cartella di download predefinita")
+    p.add_argument("--allowed-host", action="append", default=[], metavar="NOME",
+                   help="nome con cui raggiungi il server oltre a IP, localhost e il nome "
+                        "del computer (ripetibile)")
     a = p.parse_args(argv)
     a.data_dir = a.data_dir.expanduser()
     a.download_dir = a.download_dir.expanduser()
@@ -61,7 +64,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(1)
     engine = Engine(args.data_dir, args.download_dir)
     engine.add_listener(lambda name, data: log.info("%s", data["line"]) if name == "log" else None)
-    code = asyncio.run(serve(engine, args.host, args.port))
+    code = asyncio.run(serve(engine, args.host, args.port, allowed_hosts=args.allowed_host))
     raise SystemExit(code)
 
 

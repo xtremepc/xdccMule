@@ -87,14 +87,16 @@ async def test_setup_then_login_logout(web):
                   "setup_needed": True}
     r = await c.get("/api/state")
     assert r.status == 401 and (await r.json())["setup"] is True
-    r = await c.post("/api/auth/setup", json={"password": "abc"})
+    from xdccmule.web.server import STATE
+    code = c.app[STATE].setup_code
+    r = await c.post("/api/auth/setup", json={"password": "abc", "code": code})
     assert r.status == 400 and "almeno" in (await r.json())["error"]
-    r = await c.post("/api/auth/setup", json={"password": "segreta1"})
+    r = await c.post("/api/auth/setup", json={"password": "segreta1", "code": code})
     assert r.status == 200
     assert c.engine.settings.web_password_hash.startswith("scrypt$")
     assert "segreta1" not in (c.engine.data_dir / "settings.json").read_text()
     assert (await c.get("/api/state")).status == 200      # setup logs in
-    r = await c.post("/api/auth/setup", json={"password": "altra123"})
+    r = await c.post("/api/auth/setup", json={"password": "altra123", "code": code})
     assert r.status == 409                                 # only once
     await c.post("/api/auth/logout")
     assert (await c.get("/api/state")).status == 401
@@ -120,7 +122,8 @@ async def test_too_many_wrong_logins(web):
 async def test_disable_password_and_come_back_without(web):
     c = await web(password="segreta1")
     await c.login("segreta1")
-    r = await c.put("/api/settings", json={"web_require_password": False})
+    r = await c.put("/api/settings", json={"web_require_password": False,
+                                           "current_password": "segreta1"})
     assert r.status == 200
     c.session.cookie_jar.clear()
     assert (await c.get("/api/state")).status == 200
@@ -214,7 +217,8 @@ async def test_csrf_from_another_site_is_refused(web):
         await c.ws_connect("/ws", headers={"Origin": ORIGIN_EVIL})
     assert "403" in str(exc.value)
     # the same page is fine
-    r = await c.put("/api/settings", json={"web_require_password": False},
+    r = await c.put("/api/settings", json={"web_require_password": False,
+                                           "current_password": "segreta1"},
                     headers={"Origin": origin_of(c)})
     assert r.status == 200
 
@@ -235,3 +239,134 @@ async def test_security_headers(web):
     assert "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]
     r = await c.get("/api/state")
     assert r.headers["Cache-Control"] == "no-store"
+
+
+# ---------------------------------------------------------------------- review fixes
+async def test_parallel_wrong_logins_are_limited(web):
+    import asyncio
+    c = await web(password="segreta1")
+    rs = await asyncio.gather(*(c.post("/api/auth/login", json={"password": "no"})
+                                for _ in range(20)))
+    codes = [r.status for r in rs]
+    assert codes.count(401) <= 5 and codes.count(429) >= 15, codes
+
+
+async def test_parallel_wrong_current_passwords_are_limited(web):
+    import asyncio
+    c = await web(password="segreta1")
+    await c.login("segreta1")
+    rs = await asyncio.gather(*(c.post("/api/settings/password",
+                                       json={"current": "no", "new": "nuova123"})
+                                for _ in range(20)))
+    codes = [r.status for r in rs]
+    assert codes.count(400) <= 5 and codes.count(429) >= 15, codes
+
+
+def test_global_failure_cap():
+    now = [0.0]
+    lim = LoginLimiter(clock=lambda: now[0])
+    for i in range(30):
+        assert lim.begin(f"10.0.0.{i}")
+        lim.end(f"10.0.0.{i}", ok=False)
+    assert not lim.begin("10.0.1.1")                       # 30 failures/minute everywhere
+    now[0] += 61
+    assert lim.begin("10.0.1.1")
+
+
+def test_success_releases_the_reservation():
+    lim = LoginLimiter()
+    for _ in range(10):
+        assert lim.begin("1.1.1.1")
+        lim.end("1.1.1.1", ok=True)
+    assert not lim.blocked("1.1.1.1")
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "192.168.1.20:9999", "[::1]:9999", "localhost",
+                                  "LOCALHOST:9999"])
+def test_host_allowed_accepts_ips_and_local_names(host):
+    assert auth.host_allowed(host, ())
+
+
+def test_host_allowed_names(monkeypatch):
+    monkeypatch.setattr(auth.socket, "gethostname", lambda: "raspberrypi")
+    assert auth.host_allowed("raspberrypi:9999", ())
+    assert auth.host_allowed("raspberrypi.local:9999", ())
+    assert auth.host_allowed("mulo.casa:9999", ("mulo.casa",))
+    for bad in ("evil.example", "evil.example:9999", "raspberrypi.evil.example", "", None):
+        assert not auth.host_allowed(bad, ())
+
+
+async def test_dns_rebinding_host_is_refused(web):
+    c = await web(require=False, password=None)
+    evil = {"Host": "evil.example:9999"}
+    for path in ("/api/state", "/", "/icons/download.png"):
+        r = await c.get(path, headers=evil)
+        assert r.status == 403, path
+    r = await c.get("/api/state", headers=evil)
+    assert (await r.json())["error"] == "Richiesta rifiutata: indirizzo non riconosciuto."
+    with pytest.raises(Exception) as exc:
+        await c.ws_connect("/ws", headers=evil)
+    assert "403" in str(exc.value)
+    assert (await c.get("/api/state")).status == 200
+
+
+async def test_allowed_host_option(web):
+    c = await web(require=False, password=None, allowed_hosts=["mulo.casa"])
+    assert (await c.get("/api/state", headers={"Host": "mulo.casa:9999"})).status == 200
+
+
+async def test_setup_needs_the_code_from_the_log(web):
+    from xdccmule.web.server import STATE
+    c = await web(require=True, password=None)
+    code = c.app[STATE].setup_code
+    assert code and len(code) == 6 and code.isdigit()
+    r = await c.post("/api/auth/setup", json={"password": "segreta1"})
+    assert r.status == 403 and "Codice" in (await r.json())["error"]
+    r = await c.post("/api/auth/setup", json={"password": "segreta1", "code": "000000"
+                                              if code != "000000" else "111111"})
+    assert r.status == 403
+    assert c.engine.settings.web_password_hash == ""
+    r = await c.post("/api/auth/setup", json={"password": "segreta1", "code": code})
+    assert r.status == 200
+    assert c.app[STATE].setup_code is None
+
+
+async def test_no_setup_code_when_a_password_exists(web):
+    from xdccmule.web.server import STATE
+    c = await web(password="segreta1")
+    assert c.app[STATE].setup_code is None
+
+
+def test_private_json_files(tmp_path):
+    from xdccmule.core.archive import ArchiveStore
+    from xdccmule.core.settings import Settings, save_settings
+    save_settings(tmp_path / "settings.json", Settings(download_dir=str(tmp_path)))
+    ArchiveStore(tmp_path / "archive.json").save([])
+    for name in ("settings.json", "archive.json"):
+        assert stat.S_IMODE((tmp_path / name).stat().st_mode) == 0o600
+
+
+async def test_turning_the_password_off_needs_the_current_one(web):
+    c = await web(password="segreta1")
+    await c.login("segreta1")
+    r = await c.put("/api/settings", json={"web_require_password": False})
+    assert r.status == 403
+    assert (await r.json())["error"] == "Per disattivare la password scrivi quella attuale."
+    r = await c.put("/api/settings", json={"web_require_password": False,
+                                           "current_password": "sbagliata"})
+    assert r.status == 403 and c.engine.settings.web_require_password is True
+    r = await c.put("/api/settings", json={"web_require_password": False,
+                                           "current_password": "segreta1"})
+    assert r.status == 200 and c.engine.settings.web_require_password is False
+
+
+async def test_old_world_readable_files_are_tightened(web, tmp_path):
+    from xdccmule.core.engine import Engine
+    e = Engine(tmp_path / "vecchi", tmp_path / "dl")
+    e.save_settings()
+    e.archive.save([])
+    for p in (e.settings_path, e.archive.path):
+        p.chmod(0o644)
+    await web(require=False, engine=e)
+    for p in (e.settings_path, e.archive.path):
+        assert stat.S_IMODE(p.stat().st_mode) == 0o600

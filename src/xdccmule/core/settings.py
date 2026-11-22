@@ -54,11 +54,16 @@ def random_nick() -> str:
 
 
 def write_json_atomic(path: Path, data: object) -> None:
-    """Write JSON to ``path`` via a temp file + os.replace (never a half-written file)."""
+    """Write JSON to ``path`` via a temp file + os.replace (never a half-written file),
+    readable only by the owner."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    # private: settings hold the web password hash, the archive NickServ passwords
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(data, indent=2, ensure_ascii=False))
+    os.chmod(tmp, 0o600)                 # a .tmp left over with other permissions
     os.replace(tmp, path)
 
 

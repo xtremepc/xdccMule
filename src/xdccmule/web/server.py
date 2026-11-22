@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hmac
 import json
 import logging
 import signal
@@ -15,7 +16,7 @@ import sys
 from collections import deque
 from dataclasses import fields
 from pathlib import Path
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Iterable
 
 from aiohttp import WSCloseCode, WSMsgType, web
 
@@ -28,8 +29,8 @@ from xdccmule.core.models import Channel, Network
 from xdccmule.core.settings import Settings, SettingsError, add_history, updated_settings
 from xdccmule.web import serialize as ser
 from xdccmule.web.auth import (
-    COOKIE, SESSION_SECONDS, LoginLimiter, Sessions, hash_password, password_problem,
-    same_origin, verify_password,
+    COOKIE, SESSION_SECONDS, LoginLimiter, Sessions, hash_password, host_allowed,
+    new_setup_code, password_problem, same_origin, verify_password,
 )
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,10 @@ MSG_SETUP = "Crea una password per proteggere xdccMule."
 MSG_BAD_REQUEST = "Richiesta non valida."
 MSG_TOO_MANY = "Troppi tentativi sbagliati: riprova fra un minuto."
 MSG_VERIFYING = "Verifica delle liste in corso: riprova al termine."
+MSG_HOST = "Richiesta rifiutata: indirizzo non riconosciuto."
+MSG_TOO_BIG = "File o richiesta troppo grande (max 8 MB)."
+MSG_SETUP_CODE = "Codice di configurazione errato: lo trovi nel registro del servizio."
+QUERY_MAX = 200
 
 
 class ApiError(Exception):
@@ -163,8 +168,20 @@ class SearchTab:
 
 
 class WebState:
-    def __init__(self, engine: Engine, *, secret_path: Path) -> None:
+    def __init__(self, engine: Engine, *, secret_path: Path,
+                 allowed_hosts: tuple[str, ...] = ()) -> None:
         self.engine = engine
+        self.allowed_hosts = allowed_hosts
+        for path in (engine.settings_path, engine.archive.path):   # written by older versions
+            try:
+                if path.exists() and path.stat().st_mode & 0o077:
+                    path.chmod(0o600)
+            except OSError as e:
+                log.warning("impossibile proteggere %s: %s", path.name, e)
+        s = engine.settings
+        # first start: whoever reaches the page first must also read the service log
+        self.setup_code: str | None = (
+            new_setup_code() if s.web_require_password and not s.web_password_hash else None)
         self.hub = Hub()
         self.sessions = Sessions(secret_path)
         self.limiter = LoginLimiter()
@@ -213,6 +230,17 @@ class WebState:
         task = asyncio.ensure_future(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    async def attempt(self, ip: str, check) -> bool:
+        """Run a password/code ``check`` inside the login limits (429 when exceeded)."""
+        if not self.limiter.begin(ip):
+            raise ApiError(429, MSG_TOO_MANY)
+        ok = False
+        try:
+            ok = bool(await check())
+        finally:
+            self.limiter.end(ip, ok=ok)
+        return ok
 
     def verifying(self) -> bool:
         return self.verify_task is not None and not self.verify_task.done()
@@ -350,6 +378,9 @@ def _needs_session(path: str) -> bool:
 async def guard(request: web.Request, handler):
     st = _st(request)
     path = request.path
+    if not host_allowed(request.host, st.allowed_hosts):
+        log.warning("richiesta per un indirizzo sconosciuto rifiutata: Host %s", request.host)
+        return _error(403, MSG_HOST)
     changes = request.method not in ("GET", "HEAD", "OPTIONS") or path == "/ws"
     if changes and not same_origin(request.headers.get("Origin"),
                                    request.headers.get("Sec-Fetch-Site"), request.host):
@@ -366,7 +397,8 @@ async def guard(request: web.Request, handler):
         return _error(e.status, e.message)
     except web.HTTPException as e:
         if path.startswith("/api/"):
-            text = {404: "Non trovato.", 405: "Metodo non consentito."}.get(e.status, e.reason)
+            text = {404: "Non trovato.", 405: "Metodo non consentito.",
+                    413: MSG_TOO_BIG}.get(e.status, e.reason)
             return _error(e.status, text)
         raise
 
@@ -404,11 +436,13 @@ async def auth_login(request: web.Request) -> web.Response:
     if not s.web_password_hash:
         return _error(409, MSG_SETUP, setup=True)
     password = (await _object(request)).get("password")
-    if isinstance(password, str) and await _in_thread(verify_password, password,
-                                                      s.web_password_hash):
+    stored = s.web_password_hash
+
+    async def check() -> bool:
+        return isinstance(password, str) and await _in_thread(verify_password, password, stored)
+    if await st.attempt(ip, check):
         log.info("accesso web da %s", ip)
         return st.login_response(request, {"ok": True})
-    st.limiter.failed(ip)
     log.warning("password errata da %s", ip)
     return _error(401, "Password errata.")
 
@@ -424,7 +458,14 @@ async def auth_setup(request: web.Request) -> web.Response:
     s = st.settings
     if not s.web_require_password or s.web_password_hash:
         return _error(409, "La password è già impostata.")
-    password = (await _object(request)).get("password")
+    body = await _object(request)
+    code, password = body.get("code"), body.get("password")
+
+    async def check() -> bool:
+        return (isinstance(code, str) and st.setup_code is not None
+                and hmac.compare_digest(code.strip(), st.setup_code))
+    if not await st.attempt(request.remote or "?", check):
+        return _error(403, MSG_SETUP_CODE)
     problem = password_problem(password)
     if problem:
         return _error(400, problem)
@@ -438,6 +479,7 @@ async def auth_setup(request: web.Request) -> web.Response:
         s.web_password_hash = ""
         raise
     st.sessions.rotate()
+    st.setup_code = None
     log.info("password web creata da %s", request.remote)
     st.hub.broadcast({"type": "settings_changed", "settings": ser.settings_to_dict(s)})
     return st.login_response(request, {"ok": True})
@@ -458,6 +500,8 @@ async def search_start(request: web.Request) -> web.Response:
     query = query.strip() if isinstance(query, str) else ""
     if not query:
         raise ApiError(400, "Scrivi cosa cercare.")
+    if len(query) > QUERY_MAX:
+        raise ApiError(400, f"La ricerca può avere al massimo {QUERY_MAX} caratteri.")
     add_history(st.settings, query)
     try:
         st.engine.save_settings()
@@ -709,13 +753,23 @@ def _apply(s: Settings, new: Settings) -> None:
 async def settings_put(request: web.Request) -> web.Response:
     st = _st(request)
     s = st.settings
+    changes = await _body(request)
+    current = changes.pop("current_password", None) if isinstance(changes, dict) else None
     try:
-        new = updated_settings(s, await _body(request))
+        new = updated_settings(s, changes)
     except SettingsError as e:
         raise ApiError(400, e.message) from None
     enabling = new.web_require_password and not s.web_require_password
     if enabling and not new.web_password_hash:
         raise ApiError(400, "Imposta prima una password.")
+    if s.web_require_password and not new.web_require_password and s.web_password_hash:
+        stored = s.web_password_hash          # a forgotten open tab is not enough
+
+        async def check() -> bool:
+            return isinstance(current, str) and await _in_thread(
+                verify_password, current, stored)
+        if not await st.attempt(request.remote or "?", check):
+            raise ApiError(403, "Per disattivare la password scrivi quella attuale.")
     old = updated_settings(s, {})
     _apply(s, new)
     try:
@@ -741,10 +795,12 @@ async def settings_password(request: web.Request) -> web.Response:
     if st.limiter.blocked(ip):
         return _error(429, MSG_TOO_MANY)
     if s.web_password_hash:
-        current = body.get("current")
-        if not isinstance(current, str) or not await _in_thread(
-                verify_password, current, s.web_password_hash):
-            st.limiter.failed(ip)
+        current, stored = body.get("current"), s.web_password_hash
+
+        async def check() -> bool:
+            return isinstance(current, str) and await _in_thread(
+                verify_password, current, stored)
+        if not await st.attempt(ip, check):
             raise ApiError(400, "La password attuale non è corretta.")
     problem = password_problem(body.get("new"))
     if problem:
@@ -797,9 +853,10 @@ def _page(static_dir: Path):
 
 # ---------------------------------------------------------------------- app
 def create_app(engine: Engine, *, static_dir: Path = STATIC_DIR, icons_dir: Path = ICONS_DIR,
-               tick_interval: float = TICK_INTERVAL,
-               secret_path: Path | None = None) -> web.Application:
-    st = WebState(engine, secret_path=secret_path or engine.data_dir / "web_secret")
+               tick_interval: float = TICK_INTERVAL, secret_path: Path | None = None,
+               allowed_hosts: Iterable[str] = ()) -> web.Application:
+    st = WebState(engine, secret_path=secret_path or engine.data_dir / "web_secret",
+                  allowed_hosts=tuple(allowed_hosts))
     app = web.Application(middlewares=[guard], client_max_size=MAX_UPLOAD)
     app[STATE] = st
     app[HUB] = st.hub
@@ -865,12 +922,13 @@ def _lan_address() -> str | None:
 
 
 async def serve(engine: Engine, host: str, port: int, *, static_dir: Path = STATIC_DIR,
-                on_ready: Callable[[int], None] | None = None) -> int:
+                on_ready: Callable[[int], None] | None = None,
+                allowed_hosts: Iterable[str] = ()) -> int:
     """Run server and engine until SIGINT/SIGTERM; returns the process exit code.
 
     The port is taken before the engine starts: a busy port starts no download.
     """
-    app = create_app(engine, static_dir=static_dir)
+    app = create_app(engine, static_dir=static_dir, allowed_hosts=allowed_hosts)
     runner = web.AppRunner(app, handle_signals=False, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, host, port)
@@ -903,6 +961,11 @@ async def serve(engine: Engine, host: str, port: int, *, static_dir: Path = STAT
             lan = _lan_address()
             if lan:
                 log.info("dagli altri dispositivi di casa: http://%s:%d", lan, bound)
+        code = app[STATE].setup_code
+        if code:
+            print(f"Codice di configurazione: {code}", flush=True)
+            log.info("Prima di usare xdccMule web crea una password: la pagina chiede "
+                     "il codice di configurazione %s", code)
         if on_ready is not None:
             on_ready(bound)
         await stop.wait()
@@ -911,6 +974,7 @@ async def serve(engine: Engine, host: str, port: int, *, static_dir: Path = STAT
         for sig in installed:
             loop.remove_signal_handler(sig)
         try:
+            await site.stop()                 # no new requests while the engine stops
             await engine.stop()
         finally:
             await runner.cleanup()

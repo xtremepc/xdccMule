@@ -524,3 +524,69 @@ def test_default_paths(monkeypatch, tmp_path):
     assert a.download_dir == Path.home() / "Downloads" / "xdccMule"
     monkeypatch.delenv("XDG_DATA_HOME")
     assert parse_args([]).data_dir == Path.home() / ".local" / "share" / "xdccmule"
+
+
+async def test_too_big_upload_and_long_query(web):
+    c = await web(require=False)
+    form = aiohttp.FormData()
+    import io
+    form.add_field("file", io.BytesIO(b"x" * (9 * 1024 * 1024)), filename="DataBase.db")
+    r = await c.post("/api/archive/import", data=form)
+    assert r.status == 413
+    assert (await r.json())["error"] == "File o richiesta troppo grande (max 8 MB)."
+    r = await c.post("/api/search", json={"query": "a" * 201})
+    assert r.status == 400
+    assert (await r.json())["error"] == "La ricerca può avere al massimo 200 caratteri."
+    assert (await c.post("/api/search", json={"query": "a" * 200})).status == 200
+
+
+async def test_shutdown_stops_listening_before_the_engine(tmp_path, monkeypatch):
+    e = Engine(tmp_path / "d", tmp_path / "dl")
+    e.settings.web_require_password = False
+    e.settings.news_url = "http://127.0.0.1:9/"
+    ready: list[int] = []
+    order: list[str] = []
+    real_stop = e.stop
+
+    async def stop():
+        try:
+            async with aiohttp.ClientSession() as s:
+                await s.get(f"http://127.0.0.1:{ready[0]}/api/auth/state")
+            order.append("still listening")
+        except aiohttp.ClientConnectionError:
+            order.append("closed")
+        await real_stop()
+    monkeypatch.setattr(e, "stop", stop)
+    task = asyncio.ensure_future(serve(e, "127.0.0.1", 0, on_ready=ready.append))
+    await wait_for(lambda: ready, 5)
+    os.kill(os.getpid(), signal.SIGTERM)
+    assert await asyncio.wait_for(task, 10) == 0
+    assert order == ["closed"]
+
+
+def test_setup_code_printed_at_start(tmp_path):
+    port = _free_port()
+    cmd = _cli(tmp_path, port)
+    settings = tmp_path / "dati" / "settings.json"
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    data["web_require_password"] = True
+    settings.write_text(json.dumps(data), encoding="utf-8")
+    import re
+    import urllib.request
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/auth/state", timeout=1).close()
+                break
+            except OSError:
+                assert proc.poll() is None and time.monotonic() < deadline
+                time.sleep(0.1)
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=15)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    m = re.search(r"Codice di configurazione: (\d{6})$", out, re.MULTILINE)
+    assert m, out

@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import os
 import secrets
+import socket
 import time
 from collections import deque
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 from urllib.parse import urlsplit
 
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**14, 8, 1
@@ -26,6 +28,7 @@ COOKIE = "xm_session"
 PASSWORD_MIN = 6
 MAX_FAILURES = 5            # wrong passwords per IP…
 FAILURE_WINDOW = 60.0       # …in this many seconds, then 429
+GLOBAL_FAILURES = 30        # wrong passwords from all addresses together per window
 
 
 # ---------------------------------------------------------------------- passwords
@@ -49,6 +52,11 @@ def verify_password(password: str, stored: str) -> bool:
     if kind != "scrypt" or len(salt) != SALT_BYTES or len(digest) != HASH_BYTES:
         return False
     return hmac.compare_digest(_scrypt(password, salt), digest)
+
+
+def new_setup_code() -> str:
+    """Six digits printed in the service log, needed to create the first password."""
+    return f"{secrets.randbelow(10**6):06d}"
 
 
 def password_problem(password: object) -> str:
@@ -127,17 +135,28 @@ class Sessions:
 
 # ---------------------------------------------------------------------- login limits
 class LoginLimiter:
-    """At most MAX_FAILURES wrong passwords per address in FAILURE_WINDOW seconds."""
+    """At most MAX_FAILURES wrong passwords per address in FAILURE_WINDOW seconds, and
+    GLOBAL_FAILURES from all addresses together.
+
+    ``begin`` reserves an attempt *before* the (slow) password check, so requests sent in
+    parallel cannot all slip through before the first failure is recorded.
+    """
 
     def __init__(self, *, max_failures: int = MAX_FAILURES, window: float = FAILURE_WINDOW,
+                 global_failures: int = GLOBAL_FAILURES,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self._max = max_failures
+        self._global_max = global_failures
         self._window = window
         self._clock = clock
         self._failures: dict[str, deque[float]] = {}
+        self._all: deque[float] = deque()
+        self._in_flight: dict[str, int] = {}
 
     def _recent(self, ip: str) -> deque[float]:
         now = self._clock()
+        while self._all and now - self._all[0] >= self._window:
+            self._all.popleft()
         times = self._failures.get(ip)
         if times is None:
             return deque()
@@ -148,13 +167,61 @@ class LoginLimiter:
         return times
 
     def blocked(self, ip: str) -> bool:
-        return len(self._recent(ip)) >= self._max
+        recent = len(self._recent(ip)) + self._in_flight.get(ip, 0)
+        return recent >= self._max or len(self._all) >= self._global_max
+
+    def begin(self, ip: str) -> bool:
+        """Reserve an attempt; False (answer 429) when the limit is reached."""
+        if self.blocked(ip):
+            return False
+        self._in_flight[ip] = self._in_flight.get(ip, 0) + 1
+        return True
+
+    def end(self, ip: str, *, ok: bool) -> None:
+        n = self._in_flight.get(ip, 0) - 1
+        if n > 0:
+            self._in_flight[ip] = n
+        else:
+            self._in_flight.pop(ip, None)
+        if not ok:
+            self.failed(ip)
 
     def failed(self, ip: str) -> None:
         self._recent(ip)
-        self._failures.setdefault(ip, deque()).append(self._clock())
+        now = self._clock()
+        self._failures.setdefault(ip, deque()).append(now)
+        self._all.append(now)
         if len(self._failures) > 10_000:          # a flood of addresses: forget the oldest
             self._failures.pop(next(iter(self._failures)))
+
+
+# ---------------------------------------------------------------------- Host (DNS rebinding)
+def host_allowed(host: str | None, extra: Iterable[str] = ()) -> bool:
+    """True for a Host header naming this machine: an IP literal, localhost, the machine
+    name (also with .local) or a name given with --allowed-host.
+
+    A page on another site that re-points its own name at this server (DNS rebinding)
+    arrives with that site's name in Host and is refused.
+    """
+    if not host:
+        return False
+    try:
+        name = urlsplit("//" + host.strip()).hostname
+    except ValueError:
+        return False
+    if not name:
+        return False
+    name = name.rstrip(".").lower()
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    machine = socket.gethostname().lower().rstrip(".")
+    short = machine.split(".")[0]
+    names = {"localhost", machine, short, f"{short}.local", f"{machine}.local"}
+    names |= {h.strip().rstrip(".").lower() for h in extra if h.strip()}
+    return name in names
 
 
 # ---------------------------------------------------------------------- CSRF
