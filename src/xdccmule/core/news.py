@@ -77,7 +77,7 @@ def query_from_title(title: str, category: str = "") -> str:
     if words and category and words[0].lower() == category.lower():
         words.pop(0)
     for i, w in enumerate(words):
-        if _YEAR_RE.match(w) or _EPISODE_RE.match(w):
+        if i and (_YEAR_RE.match(w) or _EPISODE_RE.match(w)):
             return " ".join(words[: i + 1])
     return " ".join(words[:DEFAULT_WORDS])
 

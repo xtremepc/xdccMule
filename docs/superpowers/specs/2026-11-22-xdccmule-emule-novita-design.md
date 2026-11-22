@@ -20,7 +20,7 @@ Categorie:CINEMA,BDRip,ANDROID,…,SERIE-TV-Pir8
 - Righe con titolo vuoto o `--/--` si ignorano. Le righe di intestazione possono stare in testa o in coda.
 - **Ricerca da un titolo**: si tolgono l'estensione finale (ultima parola se è un'estensione nota) e una
   prima parola uguale al nome della categoria; si tengono le parole fino alla prima che è un anno
-  (`19xx`/`20xx`) o un episodio (`\d+x\d+`, `S\d+E\d+`) compresa; se non c'è, le prime 5 parole.
+  (`19xx`/`20xx`) o un episodio (`\d+x\d+`, `S\d+E\d+`) compresa, ma solo se non è la prima parola; se non c'è, le prime 5 parole.
   Es. "Zootropolis 2 2025 iTALiAN MD WEBDL XviD WRS avi" → "Zootropolis 2 2025";
   "Nord Sud Ovest Est 1x08 Episodio 8 iTALiAN WEBRip XviD Pir8 srt" → "Nord Sud Ovest Est 1x08";
   (categoria ANDROID) "ANDROID Who Uses My WiFi Pro v2 1 3 apk ITA rar" → "Who Uses My WiFi Pro".

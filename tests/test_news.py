@@ -97,8 +97,10 @@ def test_query_extension_only_when_known_last_word():
     assert query_from_title("A B C D E F xyz", "") == "A B C D E"
 
 
-def test_query_year_first_word_kept():
-    assert query_from_title("2001 Odissea nello spazio 1968 avi", "") == "2001"
+def test_query_year_first_word_is_not_a_terminator():
+    assert query_from_title("2001 Odissea Nello Spazio 1968 iTALiAN avi", "") == \
+        "2001 Odissea Nello Spazio 1968"
+    assert query_from_title("1917 2019 BDRip mkv", "") == "1917 2019"
 
 
 async def _fetch(handler) -> News:
