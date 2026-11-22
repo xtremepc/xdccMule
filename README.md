@@ -97,8 +97,61 @@ cartelle vuote (o nuove).
 **Senza l'app desktop.** Con la sola installazione `'.[web]'` il comando `xdccmule` (l'app con
 finestre) avvisa che manca la versione desktop: si installa con `pip install -e '.[desktop]'`.
 
-Prossimamente: lo script di installazione per Raspberry/Debian (servizio che parte da solo) e le
-destinazioni di rete (NAS) per i download.
+Prossimamente: lo script di installazione per Raspberry/Debian (servizio che parte da solo).
+
+## Destinazioni di rete
+
+Con la versione web i download completati si possono copiare su un NAS o su un server, oltre
+che tenerli sul disco del computer. Si gestiscono in Impostazioni → Destinazioni.
+
+**Tipi e campi.** "Questo computer" (la cartella dei download) c'è sempre. In più:
+- **SMB** (condivisioni di Windows, Mac, Synology, QNAP...): server, porta (445), condivisione,
+  cartella, utente, password, dominio (facoltativo).
+- **SFTP** (SSH): server, porta (22), cartella, utente, password oppure chiave privata (PEM o
+  OpenSSH, anche con passphrase).
+- **FTP**: server, porta (21), cartella, utente (vuoto = anonimo), password, e la casella
+  "Connessione cifrata (FTPS)".
+
+**AFP non c'è**: Apple l'ha abbandonato; sul NAS usa SMB.
+
+**Prova connessione.** Si collega, crea la cartella se manca, scrive e cancella un file di prova.
+La prova non salva nulla. Per SFTP e FTPS un server mai visto non è creduto in silenzio: la
+pagina mostra la sua **impronta** (SFTP: quella della chiave del server; FTPS: quella del
+certificato, entrambe SHA256) e il pulsante **«Fidati di questo server»**. L'impronta è
+un'identificativo del server: confrontala con quella che il NAS mostra da solo (in genere nelle impostazioni di sicurezza o certificati del NAS; per SFTP con `ssh-keygen -lf` sul file della
+chiave pubblica del server, di solito `/etc/ssh/ssh_host_ed25519_key.pub`). Se coincide, premi
+«Fidati»: l'impronta viene salvata e da quel momento le copie vanno solo a quel server. Se
+l'impronta cambia, la copia si ferma ("l'impronta del server è cambiata") prima di mandare la
+password. Un FTPS con certificato regolare (di una CA) non richiede nulla.
+
+**Quale destinazione.** In Impostazioni si sceglie quella predefinita ("Imposta come
+predefinita"). Con «Chiedi la cartella…» attivo e almeno due destinazioni, a ogni download si
+può scegliere dove copiarlo.
+
+**Cosa succede ai file.** Il file viene scaricato sempre sul disco locale; finito, viene copiato
+sulla destinazione con un nome provvisorio (`.parte-xdccmule`), si controlla che la dimensione
+remota sia uguale e solo allora prende il nome definitivo (mai sopra un file esistente: in caso
+di nome già usato diventa "nome (1)"). Dopo la verifica il file locale viene cancellato, salvo
+che la destinazione abbia "Tieni anche una copia sul disco locale". Durante la copia la barra è
+viola ("copia N%").
+
+**Errori.** Se la copia fallisce la barra diventa rossa ("copia non riuscita"), il file locale
+resta e il motivo è nel dettaglio. Gli errori temporanei (server spento, rete) si ritentano da
+soli; per gli altri compare **Riprova copia**. Se il file è completo e non esiste altrove,
+«Rimuovi ed elimina file locale» lo cancella davvero (con conferma): «Rimuovi» da solo non lo
+cancella mai.
+
+**Password e chiavi.** Sono salvate in `settings.json` nella cartella dati, leggibili solo
+dall'utente del servizio (permessi 0600) ma **non cifrate**; la pagina non le mostra e non le
+rimanda mai al browser. Una password o chiave salvata viene usata solo con lo **stesso server**
+(stesso tipo, indirizzo e porta, e per FTP senza togliere la cifratura FTPS): se cambi
+server o passi da FTPS a FTP semplice vanno riscritte, altrimenti chi usa la pagina potrebbe
+puntare la destinazione su un server proprio e ricevere la password. Senza password web, chiunque
+sia sulla rete di casa può anche usare «Prova connessione» per far contattare al servizio altri
+dispositivi della rete.
+
+**Dipendenze.** Il gruppo `web` aggiunge `smbprotocol` (SMB), `asyncssh` (SFTP) e `bcrypt`
+(chiavi OpenSSH cifrate). L'app desktop non le importa.
 
 ## Le pagine
 
@@ -216,7 +269,7 @@ bash packaging/build_mac.sh
 Serve il `.venv` con il gruppo `desktop` (PySide6, qasync) e PyInstaller (gruppo `dev`):
 se mancano, lo script li installa con `.venv/bin/pip install -e '.[dev,desktop]'`.
 
-Produce `dist/xdccMule.app` e `dist/xdccMule-1.4.0-arm64.dmg` (con dentro l'app, il collegamento
+Produce `dist/xdccMule.app` e `dist/xdccMule-1.5.0-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
 `.venv/bin/python packaging/make_icons.py`.
 
@@ -238,13 +291,17 @@ del tuo Paese.
 
 ## Prove eseguite
 
-Data: 22/11/2026, macOS Apple Silicon, versione 1.4.0 (app Mac come la 1.3.x, più la versione web).
+Data: 22/11/2026, macOS Apple Silicon, versione 1.5.0 (app Mac come la 1.3.x, più la versione web e le destinazioni di rete).
 
 - Versione web: provata con i test automatici (server vero su porta locale, client HTTP e
   WebSocket, accesso con password, limiti sui tentativi, arresto ordinato) e con `--demo`. Non è
   stata provata su un Raspberry né da un telefono vero: va verificato a mano.
 
-- Suite di test automatici: 621 test, tutti verdi (`pytest -q -W error`), eseguita due volte di
+- Destinazioni di rete: provate **solo con server finti in locale** (pyftpdlib per FTP e FTPS,
+  asyncssh per SFTP, SMB con un client sostituito da una cartella) e con la demo. **Non sono
+  state provate con un NAS vero**, né con un SMB reale: va verificato a mano (aggiungi una
+  destinazione, «Prova connessione», un download di prova, controlla il file sul NAS).
+- Suite di test automatici: 734 test, tutti verdi (`pytest -q -W error`), eseguita due volte di
   fila con esito sempre verde.
 - Novità: l'elenco è stato letto da una risposta reale di xdccmule.org del 22/11/2026 (salvata in
   `tests/data/news_full.txt`) e il lettore è provato su quel testo; le quattro pagine sono state
@@ -253,7 +310,7 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.4.0 (app Mac come la 1.3.x, pi
   XDCC finti in locale: divisione in pezzi, controllo delle sovrapposizioni, fonti con contenuti
   diversi, ripresa dopo il riavvio, unione). **Non è stato provato con bot reali**: va verificato
   a mano (vedi sotto).
-- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.4.0-arm64.dmg`.
+- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.5.0-arm64.dmg`.
 - Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
   traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
   stata avviata, per non toccare la coda reale dell'utente; l'avvio e la chiusura dei sorgenti sono

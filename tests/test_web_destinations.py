@@ -412,3 +412,19 @@ async def test_deleted_destination_items_stay_in_the_queue(web):
     st = await (await c.get("/api/state")).json()
     q = next(i for i in st["queue"] if i["id"] == item.id)
     assert q["destination"] == d["id"] and q["destination_name"] == "NAS di casa"
+
+
+async def test_ftps_to_plain_ftp_wipes_saved_secrets(web):
+    """Switching FTPS off (same host and port) is like changing server: the saved password
+    is not kept, it would travel in clear."""
+    c = await web(require=False)
+    d = await create(c, smb_form(kind="ftp", share="", ftps=True))
+    assert stored(c, d["id"]).password == PASSWORD
+    r = await c.put(f"/api/destinations/{d['id']}", json=smb_form(kind="ftp", share="", ftps=False,
+                                                                   password=""))
+    assert r.status == 200 and stored(c, d["id"]).password == ""
+    # still FTPS: the saved password stays
+    e = await create(c, smb_form(kind="ftp", share="", ftps=True))
+    r = await c.put(f"/api/destinations/{e['id']}", json=smb_form(kind="ftp", share="", ftps=True,
+                                                                   password="", name="Altro"))
+    assert r.status == 200 and stored(c, e["id"]).password == PASSWORD

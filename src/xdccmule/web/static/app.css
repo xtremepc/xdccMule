@@ -273,6 +273,7 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; 
 .piece.done { background: var(--done); }
 .piece.incoming { background: var(--incoming); }
 .piece.copy { background: var(--copy); transition: width .3s; }
+.piece.copy.failed { background: var(--danger); }
 .st-uploading { color: var(--copy); font-weight: 600; }
 .pieces-label {
   position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;

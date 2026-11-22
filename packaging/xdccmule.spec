@@ -9,6 +9,7 @@ RES = SRC / "xdccmule" / "resources"
 
 # Moduli Qt pesanti che l'app non usa (servono solo QtCore/Gui/Widgets/Network).
 EXCLUDES = [
+    "asyncssh", "smbprotocol", "smbclient", "bcrypt", "cryptography",   # solo versione web (lazy)
     "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtWebEngineQuick",
     "PySide6.QtWebChannel", "PySide6.QtWebSockets", "PySide6.QtWebView",
     "PySide6.Qt3DCore", "PySide6.Qt3DRender", "PySide6.Qt3DInput", "PySide6.Qt3DLogic",
@@ -53,8 +54,8 @@ else:
         info_plist={
             "CFBundleName": "xdccMule",
             "CFBundleDisplayName": "xdccMule",
-            "CFBundleShortVersionString": "1.4.0",
-            "CFBundleVersion": "1.4.0",
+            "CFBundleShortVersionString": "1.5.0",
+            "CFBundleVersion": "1.5.0",
             "NSHighResolutionCapable": True,
         },
     )

@@ -911,10 +911,11 @@ def _same_server(a: dmod.Destination, b: dmod.Destination) -> bool:
 
 def _from_form(previous: dmod.Destination | None, body: dict, s: Settings) -> dmod.Destination:
     """``merged`` of what the page sent; a saved password or key is kept only for the same
-    server: one changed to another server never receives it (it has to be typed again)."""
+    server (and not when FTPS is switched off): it never receives it (it has to be typed again)."""
     ids = {d.get("id") for d in s.destinations}
     dest = dmod.merged(previous, body, ids)
-    if previous is not None and not _same_server(dest, previous):
+    downgraded = previous is not None and previous.ftps and not dest.ftps   # FTPS -> plain
+    if previous is not None and (not _same_server(dest, previous) or downgraded):
         wiped = replace(previous, password="", key="", passphrase="")
         dest = dmod.merged(wiped, body, ids)
     return dest

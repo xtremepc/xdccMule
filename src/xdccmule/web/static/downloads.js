@@ -15,17 +15,20 @@ let frame = 0;
 
 // ---------------------------------------------------------------------- pieces bar
 function updateBar(track, item) {
-  const copying = item.state_key === "uploading";
-  const sig = copying ? `copy${item.upload_percent}` : JSON.stringify(item.spans) + item.percent;
+  const copying = item.state_key === "uploading" || !!item.upload_failed;
+  const failed = !!item.upload_failed;
+  const sig = copying ? `copy${item.upload_percent}${failed ? "f" : ""}`
+    : JSON.stringify(item.spans) + item.percent;
   if (track._sig === sig) return;
   track._sig = sig;
   clear(track);
   track.classList.toggle("copying", copying);
   if (copying) {                       // the download is complete: the bar shows the copy
-    const span = h("span", { class: "piece copy" });
+    const span = h("span", { class: failed ? "piece copy failed" : "piece copy" });
     span.style.left = "0";
-    span.style.width = `${item.upload_percent}%`;
-    track.append(span, h("span", { class: "pieces-label" }, `copia ${item.upload_percent}%`));
+    span.style.width = failed ? "100%" : `${item.upload_percent}%`;
+    track.append(span, h("span", { class: "pieces-label" },
+      failed ? "copia non riuscita" : `copia ${item.upload_percent}%`));
     track.setAttribute("aria-valuenow", String(item.upload_percent));
     track.setAttribute("aria-label", `Copia su ${item.destination_name}`);
     return;

@@ -525,7 +525,7 @@ function renderAccess() {
 async function disablePassword() {
   const pass = h("input", { type: "password", autocomplete: "current-password" });
   await ctx.dialog({ title: "Disattivare la password?", body: [
-    h("p", { class: "warning", text: "Senza password chiunque sia collegato alla rete di casa ha il pieno controllo di xdccMule: può avviare e cancellare download, cambiare l'archivio e le impostazioni. Può anche leggere le password NickServ salvate nell'archivio." }),
+    h("p", { class: "warning", text: "Senza password chiunque sia collegato alla rete di casa ha il pieno controllo di xdccMule: può avviare e cancellare download, cambiare l'archivio e le impostazioni. Può anche leggere le password NickServ salvate nell'archivio e usare «Prova connessione» per far contattare al servizio altri dispositivi della rete." }),
     field("Password attuale", pass)], buttons: [
     { label: "Annulla", value: false },
     { label: "Disattiva", kind: "primary danger", value: true, action: async () => {
@@ -725,7 +725,8 @@ async function destForm(orig) {
   let lastKind = kindNow;
 
   const sameServer = () => !!saved && f.kind.value === saved.kind && f.host.value.trim() === saved.host
-    && portOf(f.port.value, f.kind.value) === portOf(saved.port, saved.kind);
+    && portOf(f.port.value, f.kind.value) === portOf(saved.port, saved.kind)
+    && !(saved.kind === "ftp" && saved.ftps && !f.ftps.checked);     // FTPS -> plain FTP: new secrets
   const hasSecret = () => !!saved && (saved.has_password || saved.has_key);
   function refresh() {
     const k = f.kind.value;

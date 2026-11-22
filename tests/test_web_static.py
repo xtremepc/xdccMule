@@ -274,3 +274,18 @@ async def test_demo_destinations_and_copies_without_network(tmp_path, monkeypatc
         assert r.ok and r.pinned and srv.host_key == demo.FAKE_FINGERPRINT
     finally:
         await engine.stop()
+
+
+def test_failed_copy_bar_is_red_and_says_so():
+    js = text(STATIC / "downloads.js")
+    assert 'item.state_key === "uploading" || !!item.upload_failed' in js
+    assert "piece copy failed" in js and "copia non riuscita" in js
+    assert 'failed ? "f" : ""' in js                      # part of the render signature
+    assert ".piece.copy.failed { background: var(--danger); }" in text(STATIC / "app.css")
+    assert "--danger" in text(STATIC / "app.css").split("@media")[0]
+
+
+def test_no_password_warning_mentions_the_connection_test():
+    for name in ("index.html", "pages.js"):
+        assert "usare «Prova connessione»" in text(STATIC / name), name
+    assert 'saved.kind === "ftp" && saved.ftps && !f.ftps.checked' in text(STATIC / "pages.js")

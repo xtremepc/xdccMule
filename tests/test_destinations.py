@@ -860,3 +860,48 @@ async def test_cancel_while_connecting_aborts_the_thread(tmp_path, monkeypatch):
             await asyncio.wait_for(up, 5)
     finally:
         mute.close()
+
+
+def test_fit_survives_lone_surrogates():
+    name = "film\udc80" * 80 + ".mkv"
+    out = dmod._fit(name)
+    assert len(out.encode("utf-8", "surrogatepass")) <= dmod.NAME_BYTES and out.endswith(".mkv")
+    assert dmod._fit("a\udcff.txt") == "a\udcff.txt"
+
+
+def test_ftps_data_channel_is_checked_against_the_pin(monkeypatch):
+    """Unit test (a pyftpdlib data channel with another certificate is not practical):
+    ntransfercmd refuses a data connection whose certificate is not the pinned one."""
+    import ftplib
+
+    class Conn:
+        closed = False
+
+        def __init__(self, der):
+            self.der = der
+
+        def getpeercert(self, binary_form=False):
+            return self.der
+
+        def close(self):
+            self.closed = True
+
+    class Ctx:
+        def __init__(self, der):
+            self.der = der
+
+        def wrap_socket(self, conn, **kw):
+            return Conn(self.der)
+
+    raw = Conn(b"")
+    monkeypatch.setattr(ftplib.FTP, "ntransfercmd", lambda self, cmd, rest=None: (raw, 10))
+    ftp = dmod._FTP_TLS.__new__(dmod._FTP_TLS)
+    ftp._prot_p, ftp.host, ftp.sock = True, "h", object()
+    ftp.pin = dmod.tls_fingerprint_of(b"good")
+    ftp.context = Ctx(b"good")
+    conn, size = ftp.ntransfercmd("STOR x")
+    assert size == 10 and conn.der == b"good"
+    ftp.context = Ctx(b"evil")
+    with pytest.raises(UploadError) as e:
+        ftp.ntransfercmd("STOR x")
+    assert e.value.reason == dmod.TLS_CHANGED and not e.value.temporary

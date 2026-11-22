@@ -340,12 +340,16 @@ def _fit(name: str, reserve: int = 0) -> str:
     """``name`` shortened (the stem, keeping a short extension) so that it fits
     NAME_BYTES - ``reserve`` UTF-8 bytes."""
     limit = NAME_BYTES - reserve
-    if len(name.encode()) <= limit:
+
+    def size(text: str) -> int:           # lone surrogates must not raise
+        return len(text.encode("utf-8", "surrogatepass"))
+
+    if size(name) <= limit:
         return name
     stem, suffix = Path(name).stem, Path(name).suffix
-    if len(suffix.encode()) > 16:
+    if size(suffix) > 16:
         stem, suffix = name, ""
-    while stem and len((stem + suffix).encode()) > limit:
+    while stem and size(stem + suffix) > limit:
         stem = stem[:-1]
     return (stem.rstrip(" .") or "file") + suffix
 
