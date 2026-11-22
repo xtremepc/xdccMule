@@ -49,6 +49,17 @@ RETRY_DELAYS = (30.0, 60.0, 120.0)   # automatic retries after a temporary error
 ERR_NO_BOT = "bot non presente nel canale"
 ERR_NO_ANSWER = "il bot non ha risposto"
 ERR_LOST = "connessione al server persa"
+ERR_SESSION_LIMIT = ("il server accetta poche connessioni dal tuo indirizzo: "
+                     "forse xdccMule è aperto anche su un altro dispositivo")
+SESSION_LIMIT_WAIT = 300.0   # seconds between retries when the server limits our sessions
+_SESSION_LIMIT_MARKS = ("session limit", "too many connections", "too many sessions",
+                        "too many clones", "clone limit")
+_SESSION_LIMIT_WINDOW = 10.0   # a server text counts for the disconnect that follows it
+
+
+def is_session_limit(text: str) -> bool:
+    low = text.lower()
+    return any(mark in low for mark in _SESSION_LIMIT_MARKS)
 ERR_QUEUE_TOO_LONG = "in coda dal bot da troppo tempo"
 ERR_NO_RESUME = "il bot non accetta la ripresa"
 ERR_BAD_RESUME = "ripresa non valida dal bot"
@@ -123,6 +134,7 @@ class _Run:
     part: Path | None = None       # the .part this run writes (once the offer arrived)
     fail_reason: str = ""          # set before cancelling: the item goes to ERROR
     fail_temporary: bool = False
+    fail_wait: float | None = None   # fixed delay before the retry (session limit)
     pack: Pack | None = None       # the bot asked (another source of the item, or the item's)
     report: bool = True            # this run's request phases are the item's state
     asking: bool = False           # between connecting and the offer
@@ -200,6 +212,7 @@ class DownloadManager:
         self._extra: dict[tuple[str, str], _Run] = {}   # bot → run of another item's extra source
         self._search_fn = search_fn or search_all
         self._min_split = min_split
+        self._session_limit_seen: dict[str, float] = {}   # network -> when the server said so
         self._join_failed: set[str] = set()       # networks whose last join timed out
         self._background: set[asyncio.Task] = set()
         self._started = False
@@ -637,17 +650,25 @@ class DownloadManager:
     def _on_net_event(self, network: str, kind: str, data: dict) -> None:
         if kind == "disconnected":
             self._log(f"[{network}] disconnesso: {data.get('reason', '')}")
+            seen = self._session_limit_seen.pop(network.lower(), None)
+            limited = is_session_limit(data.get("reason", "") or "") or (
+                seen is not None and time.monotonic() - seen <= _SESSION_LIMIT_WINDOW)
             # A DCC transfer has its own socket: only runs still talking to the
             # server (joining, requesting, in the bot queue) are lost.
             for run in list(self._runs.values()) + list(self._extra.values()):
                 if run.network == network.lower() and self._talking(run):
                     run.fail_reason, run.fail_temporary = ERR_LOST, True
+                    run.fail_wait = None
+                    if limited:
+                        run.fail_reason, run.fail_wait = ERR_SESSION_LIMIT, SESSION_LIMIT_WAIT
                     task = run.req if run.req is not None and not run.req.done() else run.task
                     if task is not None:
                         task.cancel()
             return
         if kind == "server_text":
             self._log(f"[{network}] {data.get('text', '')}")
+            if is_session_limit(data.get("text", "") or ""):
+                self._session_limit_seen[network.lower()] = time.monotonic()
             return
         bot = data.get("nick") if kind in ("part", "quit") else data.get("bot")
         if not bot:
@@ -685,7 +706,7 @@ class DownloadManager:
             elif item.state == State.STOPPED or self._find(item.id) is not item:
                 raise                     # stopped or removed meanwhile: nothing to report
             elif run.fail_reason:
-                self._fail(item, run.fail_reason, temporary=run.fail_temporary)
+                self._fail(item, run.fail_reason, temporary=run.fail_temporary, wait=run.fail_wait)
             else:
                 raise
         except _PartInUse as e:
@@ -709,12 +730,13 @@ class DownloadManager:
                 del self._runs[item.id]
             self.schedule()
 
-    def _fail(self, item: DownloadItem, reason: str, *, temporary: bool = False) -> None:
+    def _fail(self, item: DownloadItem, reason: str, *, temporary: bool = False,
+              wait: float | None = None) -> None:
         self._received_from_disk(item)
         used = self._attempts.get(item.id, 0)
         if temporary and self._settings.auto_retry and not self._shutting_down \
                 and used < len(self._retry_delays):
-            delay = self._retry_delays[used]
+            delay = wait if wait is not None else self._retry_delays[used]
             self._attempts[item.id] = used + 1
             # WAITING with the reason in the error text: the queue shows
             # "in attesa: nuovo tentativo tra 30 s (1/3): trasferimento interrotto"

@@ -977,3 +977,69 @@ async def test_corrupt_segment_skips_only_that_item(env):
     m._load()
     assert [i.id for i in m.items()] == ["ok"]
     assert any("ignorato" in line for line in env.logs)
+
+
+# ---------------------------------------------------------------- IRC session limit
+
+SESSION_REASON = ("il server accetta poche connessioni dal tuo indirizzo: "
+                  "forse xdccMule è aperto anche su un altro dispositivo")
+
+
+async def test_session_limit_error_shows_italian_state_and_waits_300s(env):
+    FakeXdccBot(env.server, "Bot", payload=b"abc", queue_position=3)
+    m = await env.manager(retry_delays=(0.05, 0.05, 0.05))
+    item = m.add(pack_for("Bot", b"abc"))
+    await env.wait_state(item, State.BOT_QUEUE)
+    m._on_net_event("Finta", "server_text", {"text": "Closing Link: 1.2.3.4 (Session limit exceeded)"})
+    m._on_net_event("Finta", "disconnected", {"reason": "Closing Link: x (Session limit exceeded)"})
+    await env.wait_for(lambda: item.state == State.WAITING and item.error)
+    assert item.error == f"nuovo tentativo tra 300 s (1/3): {SESSION_REASON}"
+    assert any("Session limit exceeded" in line for line in env.logs)
+    assert m._retry_timers[item.id].when() - asyncio.get_running_loop().time() > 290
+    m.stop(item.id)
+
+
+async def test_session_limit_in_disconnect_reason_alone_is_recognised(env):
+    FakeXdccBot(env.server, "Bot", payload=b"abc", queue_position=3)
+    m = await env.manager(retry_delays=(0.05,))
+    item = m.add(pack_for("Bot", b"abc"))
+    await env.wait_state(item, State.BOT_QUEUE)
+    m._on_net_event("finta", "disconnected", {"reason": "Too many connections from your IP"})
+    await env.wait_for(lambda: item.state == State.WAITING and item.error)
+    assert SESSION_REASON in item.error and "300 s" in item.error
+    m.stop(item.id)
+
+
+async def test_session_limit_on_another_network_does_not_touch_the_item(env):
+    FakeXdccBot(env.server, "Bot", payload=b"abc", queue_position=3)
+    m = await env.manager(retry_delays=(0.05,))
+    item = m.add(pack_for("Bot", b"abc"))
+    await env.wait_state(item, State.BOT_QUEUE)
+    m._on_net_event("Altra", "server_text", {"text": "Session limit exceeded"})
+    m._on_net_event("Altra", "disconnected", {"reason": "Session limit exceeded"})
+    await asyncio.sleep(0.1)
+    assert item.state == State.BOT_QUEUE and item.error == ""
+    m.stop(item.id)
+
+
+async def test_normal_disconnect_keeps_the_usual_delay(env):
+    FakeXdccBot(env.server, "Bot", payload=b"abc", queue_position=3)
+    m = await env.manager(retry_delays=(0.05,))
+    item = m.add(pack_for("Bot", b"abc"))
+    await env.wait_state(item, State.BOT_QUEUE)
+    m._on_net_event("Finta", "disconnected", {"reason": "Connection reset"})
+    await env.wait_for(lambda: item.state == State.WAITING and item.error)
+    assert item.error == "nuovo tentativo tra 1 s (1/1): connessione al server persa"
+    m.stop(item.id)
+
+
+async def test_bot_text_does_not_trigger_session_limit(env):
+    FakeXdccBot(env.server, "Bot", payload=b"abc", queue_position=3)
+    m = await env.manager(retry_delays=(0.05,))
+    item = m.add(pack_for("Bot", b"abc"))
+    await env.wait_state(item, State.BOT_QUEUE)
+    m._on_net_event("Finta", "bot_text", {"bot": "Bot", "text": "session limit: too many connections"})
+    m._on_net_event("Finta", "disconnected", {"reason": "Connection reset"})
+    await env.wait_for(lambda: item.state == State.WAITING and item.error)
+    assert "300 s" not in item.error and SESSION_REASON not in item.error
+    m.stop(item.id)
