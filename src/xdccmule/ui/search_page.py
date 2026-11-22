@@ -46,6 +46,7 @@ class ResultsTab(QWidget):
         self.search_id: int | None = None
         self.searching = self.finished = self.stopped = False
         self.ok = self.err = 0
+        self.lists = 0              # lists this search queries
         self.networks: set[str] = set()
         self.categories: set[str] = set()
         self.network: str | None = None       # filters chosen while this tab was current
@@ -274,13 +275,18 @@ class SearchPage(QWidget):
         self._update_count()
 
     def _update_count(self) -> None:
+        """Results, answered lists and lists in error of the current tab."""
         tab = self.current()
-        if tab is None or tab.model.rowCount() == 0:
-            self.count_label.setText("")
-            return
-        n, shown = tab.model.rowCount(), tab.proxy.rowCount()
-        total = "1 risultato" if n == 1 else f"{n} risultati"
-        self.count_label.setText(total if shown == n else f"{shown} di {total}")
+        parts = []
+        if tab is not None and tab.model.rowCount():
+            n, shown = tab.model.rowCount(), tab.proxy.rowCount()
+            total = "1 risultato" if n == 1 else f"{n} risultati"
+            parts.append(total if shown == n else f"{shown} di {total}")
+        if tab is not None and tab.ok + tab.err:
+            parts.append(f"liste {tab.ok}/{max(tab.lists, tab.ok + tab.err)}")
+            if tab.err:
+                parts.append(f"{tab.err} in errore")
+        self.count_label.setText(" · ".join(parts))
 
     # ------------------------------------------------------------------ columns
     def apply_columns(self, hidden: list[str]) -> None:
@@ -349,7 +355,7 @@ class SearchPage(QWidget):
         tab.set_state(searching=True)
         total = self.bridge.list_count()
         sid = self.bridge.start_search(query)
-        tab.search_id = sid
+        tab.search_id, tab.lists = sid, total
         self._tabs_by_id[sid] = tab
         self.running_id = self.latest_id = sid
         self.lists_ok, self.lists_seen, self.lists_total = 0, 0, total
@@ -392,6 +398,8 @@ class SearchPage(QWidget):
                 tab.ok += 1
             else:
                 tab.err += 1
+            if tab is self.current():
+                self._update_count()
         if sid == self.latest_id:
             self.lists_seen += 1
             self.lists_ok += bool(outcome.ok)

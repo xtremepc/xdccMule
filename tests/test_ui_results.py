@@ -132,7 +132,7 @@ def test_tab_counts_lists_and_results(qtbot, window):
     b.list_outcome.emit(tab.search_id, ListOutcome("n", "e", False, 0, "timeout"))
     b.packs_found.emit(tab.search_id, [pack(num=i) for i in range(5)])
     assert (tab.ok, tab.err, tab.model.rowCount()) == (2, 1, 5)
-    assert window.search_page.count_label.text() == "5 risultati"
+    assert window.search_page.count_label.text() == "5 risultati · liste 2/3 · 1 in errore"
 
 
 def test_search_toggle_and_empty(qtbot, window):
@@ -270,6 +270,7 @@ def test_empty_state_filters(qtbot, window):
 def test_queue_title_counts(qtbot, window):
     from xdccmule.core.downloads import DownloadItem, State
     assert window.queue_title.text() == "Download — 0 attivi · 0 in coda · 0 completati"
+    # BOT_QUEUE counts as active, like the status bar; "in coda" is WAITING only
     items = []
     for i, st in enumerate([State.DOWNLOADING, State.WAITING, State.BOT_QUEUE,
                             State.DONE, State.DONE]):
@@ -278,7 +279,13 @@ def test_queue_title_counts(qtbot, window):
     window.bridge.manager.items = lambda: items
     for it in items:
         window.bridge.item_changed.emit(it)
-    assert window.queue_title.text() == "Download — 1 attivi · 2 in coda · 2 completati"
+    assert window.queue_title.text() == "Download — 2 attivi · 1 in coda · 2 completati"
+    assert window.status_text().split(" · ")[1] == "2 download attivi"
+    for i in (1, 2, 4):
+        items[i].state = State.STOPPED
+    for it in items:
+        window.bridge.item_changed.emit(it)
+    assert window.queue_title.text() == "Download — 1 attivo · 0 in coda · 1 completato"
 
 
 def test_columns_hide_and_persist(qtbot, window):

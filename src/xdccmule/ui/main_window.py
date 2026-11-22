@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from xdccmule.core.downloads import State
-from xdccmule.ui.download_page import DownloadPage
+from xdccmule.ui.download_page import ACTIVE, DownloadPage
 from xdccmule.ui.icons import icon
 from xdccmule.ui.log_page import LogPage
 from xdccmule.ui.queue_model import format_speed
@@ -21,7 +21,6 @@ from xdccmule.ui.theme import apply_theme
 APP_ICON = Path(__file__).resolve().parent.parent / "resources" / "icon.png"
 TRAY_VISIBLE_MS = 10_000
 STATUS_REFRESH_MS = 1000
-_RUNNING = {State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
 # toolbar: (key, text, icon, page name or None for a dialog)
 TOOLBAR = (("novita", "Novità", "news", "novita"), ("cerca", "Cerca", "search", "cerca"),
            ("download", "Download", "download", "download"),
@@ -236,7 +235,7 @@ class MainWindow(QMainWindow):
     def _update_status_bar(self, *_) -> None:
         items = self.bridge.manager.items()
         speed = sum(i.speed for i in items if i.state == State.DOWNLOADING)
-        active = sum(i.state in _RUNNING for i in items)
+        active = sum(i.state in ACTIVE for i in items)
         ok, total = self.search_page.lists_text()
         self.status_label.setText(
             status_line(speed, active, self.bridge.connected_networks(), ok, total))

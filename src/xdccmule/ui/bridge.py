@@ -52,6 +52,7 @@ class EngineBridge(QObject):
             self.archive, self.settings, data_dir / "queue.json", self.pool,
             self.item_changed.emit, self.emit_log, on_done=self.item_done.emit)
         self._search_task: asyncio.Future | None = None
+        self._search_tasks: set[asyncio.Future] = set()     # running or still unwinding
         self._search_seq = 0
         self._search_fn = search_fn
         self._connected = 0
@@ -87,10 +88,12 @@ class EngineBridge(QObject):
         await self.manager.start()
 
     async def stop(self) -> None:
-        task = self._search_task
         self.cancel_search()
-        if task is not None:            # let it unwind now: no task left behind at exit
-            await asyncio.gather(task, return_exceptions=True)
+        # every search is cancelled by now, but may still be unwinding (closing its HTTP
+        # client): wait for all of them without cancelling them again mid-cleanup
+        tasks = list(self._search_tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self.manager.shutdown()
         await self.pool.close_all()
 
@@ -102,7 +105,10 @@ class EngineBridge(QObject):
         self.cancel_search()
         self._search_seq += 1
         sid = self._search_seq
-        self._search_task = asyncio.ensure_future(self._search(sid, query))
+        task = asyncio.ensure_future(self._search(sid, query))
+        self._search_task = task
+        self._search_tasks.add(task)
+        task.add_done_callback(self._search_tasks.discard)
         return sid
 
     def cancel_search(self) -> None:

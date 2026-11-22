@@ -17,9 +17,11 @@ def _draw(name: str, p: QPainter, color: QColor) -> None:
     if name == "search":
         p.drawEllipse(QRectF(10, 10, 32, 32))
         p.drawLine(QPointF(36, 36), QPointF(54, 54))
-    elif name == "stop":
+    elif name == "stop":                      # ring with a solid square: not a checkbox
+        p.drawEllipse(QRectF(6, 6, 52, 52))
+        p.setPen(Qt.NoPen)
         p.setBrush(color)
-        p.drawRoundedRect(QRectF(14, 14, 36, 36), 6, 6)
+        p.drawRoundedRect(QRectF(21, 21, 22, 22), 3, 3)
     elif name == "download":
         p.drawLine(QPointF(32, 8), QPointF(32, 40))
         p.drawLine(QPointF(18, 28), QPointF(32, 42))

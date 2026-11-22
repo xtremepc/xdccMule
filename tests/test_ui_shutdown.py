@@ -76,3 +76,35 @@ def test_quit_with_a_running_search_leaves_no_task(qapp, tmp_path):
         assert bridge._search_task is None
     finally:
         _close_loop(loop)
+
+
+def test_quit_waits_for_a_search_that_unwinds_slowly(qapp, tmp_path):
+    """Like search_all closing its HTTP client: awaits inside the finally."""
+    ended = []
+
+    async def endless(*a):
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            for _ in range(5):
+                await asyncio.sleep(0.04)
+            ended.append(1)
+    bridge = EngineBridge(tmp_path / "d", tmp_path / "dl", search_fn=endless)
+    tasks = []
+
+    def on_shown(w):
+        def second():
+            w.search_page.start_search("due")      # "uno" starts unwinding (200 ms)
+            tasks.append(bridge._search_task)
+        w.search_page.start_search("uno")
+        tasks.append(bridge._search_task)
+        QTimer.singleShot(30, second)
+        QTimer.singleShot(100, w.close)            # quit while "uno" is still unwinding
+
+    loop = qasync.QEventLoop(qapp)
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(run(bridge, on_shown))
+        assert all(t.done() for t in tasks) and ended == [1, 1]
+    finally:
+        _close_loop(loop)

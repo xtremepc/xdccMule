@@ -261,3 +261,36 @@ def test_log_page_has_startup_lines_and_later_ones(qtbot):
     w.tool_actions["Registro…"].trigger()
     assert w.current_page() == "registro" and w.pages.currentWidget() is w.log_page
     assert w.log_page.isVisible()
+
+
+def test_count_label_shows_lists_of_the_current_tab(qtbot):
+    w = make(qtbot)
+    b = w.bridge
+    b.lists = 12
+    t1 = start(w, "uno")
+    b.list_outcome.emit(t1.search_id, ListOutcome("n", "c", True, 1))
+    assert w.search_page.count_label.text() == "liste 1/12"
+    b.packs_found.emit(t1.search_id, [pack()])
+    b.list_outcome.emit(t1.search_id, ListOutcome("n", "d", False, 0, "timeout"))
+    assert w.search_page.count_label.text() == "1 risultato · liste 1/12 · 1 in errore"
+    start(w, "due")
+    assert w.search_page.count_label.text() == ""
+    w.search_page.tabs.setCurrentIndex(0)
+    assert w.search_page.count_label.text() == "1 risultato · liste 1/12 · 1 in errore"
+
+
+def test_queue_columns_fit_their_headers(qtbot):
+    w = make(qtbot)
+    hdr = w.queue_view.horizontalHeader()
+    for col in range(1, w.queue_model.columnCount()):
+        assert w.queue_view.columnWidth(col) >= hdr.sectionSizeHint(col), col
+
+
+def test_stop_icon_is_a_ring_with_a_square(qtbot):
+    from PySide6.QtWidgets import QApplication
+    from xdccmule.ui.icons import icon
+    img = icon("stop").pixmap(64, 64).toImage()
+    alpha = lambda x, y: img.pixelColor(x, y).alpha()
+    assert alpha(32, 32) > 200          # filled square in the middle
+    assert alpha(32, 6) > 200           # outer ring
+    assert alpha(32, 15) < 50           # gap between them: not a plain box

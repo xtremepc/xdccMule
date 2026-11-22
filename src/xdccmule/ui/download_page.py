@@ -15,8 +15,8 @@ from xdccmule.ui.queue_model import QueueModel
 from xdccmule.ui.sources_panel import SourcesPanel
 from xdccmule.ui.theme import style_table
 
-_ACTIVE = {State.CONNECTING, State.REQUESTED, State.DOWNLOADING}
-_QUEUED = {State.WAITING, State.BOT_QUEUE}
+# same "active" as the status bar: a pack in the bot's queue is already being worked on
+ACTIVE = {State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
 _STOPPABLE = {State.WAITING, State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
 
 
@@ -36,9 +36,9 @@ class DownloadPage(QWidget):
         qh.setSectionResizeMode(QHeaderView.Interactive)
         qh.setSectionResizeMode(0, QHeaderView.Stretch)
         qh.setStretchLastSection(False)
-        self.queue_view.setColumnWidth(2, 150)
-        self.queue_view.setColumnWidth(5, 220)
-        self.queue_view.setColumnWidth(6, 110)
+        widths = {2: 150, 5: 220, 6: 110}
+        for col in range(1, self.queue_model.columnCount()):      # never cut a header
+            self.queue_view.setColumnWidth(col, max(widths.get(col, 0), qh.sectionSizeHint(col)))
         self.queue_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.queue_view.customContextMenuRequested.connect(self._queue_context_menu)
         self.queue_panel = QWidget()
@@ -93,11 +93,12 @@ class DownloadPage(QWidget):
 
     def _update_queue_title(self) -> None:
         states = [self.queue_model.item_at(r).state for r in range(self.queue_model.rowCount())]
-        active = sum(s in _ACTIVE for s in states)
-        queued = sum(s in _QUEUED for s in states)
+        active = sum(s in ACTIVE for s in states)
+        queued = sum(s == State.WAITING for s in states)
         done = sum(s == State.DONE for s in states)
         self.queue_title.setText(
-            f"Download — {active} attivi · {queued} in coda · {done} completati")
+            f"Download — {active} {'attivo' if active == 1 else 'attivi'} · {queued} in coda · "
+            f"{done} {'completato' if done == 1 else 'completati'}")
 
     def _selected_items(self) -> list:
         rows = sorted({i.row() for i in self.queue_view.selectionModel().selectedRows()})
