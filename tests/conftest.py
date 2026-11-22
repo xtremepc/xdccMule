@@ -32,3 +32,12 @@ def no_real_news(monkeypatch):
         return news.News()
     monkeypatch.setattr(news, "fetch_news", fake)
     monkeypatch.setattr(bridge._news, "fetch_news", fake)
+
+
+@pytest.fixture
+async def web(aiohttp_client, tmp_path):
+    """Factory of web test clients over a real Engine (temp folders, never started)."""
+    from webutil import WebFactory
+    factory = WebFactory(aiohttp_client, tmp_path)
+    yield factory
+    await factory.close()

@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import random
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -19,6 +19,10 @@ MAX_SOURCES_DEFAULT = 3
 MAX_SOURCES_MIN = 1
 MAX_SOURCES_MAX = 5
 NEWS_URL_DEFAULT = "http://xdccmule.org/news.php"
+# the ranges of the Settings window, also enforced by the web version
+PARALLEL_MIN, PARALLEL_MAX = 1, 10
+SPEED_LIMIT_MAX = 100000                   # KB/s
+SEARCH_TIMEOUT_MIN, SEARCH_TIMEOUT_MAX = 2, 30
 
 
 @dataclass
@@ -41,6 +45,8 @@ class Settings:
     multi_source: bool = True              # download one file from several bots at once
     max_sources: int = MAX_SOURCES_DEFAULT   # sources per download, MAX_SOURCES_MIN..MAX
     news_url: str = NEWS_URL_DEFAULT
+    web_require_password: bool = True      # web version: ask a password before anything
+    web_password_hash: str = ""            # "scrypt$<salt hex>$<hash hex>", "" = not set yet
 
 
 def random_nick() -> str:
@@ -101,6 +107,8 @@ def load_settings(path: Path, default_download_dir: Path) -> Settings:
         max_sources=min(MAX_SOURCES_MAX, max(
             MAX_SOURCES_MIN, _typed(data, "max_sources", int, MAX_SOURCES_DEFAULT))),
         news_url=news_url,
+        web_require_password=_typed(data, "web_require_password", bool, True),
+        web_password_hash=_typed(data, "web_password_hash", str, ""),
     )
     if not s.nick:
         s.nick = random_nick()
@@ -113,6 +121,90 @@ def load_settings(path: Path, default_download_dir: Path) -> Settings:
 
 def save_settings(path: Path, s: Settings) -> None:
     write_json_atomic(Path(path), asdict(s))
+
+
+class SettingsError(ValueError):
+    """An Italian message for the user and the settings tab it belongs to."""
+
+    def __init__(self, message: str, tab: str = "") -> None:
+        super().__init__(message)
+        self.message = message
+        self.tab = tab                    # "download" | "rete" | "" (the Settings tabs)
+
+
+def check_texts(nick: str, news_url: str, folder: str) -> tuple[str, str, str]:
+    """Validate the free-text settings; returns them cleaned (news_url defaulted).
+
+    The download folder is created when missing. Raises SettingsError.
+    """
+    nick, folder = nick.strip(), folder.strip()
+    if not nick or any(c.isspace() for c in nick):
+        raise SettingsError("Il nick non può essere vuoto né contenere spazi.", "rete")
+    news_url = news_url.strip() or NEWS_URL_DEFAULT
+    if not news_url.lower().startswith(("http://", "https://")) or " " in news_url:
+        raise SettingsError(
+            "L'indirizzo delle novità deve iniziare con http:// o https://.", "rete")
+    if not folder:
+        raise SettingsError("Scegli una cartella di destinazione.", "download")
+    try:
+        Path(folder).mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        raise SettingsError(f"Impossibile creare la cartella: {e}", "download") from e
+    return nick, news_url, folder
+
+
+# field → (type, min, max, Italian name) of the numeric settings
+_RANGES = {
+    "max_parallel": (int, PARALLEL_MIN, PARALLEL_MAX, "Download contemporanei"),
+    "speed_limit_kbps": (int, 0, SPEED_LIMIT_MAX, "Limite di velocità"),
+    "search_timeout": ((int, float), SEARCH_TIMEOUT_MIN, SEARCH_TIMEOUT_MAX, "Timeout ricerca"),
+    "offer_timeout": (int, OFFER_TIMEOUT_MIN, OFFER_TIMEOUT_MAX, "Attesa del bot"),
+    "max_sources": (int, MAX_SOURCES_MIN, MAX_SOURCES_MAX, "Fonti per download"),
+}
+_BOOLS = ("autostart_queue", "ask_each_time", "auto_retry", "notify_done", "sound_done",
+          "category_subfolders", "multi_source", "web_require_password")
+# what a client may change (history and the password hash have their own ways)
+EDITABLE = frozenset({"download_dir", "nick", "news_url", "theme", "hidden_columns",
+                      *_RANGES, *_BOOLS})
+
+
+def updated_settings(s: Settings, changes: dict) -> Settings:
+    """A validated copy of ``s`` with ``changes`` applied (same rules as the window).
+
+    Raises SettingsError with an Italian message; ``s`` itself is never touched.
+    """
+    if not isinstance(changes, dict):
+        raise SettingsError("Impostazioni non valide.")
+    unknown = sorted(set(changes) - EDITABLE)
+    if unknown:
+        raise SettingsError(f"Impostazione sconosciuta: {unknown[0]}.")
+    new = replace(s, history=list(s.history), hidden_columns=list(s.hidden_columns))
+    for key, value in changes.items():
+        if key in _RANGES:
+            kind, lo, hi, label = _RANGES[key]
+            if isinstance(value, bool) or not isinstance(value, kind) or not lo <= value <= hi:
+                raise SettingsError(f"{label}: scegli un valore da {lo} a {hi}.")
+            setattr(new, key, float(value) if key == "search_timeout" else value)
+        elif key in _BOOLS:
+            if not isinstance(value, bool):
+                raise SettingsError(f"Impostazione non valida: {key}.")
+            setattr(new, key, value)
+        elif key == "theme":
+            if value not in THEMES:
+                raise SettingsError("Tema non valido.")
+            new.theme = value
+        elif key == "hidden_columns":
+            if not isinstance(value, list) or not all(isinstance(c, str) for c in value):
+                raise SettingsError("Colonne non valide.")
+            new.hidden_columns = [c for c in value if c != "File"]
+        elif not isinstance(value, str):
+            raise SettingsError(f"Impostazione non valida: {key}.")
+        else:
+            setattr(new, key, value)
+    if {"nick", "news_url", "download_dir"} & set(changes):
+        new.nick, new.news_url, new.download_dir = check_texts(
+            new.nick, new.news_url, new.download_dir)
+    return new
 
 
 def add_history(s: Settings, query: str) -> None:

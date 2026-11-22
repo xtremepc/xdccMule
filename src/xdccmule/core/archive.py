@@ -109,6 +109,38 @@ def merge_networks(networks: list[Network], incoming: list[Network]) -> int:
     return added
 
 
+def validate_network(name: str, server: str, port: int = 6667) -> str:
+    """"" when the network can be saved, otherwise the Italian reason (Archive window rules)."""
+    if not name.strip():
+        return "Il nome è obbligatorio."
+    if not server.strip():
+        return "Il server è obbligatorio."
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        return "La porta deve essere un numero da 1 a 65535."
+    return ""
+
+
+def validate_channel(name: str, list_url: str) -> str:
+    """"" when the channel can be saved, otherwise the Italian reason."""
+    name = name.strip()
+    if not name.startswith("#") or len(name) < 2 or " " in name:
+        return "Il nome del canale deve iniziare con # (senza spazi)."
+    if not list_url.strip().startswith(("http://", "https://")):
+        return "La lista web deve iniziare con http:// o https://."
+    return ""
+
+
+def disable_failing(networks: list[Network]) -> int:
+    """Disable, in place, the enabled channels whose last check failed; returns how many."""
+    n = 0
+    for net in networks:
+        for ch in net.channels:
+            if ch.last_ok is False and ch.enabled:
+                ch.enabled = False
+                n += 1
+    return n
+
+
 class ArchiveStore:
     def __init__(self, path: Path):
         self.path = Path(path)

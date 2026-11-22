@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from datetime import datetime
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QBrush, QColor
@@ -13,7 +12,11 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem, QVBoxLayout,
 )
 
-from xdccmule.core.archive import merge_networks, parse_database_db, read_text_tolerant
+from xdccmule.core.archive import (
+    disable_failing, merge_networks, parse_database_db, read_text_tolerant, validate_channel,
+    validate_network,
+)
+from xdccmule.core.formatting import check_text
 from xdccmule.core.models import Channel, Network
 from xdccmule.core.search import check_list
 
@@ -69,11 +72,7 @@ class NetworkForm(_Form):
         self.form.addRow("Password NickServ", self.password)
 
     def _validate(self) -> str:
-        if not self.name.text().strip():
-            return "Il nome è obbligatorio."
-        if not self.server.text().strip():
-            return "Il server è obbligatorio."
-        return ""
+        return validate_network(self.name.text(), self.server.text(), self.port.value())
 
     def network(self) -> Network:
         o = self._orig
@@ -99,13 +98,7 @@ class ChannelForm(_Form):
         self.form.addRow("", self.restricted)
 
     def _validate(self) -> str:
-        name = self.name.text().strip()
-        if not name.startswith("#") or len(name) < 2 or " " in name:
-            return "Il nome del canale deve iniziare con # (senza spazi)."
-        url = self.url.text().strip()
-        if not url.startswith(("http://", "https://")):
-            return "La lista web deve iniziare con http:// o https://."
-        return ""
+        return validate_channel(self.name.text(), self.url.text())
 
     def channel(self) -> Channel:
         o = self._orig
@@ -114,16 +107,6 @@ class ChannelForm(_Form):
             category=self.category.text().strip(), restricted=self.restricted.isChecked(),
             enabled=o.enabled if o else True,
             last_check=o.last_check if o else None, last_ok=o.last_ok if o else None)
-
-
-def _fmt_check(ch: Channel) -> str:
-    if not ch.last_check or ch.last_ok is None:
-        return "—"
-    try:
-        when = datetime.fromisoformat(ch.last_check).strftime("%d/%m/%Y %H:%M")
-    except ValueError:
-        when = ch.last_check
-    return f"{when} {'✓' if ch.last_ok else '✗'}"
 
 
 class ArchiveDialog(QDialog):
@@ -191,7 +174,7 @@ class ArchiveDialog(QDialog):
             self.tree.addTopLevelItem(top)
             for ci, ch in enumerate(net.channels):
                 it = QTreeWidgetItem([ch.name, ch.list_url, ch.category,
-                                      "Sì" if ch.restricted else "", _fmt_check(ch)])
+                                      "Sì" if ch.restricted else "", check_text(ch)])
                 it.setData(0, Qt.UserRole, (ni, ci))
                 it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
                 it.setCheckState(0, Qt.Checked if ch.enabled else Qt.Unchecked)
@@ -293,12 +276,7 @@ class ArchiveDialog(QDialog):
             task.cancel()
 
     def deactivate_failing(self) -> None:
-        n = 0
-        for net in self.networks:
-            for ch in net.channels:
-                if ch.last_ok is False and ch.enabled:
-                    ch.enabled = False
-                    n += 1
+        n = disable_failing(self.networks)
         self._rebuild()
         self.status.setText(f"Disattivati {n} canali")
 

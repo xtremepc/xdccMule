@@ -11,11 +11,11 @@ from PySide6.QtWidgets import (
 )
 
 from xdccmule.core.downloads import State
+from xdccmule.core.formatting import status_line  # noqa: F401  (re-exported)
 from xdccmule.ui.download_page import ACTIVE, DownloadPage
 from xdccmule.ui.icons import icon
 from xdccmule.ui.log_page import LogPage
 from xdccmule.ui.news_page import NewsPage
-from xdccmule.ui.queue_model import format_speed
 from xdccmule.ui.search_page import SearchPage
 from xdccmule.ui.theme import apply_theme
 
@@ -27,15 +27,6 @@ TOOLBAR = (("novita", "Novità", "news", "novita"), ("cerca", "Cerca", "search",
            ("download", "Download", "download", "download"),
            ("archivio", "Archivio", "archive", None), ("registro", "Registro", "log", "registro"),
            ("impostazioni", "Impostazioni", "settings", None))
-
-
-def status_line(speed: float, active: int, networks: int, lists_ok: int,
-                lists_total: int | None) -> str:
-    vel = format_speed(speed) if speed > 0 else "0 KB/s"
-    downloads = "1 download attivo" if active == 1 else f"{active} download attivi"
-    nets = "1 rete collegata" if networks == 1 else f"{networks} reti collegate"
-    lists = "liste —" if lists_total is None else f"liste {lists_ok}/{lists_total}"
-    return f"↓ {vel} · {downloads} · {nets} · {lists}"
 
 
 def applescript_quote(text: str) -> str:

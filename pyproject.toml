@@ -17,12 +17,13 @@ dev = ["pytest", "pytest-asyncio", "pytest-qt", "pyinstaller", "pytest-aiohttp"]
 
 [project.scripts]
 xdccmule = "xdccmule.__main__:main"
+xdccmule-web = "xdccmule.web.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-xdccmule = ["resources/DataBase.db"]
+xdccmule = ["resources/DataBase.db", "resources/icons/*.png", "web/static/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -1,0 +1,69 @@
+"""``xdccmule-web`` / ``python -m xdccmule.web``: engine + web server, no Qt."""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import sys
+from pathlib import Path
+
+from xdccmule.core.engine import Engine
+from xdccmule.web.server import serve
+
+log = logging.getLogger("xdccmule.web")
+
+
+def default_data_dir() -> Path:
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base).expanduser() / "xdccmule"
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="xdccmule-web", description="xdccMule da browser: motore e server web.")
+    p.add_argument("--host", default="0.0.0.0", help="indirizzo di ascolto (predefinito 0.0.0.0)")
+    p.add_argument("--port", type=int, default=9999, help="porta (predefinita 9999)")
+    p.add_argument("--data-dir", type=Path, default=default_data_dir(),
+                   help="cartella di impostazioni, coda e archivio")
+    p.add_argument("--download-dir", type=Path, default=Path.home() / "Downloads" / "xdccMule",
+                   help="cartella di download predefinita")
+    a = p.parse_args(argv)
+    a.data_dir = a.data_dir.expanduser()
+    a.download_dir = a.download_dir.expanduser()
+    return a
+
+
+def _lock(data_dir: Path):
+    """An exclusive lock on the data folder: two servers would overwrite each other's queue."""
+    try:
+        import fcntl
+    except ImportError:                     # not on POSIX: no lock
+        return True
+    data_dir.mkdir(parents=True, exist_ok=True)
+    fh = open(data_dir / "web.lock", "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    lock = _lock(args.data_dir)
+    if lock is None:
+        print(f"Un altro xdccMule web sta già usando la cartella dati {args.data_dir}.",
+              file=sys.stderr)
+        raise SystemExit(1)
+    engine = Engine(args.data_dir, args.download_dir)
+    engine.add_listener(lambda name, data: log.info("%s", data["line"]) if name == "log" else None)
+    code = asyncio.run(serve(engine, args.host, args.port))
+    raise SystemExit(code)
+
+
+if __name__ == "__main__":
+    main()

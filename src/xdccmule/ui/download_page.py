@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from xdccmule.core.downloads import State
+from xdccmule.core.formatting import ACTIVE  # noqa: F401  (the main window imports it here)
 from xdccmule.ui.icons import icon
 from xdccmule.ui.pieces_delegate import PiecesDelegate
 from xdccmule.ui.queue_model import QueueModel
@@ -17,7 +18,6 @@ from xdccmule.ui.sources_panel import SourcesPanel
 from xdccmule.ui.theme import style_table
 
 # same "active" as the status bar: a pack in the bot's queue is already being worked on
-ACTIVE = {State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
 _STOPPABLE = {State.WAITING, State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
 
 

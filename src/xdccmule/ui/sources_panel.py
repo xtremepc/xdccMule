@@ -8,9 +8,9 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from xdccmule.ui.formatting import format_size
-from xdccmule.ui.queue_model import (
-    SEGMENT_STATES, failed_source_text, format_speed, source_label,
+from xdccmule.core.formatting import (
+    SEGMENT_STATES, failed_source_text, format_size, format_speed, single_source_text,
+    source_label,
 )
 
 HEADERS = ["Pezzo", "Da", "A", "Fonte", "Canale", "Rete", "Stato", "Velocità", "Ricevuto"]
@@ -76,9 +76,7 @@ class SourcesPanel(QWidget):
             self.table.setRowCount(0)
             self.failed.clear()
             return
-        p = it.pack
-        where = f"{p.bot} su {p.channel} ({p.network})" if p.channel else f"{p.bot} su {p.network}"
-        self.hint.setText(f"Scaricato da una sola fonte: {where}")
+        self.hint.setText(single_source_text(it))
         self.hint.setVisible(not it.segments)
         self.table.setVisible(bool(it.segments))
         segs = sorted(it.segments, key=lambda s: s.start)

@@ -11,7 +11,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from xdccmule.core.settings import NEWS_URL_DEFAULT
+from xdccmule.core.settings import (
+    MAX_SOURCES_MAX, MAX_SOURCES_MIN, OFFER_TIMEOUT_MAX, OFFER_TIMEOUT_MIN, PARALLEL_MAX,
+    PARALLEL_MIN, SEARCH_TIMEOUT_MAX, SEARCH_TIMEOUT_MIN, SPEED_LIMIT_MAX, SettingsError,
+    check_texts,
+)
 from xdccmule.ui.results_model import COLUMNS as RESULT_COLUMNS
 from xdccmule.ui.theme import apply_theme
 
@@ -41,13 +45,13 @@ class SettingsDialog(QDialog):
         self.category_subfolders = QCheckBox("Una sottocartella per categoria")
         self.category_subfolders.setChecked(s.category_subfolders)
         self.parallel = QSpinBox()
-        self.parallel.setRange(1, 10)
-        self.parallel.setValue(min(max(s.max_parallel, 1), 10))
+        self.parallel.setRange(PARALLEL_MIN, PARALLEL_MAX)
+        self.parallel.setValue(min(max(s.max_parallel, PARALLEL_MIN), PARALLEL_MAX))
         self.speed = QSpinBox()
-        self.speed.setRange(0, 100000)
+        self.speed.setRange(0, SPEED_LIMIT_MAX)
         self.speed.setSuffix(" KB/s")
         self.speed.setSpecialValueText("Nessun limite")
-        self.speed.setValue(min(max(int(s.speed_limit_kbps), 0), 100000))
+        self.speed.setValue(min(max(int(s.speed_limit_kbps), 0), SPEED_LIMIT_MAX))
         self.autostart = QCheckBox("Riprendi la coda all'avvio")
         self.autostart.setChecked(s.autostart_queue)
         self.auto_retry = QCheckBox("Riprova automaticamente dopo un errore")
@@ -55,8 +59,8 @@ class SettingsDialog(QDialog):
         self.multi_source = QCheckBox("Scarica da più fonti")
         self.multi_source.setChecked(s.multi_source)
         self.max_sources = QSpinBox()
-        self.max_sources.setRange(1, 5)
-        self.max_sources.setValue(min(max(s.max_sources, 1), 5))
+        self.max_sources.setRange(MAX_SOURCES_MIN, MAX_SOURCES_MAX)
+        self.max_sources.setValue(min(max(s.max_sources, MAX_SOURCES_MIN), MAX_SOURCES_MAX))
         self.max_sources.setEnabled(s.multi_source)
         self.multi_source.toggled.connect(self.max_sources.setEnabled)
         download = QFormLayout()
@@ -83,13 +87,15 @@ class SettingsDialog(QDialog):
         # --- Rete
         self.nick = QLineEdit(s.nick)
         self.timeout = QSpinBox()
-        self.timeout.setRange(2, 30)
+        self.timeout.setRange(SEARCH_TIMEOUT_MIN, SEARCH_TIMEOUT_MAX)
         self.timeout.setSuffix(" s")
-        self.timeout.setValue(min(max(int(s.search_timeout), 2), 30))
+        self.timeout.setValue(min(max(int(s.search_timeout), SEARCH_TIMEOUT_MIN),
+                                  SEARCH_TIMEOUT_MAX))
         self.offer_timeout = QSpinBox()
-        self.offer_timeout.setRange(30, 600)
+        self.offer_timeout.setRange(OFFER_TIMEOUT_MIN, OFFER_TIMEOUT_MAX)
         self.offer_timeout.setSuffix(" s")
-        self.offer_timeout.setValue(min(max(int(s.offer_timeout), 30), 600))
+        self.offer_timeout.setValue(min(max(int(s.offer_timeout), OFFER_TIMEOUT_MIN),
+                                        OFFER_TIMEOUT_MAX))
         self.news_url = QLineEdit(s.news_url)
         network = QFormLayout()
         network.addRow("Nick", self.nick)
@@ -152,28 +158,12 @@ class SettingsDialog(QDialog):
         QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
 
     def accept(self) -> None:
-        nick = self.nick.text().strip()
-        folder = self.folder.text().strip()
-        if not nick or any(c.isspace() for c in nick):
-            self.tabs.setCurrentIndex(2)
-            self.error.setText("Il nick non può essere vuoto né contenere spazi.")
-            return
-        news_url = self.news_url.text().strip()
-        if not news_url:
-            news_url = NEWS_URL_DEFAULT
-        if not news_url.lower().startswith(("http://", "https://")) or " " in news_url:
-            self.tabs.setCurrentIndex(2)
-            self.error.setText("L'indirizzo delle novità deve iniziare con http:// o https://.")
-            return
-        if not folder:
-            self.tabs.setCurrentIndex(0)
-            self.error.setText("Scegli una cartella di destinazione.")
-            return
         try:
-            Path(folder).mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            self.tabs.setCurrentIndex(0)
-            self.error.setText(f"Impossibile creare la cartella: {e}")
+            nick, news_url, folder = check_texts(
+                self.nick.text(), self.news_url.text(), self.folder.text())
+        except SettingsError as e:
+            self.tabs.setCurrentIndex(2 if e.tab == "rete" else 0)
+            self.error.setText(e.message)
             return
         s = self.bridge.settings          # modified in place: the manager holds a reference
         s.download_dir, s.nick = folder, nick
