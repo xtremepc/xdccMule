@@ -97,7 +97,105 @@ cartelle vuote (o nuove).
 **Senza l'app desktop.** Con la sola installazione `'.[web]'` il comando `xdccmule` (l'app con
 finestre) avvisa che manca la versione desktop: si installa con `pip install -e '.[desktop]'`.
 
-Prossimamente: lo script di installazione per Raspberry/Debian (servizio che parte da solo).
+Per tenerlo sempre acceso su un Raspberry o un PC Debian, come servizio che parte da solo, vedi
+la sezione seguente.
+
+## Raspberry e Debian
+
+xdccMule web si installa come servizio su Raspberry Pi OS o Debian con un solo comando: parte a
+ogni accensione, riparte se cade e lo usi dal browser sulla porta 9999.
+
+**Requisiti.** Raspberry Pi OS o Debian 12 "Bookworm" o più recenti (Python 3.11 o successivo,
+systemd), 64 bit (aarch64, x86_64) o 32 bit (armv7l). Raspberry di prima generazione e Zero
+(armv6l): non garantiti, lo script avvisa e prova. Durante l'installazione serve internet (per i
+pacchetti di sistema e le parti di Python); il programma viaggia nel pacchetto.
+
+**Il pacchetto.** Sul Mac, dalla radice del progetto:
+
+```
+bash packaging/build_linux.sh
+```
+
+crea `dist/xdccmule-1.6.0-linux.tar.gz` (dentro: `install.sh`, il programma, `LEGGIMI.txt`).
+Copialo sul Raspberry con una chiavetta o con `scp`:
+
+```
+scp dist/xdccmule-1.6.0-linux.tar.gz pi@raspberrypi.local:
+```
+
+**Installazione**, sul Raspberry:
+
+```
+tar xzf xdccmule-1.6.0-linux.tar.gz
+cd xdccmule-1.6.0
+sudo bash install.sh
+```
+
+La prima volta chiede la cartella dei download (predefinita `/srv/xdccmule`). Opzioni:
+`--cartella DIR` (non in `/usr`, `/boot`, `/efi`, `/etc`: per il servizio sono di sola
+lettura), `--porta N` (da 1024 a 65535, predefinita 9999), `--nome NOME` (ripetibile) per un
+altro nome con cui apri la pagina, per esempio `raspberry.fritz.box`; IP, `localhost`, il nome
+del computer e `<nome>.local` sono già accettati.
+
+**Codice di configurazione.** Alla fine lo script stampa l'indirizzo da aprire
+(`http://<ip>:9999`) e il codice di configurazione: la pagina lo chiede la prima volta per creare
+la password. Se lo perdi: `sudo xdccmule-servizio codice` (ogni riavvio, finché la password non
+c'è, ne genera uno nuovo).
+
+**Comandi** (`xdccmule-servizio`, in `/usr/local/bin`):
+
+- `xdccmule-servizio stato`: è in funzione?
+- `sudo xdccmule-servizio codice`: il codice di configurazione (o "password già creata").
+- `sudo xdccmule-servizio registro`: segue il registro (Ctrl+C per uscire).
+- `sudo xdccmule-servizio riavvia`, `ferma`, `avvia`.
+- `xdccmule-servizio indirizzo`: l'indirizzo da aprire nel browser.
+
+**Dove sono le cose.** Programma in `/opt/xdccmule`, impostazioni, coda e archivio in
+`/var/lib/xdccmule` (solo per l'utente `xdccmule`, con cui gira il servizio), download in
+`/srv/xdccmule` (o la cartella scelta), porta, cartella e nomi in `/etc/xdccmule.conf`
+(`PORTA`, `CARTELLA`, `NOMI`; dopo una modifica a mano `sudo xdccmule-servizio riavvia`). Quando
+lo script riscrive il file tiene solo queste tre righe. Se dalle Impostazioni scegli un'altra
+cartella dei download, deve essere scrivibile dall'utente `xdccmule`
+(`sudo chown xdccmule: /percorso/cartella`).
+
+**Aggiornamento.** Costruisci il pacchetto nuovo, copialo, estrailo e rilancia
+`sudo bash install.sh` dalla sua cartella: dati, password, coda e impostazioni restano. Il
+programma nuovo si prepara accanto a quello in uso e lo sostituisce solo se è completo e
+risponde: se l'aggiornamento non riesce resta la versione di prima.
+
+**Disinstallazione.** `sudo bash install.sh --disinstalla` toglie servizio, programma e utente e
+lascia dati e download; con `--elimina-dati` toglie anche `/var/lib/xdccmule` e
+`/etc/xdccmule.conf`. I download non vengono mai cancellati.
+
+**32 bit e cosa può mancare.** Su Raspberry Pi OS pip prende le parti già pronte da piwheels.
+Dove mancano (per esempio Debian 12 a 32 bit) e `cryptography` non si compila, lo script usa
+quella del sistema (`python3-cryptography`): va bene per SMB, ma è troppo vecchia per l'asyncssh
+recente, quindi SFTP può restare non disponibile. A fine installazione lo script elenca cosa non
+funziona ("SFTP non disponibile su questo sistema"); il resto funziona e le destinazioni mancanti
+rispondono con quel messaggio alla prova connessione e alla copia. Senza `bcrypt` non si usano
+solo le chiavi SSH cifrate in formato OpenSSH.
+
+**NAS montato nel sistema.** Se i download vanno su una condivisione montata (per esempio in
+`/etc/fstab`), montala con `uid=xdccmule` e fai aspettare il montaggio al servizio:
+
+```
+sudo systemctl edit xdccmule
+```
+
+e scrivi
+
+```
+[Unit]
+RequiresMountsFor=/mnt/nas
+```
+
+In alternativa usa le destinazioni "Copia su" (SMB, SFTP, FTP) dalle Impostazioni.
+
+**Mac e Raspberry insieme.** Non tenere aperti nello stesso momento l'app per Mac e il servizio
+sul Raspberry collegati alla stessa rete IRC: molti server accettano poche connessioni dallo
+stesso indirizzo (in casa escono tutti con lo stesso IP) e rifiutano le altre. xdccMule lo
+riconosce ("il server accetta poche connessioni dal tuo indirizzo: forse xdccMule è aperto anche
+su un altro dispositivo") e riprova dopo 5 minuti, ma intanto quella rete resta scollegata.
 
 ## Destinazioni di rete
 
@@ -304,7 +402,7 @@ bash packaging/build_mac.sh
 Serve il `.venv` con il gruppo `desktop` (PySide6, qasync) e PyInstaller (gruppo `dev`):
 se mancano, lo script li installa con `.venv/bin/pip install -e '.[dev,desktop]'`.
 
-Produce `dist/xdccMule.app` e `dist/xdccMule-1.5.0-arm64.dmg` (con dentro l'app, il collegamento
+Produce `dist/xdccMule.app` e `dist/xdccMule-1.6.0-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
 `.venv/bin/python packaging/make_icons.py`.
 
@@ -326,7 +424,14 @@ del tuo Paese.
 
 ## Prove eseguite
 
-Data: 22/11/2026, macOS Apple Silicon, versione 1.5.0 (app Mac come la 1.3.x, più la versione web e le destinazioni di rete).
+Data: 22/11/2026, macOS Apple Silicon, versione 1.6.0 (app Mac come la 1.3.x, più la versione web, le destinazioni di rete e l'installazione su Raspberry e Debian).
+
+- Installazione su Raspberry e Debian: provati con test automatici la costruzione del pacchetto,
+  gli argomenti che `avvia` passa al programma, le direttive del servizio e i controlli delle
+  opzioni di `install.sh`; `avvia` provato a mano sul Mac con il server vero in cartelle
+  temporanee. **`install.sh` non è stato eseguito su un Raspberry né su Debian**: la prova in
+  Docker (`bash packaging/linux/prova_docker.sh`, Debian 12 arm64 e armv7) va lanciata con Docker
+  acceso, poi va provato su un Raspberry vero.
 
 - Versione web: provata con i test automatici (server vero su porta locale, client HTTP e
   WebSocket, accesso con password, limiti sui tentativi, arresto ordinato) e con `--demo`. Non è
@@ -336,8 +441,8 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.5.0 (app Mac come la 1.3.x, pi
   asyncssh per SFTP, SMB con un client sostituito da una cartella) e con la demo. **Non sono
   state provate con un NAS vero**, né con un SMB reale: va verificato a mano (aggiungi una
   destinazione, «Prova connessione», un download di prova, controlla il file sul NAS).
-- Suite di test automatici: 751 test, tutti verdi (`pytest -q -W error`), eseguita due volte di
-  fila su Python 3.13 e una su Python 3.11, con esito sempre verde.
+- Suite di test automatici: 812 test verdi e 5 saltati (le prove `shellcheck`, che qui non è
+  installato) con `pytest -q -W error`, su Python 3.13 e su Python 3.11.
 - Novità: l'elenco è stato letto da una risposta reale di xdccmule.org del 22/11/2026 (salvata in
   `tests/data/news_full.txt`) e il lettore è provato su quel testo; le quattro pagine sono state
   controllate con schermate offscreen, in tema chiaro e scuro.
@@ -345,7 +450,8 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.5.0 (app Mac come la 1.3.x, pi
   XDCC finti in locale: divisione in pezzi, controllo delle sovrapposizioni, fonti con contenuti
   diversi, ripresa dopo il riavvio, unione). **Non è stato provato con bot reali**: va verificato
   a mano (vedi sotto).
-- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.5.0-arm64.dmg`.
+- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.6.0-arm64.dmg`;
+  `bash packaging/build_linux.sh` produce `xdccmule-1.6.0-linux.tar.gz`.
 - Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
   traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
   stata avviata, per non toccare la coda reale dell'utente; l'avvio e la chiusura dei sorgenti sono

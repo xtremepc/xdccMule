@@ -3,13 +3,15 @@
 ## Dove si trova
 Cartella del progetto: `/Users/carlo.alberto/Documents/PROGETTI-VibeCoding/xdccMule`
 
-- `dist/xdccMule-1.5.0-arm64.dmg` — app per Mac (la più recente; le altre .dmg sono versioni vecchie)
+- `dist/xdccMule-1.6.0-arm64.dmg` — app per Mac (la più recente; le altre .dmg sono versioni vecchie)
+- `dist/xdccmule-1.6.0-linux.tar.gz` — pacchetto per Raspberry e Debian (si crea con
+  `bash packaging/build_linux.sh`)
 - `README.md` — istruzioni complete
 - `src/xdccmule/` — codice del programma
 - I file scaricati finiscono in `~/Downloads/xdccMule` (cambiabile nelle Impostazioni)
 
 ## App per Mac
-1. Apri `dist/xdccMule-1.5.0-arm64.dmg`.
+1. Apri `dist/xdccMule-1.6.0-arm64.dmg`.
 2. Trascina xdccMule in Applicazioni.
 3. La prima volta macOS la blocca perché non è firmata: prova ad aprirla, poi vai in
    **Impostazioni di Sistema → Privacy e sicurezza**, in fondo premi **Apri comunque** e conferma
@@ -42,3 +44,32 @@ In **Impostazioni → Destinazioni** puoi aggiungere un NAS o un server (SMB, SF
 
 Finito il download, il file viene copiato sulla destinazione. Il file sul Mac viene cancellato solo
 dopo una copia verificata, a meno che tu scelga "Tieni anche una copia sul disco locale".
+
+## Raspberry e Debian (sempre acceso)
+1. Sul Mac crea il pacchetto e copialo sul Raspberry:
+   ```
+   cd ~/Documents/PROGETTI-VibeCoding/xdccMule
+   bash packaging/build_linux.sh
+   scp dist/xdccmule-1.6.0-linux.tar.gz pi@raspberrypi.local:
+   ```
+2. Sul Raspberry (serve internet durante l'installazione):
+   ```
+   tar xzf xdccmule-1.6.0-linux.tar.gz
+   cd xdccmule-1.6.0
+   sudo bash install.sh
+   ```
+   La prima volta chiede la cartella dei download (predefinita `/srv/xdccmule`).
+3. Alla fine lo script scrive l'indirizzo da aprire (es. `http://192.168.1.20:9999`) e il
+   **codice di configurazione** per creare la password. Se lo perdi: `sudo xdccmule-servizio codice`.
+4. Parte da solo a ogni accensione. Comandi: `xdccmule-servizio stato`,
+   `sudo xdccmule-servizio registro`, `sudo xdccmule-servizio riavvia`, `xdccmule-servizio indirizzo`.
+
+- **Aggiornare:** copia il pacchetto nuovo, estrailo e rilancia `sudo bash install.sh`
+  (dati e password restano; se qualcosa va storto resta la versione di prima).
+- **Disinstallare:** `sudo bash install.sh --disinstalla` (restano dati e download;
+  `--elimina-dati` toglie anche i dati, mai i download).
+- Non tenere aperti insieme l'app per Mac e il Raspberry sulla stessa rete IRC: il server
+  potrebbe rifiutare la seconda connessione.
+- Su un sistema a 32 bit qualcosa può mancare (di solito SFTP): lo script lo dice alla fine.
+
+Dettagli in `README.md`, sezione "Raspberry e Debian", e in `LEGGIMI.txt` dentro il pacchetto.
