@@ -569,7 +569,8 @@ export function onHello(msg) {
   tabs.clear();
   for (const t of msg.tabs || []) {
     let tab = old.get(t.sid);
-    if (tab) tab.header(t);
+    // sids start again at 1 after a restart: an old tab stays only for the same search
+    if (tab && tab.query === t.query) tab.header(t);
     else tab = new Tab(t);
     tab.loaded = false;
     tab.loading = 0;

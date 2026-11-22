@@ -13,7 +13,7 @@ const MORE = new Set(["archivio", "registro", "impostazioni"]);
 // shared state, filled by every `hello`
 const S = {
   settings: null, status: null, folders: [], lists: 0, verifying: false,
-  auth: { require_password: true, password_set: false },
+  auth: { require_password: true, password_set: false, app: false },
   page: "cerca", connected: false,
 };
 
@@ -347,8 +347,10 @@ function dispatch(msg) {
       break;
     case "settings_changed":
       S.settings = msg.settings;
-      S.auth = { require_password: msg.settings.web_require_password,
-        password_set: msg.settings.web_password_set };
+      if (!S.auth.app) {                 // in the app the key stays the only way in
+        S.auth = { require_password: msg.settings.web_require_password,
+          password_set: msg.settings.web_password_set, app: false };
+      }
       S.folders = [msg.settings.download_dir];
       search.onSettings();
       pages.onSettings();

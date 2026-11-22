@@ -301,8 +301,10 @@ class WebState:
             "folders": [s.download_dir],
             "lists": self.engine.list_count(),
             "verifying": self.verifying(),
+            # in the app the key is the only way in: no password, nothing to set up
             "auth": {"require_password": s.web_require_password and self.app_key is None,
-                     "password_set": bool(s.web_password_hash)},
+                     "password_set": bool(s.web_password_hash) and self.app_key is None,
+                     "app": self.app_key is not None},
         }
 
     def hello(self) -> str:

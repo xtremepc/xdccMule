@@ -151,6 +151,45 @@ def test_service_calls_the_python_entry_points():
     assert "60_000L" in svc and "2_000L" in svc       # automatic stop, notification refresh
 
 
+def test_android_10_starts_the_engine_after_the_file_permission():
+    """On Android 10 the first look at Download needs WRITE_EXTERNAL_STORAGE: wait for it."""
+    act = (KOTLIN / "MainActivity.kt").read_text(encoding="utf-8")
+    assert "if (!chiediPermessi()) avviaServizio()" in act
+    assert "chiediPermessi()\n        avviaServizio()" not in act
+    result = act[act.index("override fun onRequestPermissionsResult"):]
+    result = result[:result.index("\n    }\n")]
+    assert "SDK_INT != 29" in result                  # 11+: nothing waits on the answer
+    assert "avviaServizio()" in result and "errore_permesso_file" in result
+    riprova = act[act.index("riprova.setOnClickListener"):]
+    riprova = riprova[:riprova.index("\n        }\n")]
+    assert "mancaPermessoFile()" in riprova and "requestPermissions(" in riprova
+    assert "POST_NOTIFICATIONS" in act                # 13+: still asked, never waited for
+    strings = (MAIN / "res" / "values" / "strings.xml").read_text(encoding="utf-8")
+    assert 'name="errore_permesso_file"' in strings and "Riprova" in strings
+
+
+def test_no_notification_after_the_service_is_destroyed():
+    svc = (KOTLIN / "MotoreService.kt").read_text(encoding="utf-8")
+    destroy = svc[svc.index("override fun onDestroy()"):]
+    destroy = destroy[:destroy.index("\n    }\n")]
+    assert "distrutto = true" in destroy and "cancel(NOTIFICA)" in destroy
+    for fn in ("private fun aggiorna(", "private fun aggiornaNotifica(", "private fun pronto("):
+        body = svc[svc.index(fn):]
+        assert "distrutto" in body[:body.index("\n    }\n")], fn
+
+
+def test_activity_follows_light_and_dark():
+    """uiMode is not handled by the activity: the page reloads with the new theme."""
+    a = next(manifest().iter("activity"))
+    assert "uiMode" not in (a.get(A + "configChanges") or "")
+
+
+def test_closing_app_says_why_it_goes_away():
+    act = (KOTLIN / "MainActivity.kt").read_text(encoding="utf-8")
+    body = act[act.index("override fun chiudi()"):]
+    assert "R.string.chiusura_in_corso" in body[:body.index("\n    }\n")]
+
+
 # ---------------------------------------------------------------------- build script / repo
 def test_build_script_parses():
     bash = shutil.which("bash") or "/bin/bash"

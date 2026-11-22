@@ -299,3 +299,24 @@ def test_search_page_fetches_the_packs_of_each_tab():
     assert re.search(r"\bget\(`/api/search/\$\{[^}]+\}`\)", js)
     assert "msg.from" in js
     assert "Caricamento dei risultati…" in js
+
+
+def test_app_mode_hides_the_access_tab():
+    """In the app (hello.auth.app) Accesso web is hidden, with its "rete di casa" warning."""
+    pages = text(STATIC / "pages.js")
+    body = pages[pages.index("function renderAccess()"):]
+    body = body[:body.index("\n}\n")]
+    assert "ctx.S.auth.app" in body
+    assert '[data-tab="accesso"]\').hidden = app' in body
+    assert body.index("if (app)") < body.index('$("require-password")')
+    app = text(STATIC / "app.js")
+    assert "if (!S.auth.app)" in app      # settings_changed cannot turn the flag off
+
+
+def test_search_tab_reused_only_for_the_same_query():
+    """After a service restart sids start again at 1: a tab is kept only for the same search."""
+    search = text(STATIC / "search.js")
+    body = search[search.index("export function onHello("):]
+    body = body[:body.index("\n}\n")]
+    assert "tab.query === t.query" in body
+    assert body.index("tab.query === t.query") < body.index("tab.header(t)")

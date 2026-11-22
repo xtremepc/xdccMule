@@ -150,6 +150,30 @@ async def test_app_key_login_logout_and_password_settings_keep_the_key(web):
     assert (await c.get("/api/state")).status == 200          # still in with the key
 
 
+async def test_app_key_hello_says_app_and_matches_auth_state(web):
+    """In the app the page hides Accesso web: no password toggle, no "rete di casa" warning."""
+    c = await web(password="segreta1", app_key=KEY)      # a hash is saved from an earlier install
+    c.session.cookie_jar.update_cookies({COOKIE: KEY})
+    ws = await c.ws_connect("/ws")
+    hello = json.loads((await ws.receive()).data)
+    await ws.close()
+    assert hello["auth"] == {"require_password": False, "password_set": False, "app": True}
+    st = await (await c.get("/api/auth/state")).json()
+    assert st["password_set"] == hello["auth"]["password_set"]
+    assert st["require_password"] == hello["auth"]["require_password"]
+    state = await (await c.get("/api/state")).json()
+    assert state["auth"]["app"] is True
+
+
+async def test_without_app_key_hello_says_not_app(web):
+    c = await web(password="segreta1")
+    await c.login("segreta1")
+    ws = await c.ws_connect("/ws")
+    hello = json.loads((await ws.receive()).data)
+    await ws.close()
+    assert hello["auth"] == {"require_password": True, "password_set": True, "app": False}
+
+
 # ---------------------------------------------------------------------- Servizio
 def test_servizio_starts_and_stops_from_another_thread(tmp_path):
     # the saved settings ask for a password: the app must get in with its key all the same
@@ -344,3 +368,36 @@ def test_avvia_refuses_a_download_folder_it_cannot_create(tmp_path):
     dest = tmp_path / "file" / "xdccMule"
     out = _in_thread(Servizio(str(tmp_path / "dati"), str(dest)).avvia)
     assert set(out) == {"errore"} and str(dest) in out["errore"]
+
+
+def test_avvia_checks_the_folder_chosen_in_settings_too(tmp_path):
+    """A folder chosen in Impostazioni that cannot be written: said in the Log, engine up."""
+    from xdccmule.android import Servizio
+    (tmp_path / "file").write_text("x")
+    scelta = tmp_path / "file" / "altrove"                   # cannot be created
+    Engine(tmp_path / "dati", tmp_path / "scaricati").save_settings()
+    path = tmp_path / "dati" / "settings.json"
+    saved = json.loads(path.read_text())
+    saved["download_dir"] = str(scelta)
+    path.write_text(json.dumps(saved))
+    s = Servizio(str(tmp_path / "dati"), str(tmp_path / "scaricati"))
+    out = _in_thread(s.avvia)
+    try:
+        assert "porta" in out                                 # still reachable, to change it
+        status, log = _get(out["porta"], "/api/log", out["chiave"])
+        assert status == 200
+        text = json.dumps(log, ensure_ascii=False)
+        assert str(scelta) in text and "Impostazioni" in text, log
+    finally:
+        _in_thread(s.ferma)
+
+
+def test_avvia_says_nothing_when_the_chosen_folder_is_fine(tmp_path):
+    from xdccmule.android import Servizio
+    s = Servizio(str(tmp_path / "dati"), str(tmp_path / "scaricati"))
+    out = _in_thread(s.avvia)
+    try:
+        _, log = _get(out["porta"], "/api/log", out["chiave"])
+        assert "Attenzione" not in json.dumps(log, ensure_ascii=False)
+    finally:
+        _in_thread(s.ferma)

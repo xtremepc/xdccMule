@@ -516,6 +516,14 @@ async function saveSettings() {
 function renderAccess() {
   const s = ctx.S.settings;
   if (!s) return;
+  // in the app only this phone gets in (the key): no password, no "rete di casa" warning
+  const app = !!(ctx.S.auth && ctx.S.auth.app);
+  document.querySelector('#settings-tabs [data-tab="accesso"]').hidden = app;
+  if (app) {
+    $("nopass-warning").hidden = true;
+    if (stab === "accesso") settingsTab("download");
+    return;
+  }
   $("require-password").checked = !!s.web_require_password;
   $("nopass-warning").hidden = !!s.web_require_password;
   $("pw-current-field").hidden = !s.web_password_set;

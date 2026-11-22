@@ -326,7 +326,7 @@ async def test_ws_hello_then_item_changed(web):
     ws = await c.ws_connect("/ws")
     hello = await ws.receive_json()
     assert hello["type"] == "hello" and hello["queue"][0]["pack"]["filename"] == PACK.filename
-    assert hello["auth"] == {"require_password": True, "password_set": True}
+    assert hello["auth"] == {"require_password": True, "password_set": True, "app": False}
     await c.post("/api/downloads", json={"pack": pack_json(Pack(**{**PACK.__dict__, "number": 8}))})
     assert (await receive_until(ws, "item_changed"))["item"]["pack"]["number"] == 8
     await ws.close()

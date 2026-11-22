@@ -232,8 +232,16 @@ fonti sconosciute all'app con cui l'hai aperto (File, Chrome, Drive…): consent
 e premi Installa. Play Protect può avvisare che l'app non è nota: scegli di installarla comunque.
 
 **Permessi.** Al primo avvio l'app chiede di mostrare le notifiche (Android 13 e successivi):
-consentilo, è la notifica che tiene acceso xdccMule. Su Android 10 chiede anche l'accesso ai file,
-per scrivere nella cartella Download.
+consentilo, è la notifica che tiene acceso xdccMule. Se lo rifiuti xdccMule funziona lo stesso,
+ma la notifica e il suo pulsante **Esci** non si vedono: per spegnerlo togli l'app dalle recenti
+(si ferma da sola dopo un minuto senza niente in corso) o fermala da Impostazioni → App →
+xdccMule → Forza interruzione; puoi riattivare le notifiche da lì. Su Android 10 chiede anche
+l'accesso ai file, per scrivere nella cartella Download, e il motore parte solo dopo la risposta:
+se lo rifiuti la pagina lo dice, e **Riprova** lo chiede di nuovo (se Android non mostra più la
+richiesta, consentilo da Impostazioni → App → xdccMule → Autorizzazioni).
+
+Nell'app non c'è la password né la scheda **Accesso web** delle impostazioni: la pagina risponde
+solo sul telefono stesso (127.0.0.1) e solo all'app, con una chiave nuova a ogni avvio.
 
 **La notifica fissa.** Mentre xdccMule è acceso resta una notifica "xdccMule · in attesa" (o
 "xdccMule · 2 download in corso · 1.2 MB/s"). Con Home o Indietro l'app va in secondo piano ma
@@ -249,6 +257,9 @@ versione web: il file viene copiato e, se non chiedi di tenerlo, tolto dal telef
 
 **Aggiornare.** Costruisci il nuovo APK (con la stessa chiave), copialo e aprilo: Android lo
 installa sopra il vecchio e coda, archivio e impostazioni restano. Prima premi Esci nella notifica.
+Non disinstallare per aggiornare: disinstallando si perdono coda, archivio e impostazioni, e i file
+restano in Download/xdccMule ma da Android 11 l'app nuova non può più riprendere né sovrascrivere
+quelli a metà (per Android sono file di un'altra app): cancellali o rinominali a mano.
 
 **Ottimizzazione della batteria.** Alcuni produttori (Xiaomi, Huawei, Samsung, Oppo, OnePlus…)
 chiudono le app in secondo piano anche con la notifica fissa. Se i download si fermano a schermo
@@ -257,7 +268,9 @@ l'ottimizzazione); su alcuni telefoni serve anche consentire l'avvio automatico 
 nelle recenti. Indicazioni per marca su [dontkillmyapp.com](https://dontkillmyapp.com).
 
 **Se non parte.** La pagina mostra l'errore con il pulsante **Riprova**, e la notifica sparisce.
-Se la cartella Download non è scrivibile, l'errore lo dice con il percorso.
+Se la cartella Download non è scrivibile, l'errore lo dice con il percorso. Se in Impostazioni →
+Download hai scelto un'altra cartella e quella non è scrivibile, l'app parte lo stesso (per
+poterla cambiare) e la pagina Log lo dice con il percorso.
 
 **Telefono e altri insieme.** Come per Mac e Raspberry: non tenere collegati alla stessa rete IRC
 nello stesso momento il telefono e gli altri, il server potrebbe rifiutare la seconda connessione.
@@ -496,7 +509,8 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.7.0 (app Mac come la 1.3.x, pi
   la tastiera ridimensiona la pagina. Nessuna rete IRC vera e nessun download nella prova.
   **Non è stata provata su un telefono vero**: vanno verificati a mano un download a schermo
   spento (anche la velocità), la copia sul NAS, Esci durante una copia e l'aggiornamento sopra
-  un APK già installato.
+  un APK già installato. Il primo avvio su **Android 10** (permesso dei file chiesto prima di
+  avviare il motore) non è stato provato: l'emulatore era Android 15.
 
 - Installazione su Raspberry e Debian: provati con test automatici la costruzione del pacchetto,
   gli argomenti che `avvia` passa al programma, le direttive del servizio e i controlli delle

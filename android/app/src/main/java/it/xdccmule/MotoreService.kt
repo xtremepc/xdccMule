@@ -77,6 +77,7 @@ class MotoreService : Service() {
     private var errore: String? = null
     private var avviando = false
     private var chiusura = false
+    private var distrutto = false                         // onDestroy ran: no more notifications
     private var inattivoDa = 0L
     private var testoNotifica = ""
     private var dettaglioNotifica: String? = null
@@ -133,6 +134,7 @@ class MotoreService : Service() {
     }
 
     override fun onDestroy() {
+        distrutto = true
         giro?.cancel(false)
         orologio.shutdownNow()
         if (!fermato) {
@@ -147,6 +149,10 @@ class MotoreService : Service() {
             Thread.currentThread().interrupt()
         }
         rilasciaLock()
+        // a stato() already running cannot be interrupted: its aggiorna is dropped above,
+        // and whatever was posted before goes away with the notification
+        main.removeCallbacksAndMessages(null)
+        getSystemService(NotificationManager::class.java).cancel(NOTIFICA)
         super.onDestroy()
     }
 
@@ -230,7 +236,7 @@ class MotoreService : Service() {
     }
 
     private fun pronto(p: Int, k: String) {
-        if (chiusura) return
+        if (chiusura || distrutto) return
         porta = p
         chiave = k
         errore = null
@@ -245,7 +251,7 @@ class MotoreService : Service() {
      * left behind. While the activity is bound the service object lives on for Riprova.
      */
     private fun mostraErrore(testo: String) {
-        if (chiusura) return
+        if (chiusura || distrutto) return
         errore = testo
         porta = null
         chiave = null
@@ -278,7 +284,7 @@ class MotoreService : Service() {
     }
 
     private fun aggiorna(attivi: Int, inCoda: Int, velocita: String, err: String?) {
-        if (chiusura || avviando) return
+        if (chiusura || avviando || distrutto) return
         if (err != null) {
             if (err != errore) mostraErrore(err)
         } else if (porta != null) {
@@ -360,6 +366,7 @@ class MotoreService : Service() {
     }
 
     private fun aggiornaNotifica(testo: String, dettaglio: String? = null) {
+        if (distrutto) return                  // a late post must not bring it back
         if (testo == testoNotifica && dettaglio == dettaglioNotifica) return
         testoNotifica = testo
         dettaglioNotifica = dettaglio

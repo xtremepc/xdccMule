@@ -77,6 +77,10 @@ class MainActivity : Activity(), MotoreService.Ascoltatore {
         riprova = findViewById(R.id.riprova)
         riprova.setOnClickListener {
             mostraAvvio()
+            if (mancaPermessoFile()) {                        // Android 10: asked again
+                requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), PERMESSI)
+                return@setOnClickListener
+            }
             val m = motore
             if (m != null) m.riprova() else avviaServizio()   // not (yet) connected
         }
@@ -86,8 +90,9 @@ class MainActivity : Activity(), MotoreService.Ascoltatore {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT) { indietro() }
         }
-        chiediPermessi()
-        avviaServizio()
+        // Android 10 without the file permission: the engine starts once it is answered
+        // (onRequestPermissionsResult), otherwise its first look at Download would fail
+        if (!chiediPermessi()) avviaServizio()
     }
 
     /** Start the service and bind to it; on failure the error with Riprova, never a spinner. */
@@ -131,15 +136,37 @@ class MainActivity : Activity(), MotoreService.Ascoltatore {
         }
     }
 
-    private fun chiediPermessi() {
+    /** Android 10 only: from 11 the app writes its own files in Download without it. */
+    private fun mancaPermessoFile(): Boolean = Build.VERSION.SDK_INT == 29 &&
+        checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+        PackageManager.PERMISSION_GRANTED
+
+    /** Ask what is missing; true when the engine must wait for the answer (Android 10). */
+    private fun chiediPermessi(): Boolean {
         val mancano = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= 33) mancano.add(Manifest.permission.POST_NOTIFICATIONS)
         if (Build.VERSION.SDK_INT == 29) mancano.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         val daChiedere = mancano.filter {
             checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }
-        // the engine starts anyway: without notifications it still works, just unseen
+        // without notifications the engine works all the same, just unseen: no waiting
         if (daChiedere.isNotEmpty()) requestPermissions(daChiedere.toTypedArray(), PERMESSI)
+        return Manifest.permission.WRITE_EXTERNAL_STORAGE in daChiedere
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>,
+                                            grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // from 11 only notifications are asked, and the engine did not wait for them
+        if (requestCode != PERMESSI || Build.VERSION.SDK_INT != 29) return
+        // read again rather than the arrays: they are empty when the request was interrupted
+        if (!mancaPermessoFile()) {
+            mostraAvvio()
+            val m = motore
+            if (m != null) m.riprova() else avviaServizio()
+        } else {
+            mostraErrore(getString(R.string.errore_permesso_file))   // Riprova asks again
+        }
     }
 
     // ------------------------------------------------------------------ page
@@ -252,6 +279,8 @@ class MainActivity : Activity(), MotoreService.Ascoltatore {
     }
 
     override fun chiudi() {
+        // also when reopened during a long Esci: say why the app goes away
+        Toast.makeText(this, R.string.chiusura_in_corso, Toast.LENGTH_LONG).show()
         finishAndRemoveTask()
     }
 

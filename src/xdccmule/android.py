@@ -27,6 +27,18 @@ HOST = "127.0.0.1"                  # never reachable from other devices
 _IDLE = {"attivi": 0, "in_coda": 0, "velocita": status_to_dict(0, 0, 0, 0, None)["speed_text"]}
 
 
+def _scrivibile(cartella: Path) -> bool:
+    """Create the folder and try a file in it."""
+    try:
+        cartella.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=cartella, prefix=".xdccmule-prova-"):
+            pass
+    except OSError as e:
+        log.warning("cartella dei download non scrivibile: %s (%s)", cartella, e)
+        return False
+    return True
+
+
 def _stato_di(engine: Engine) -> dict:
     items = engine.manager.items()
     speed = sum(i.speed for i in items if i.state == State.DOWNLOADING)
@@ -104,17 +116,26 @@ class Servizio:
         return {"errore": result.get("errore") or "Avvio di xdccMule non riuscito."}
 
     def _controlla_download(self) -> str | None:
-        """Create the downloads folder and try a file in it: Italian text when it fails."""
-        try:
-            self.download_dir.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=self.download_dir, prefix=".xdccmule-prova-"):
-                pass
-        except OSError as e:
-            log.warning("cartella dei download non scrivibile: %s (%s)", self.download_dir, e)
-            return (f"xdccMule non può scrivere nella cartella dei download "
-                    f"({self.download_dir}): i file scaricati non avrebbero dove andare. "
-                    "Controlla che la cartella Download del telefono sia accessibile e riprova.")
-        return None
+        """Create the default downloads folder and try a file in it: Italian text when it fails."""
+        if _scrivibile(self.download_dir):
+            return None
+        return (f"xdccMule non può scrivere nella cartella dei download "
+                f"({self.download_dir}): i file scaricati non avrebbero dove andare. "
+                "Controlla che la cartella Download del telefono sia accessibile e riprova.")
+
+    @staticmethod
+    def _controlla_scelta(engine: Engine, default: Path) -> None:
+        """The folder chosen in Impostazioni, when it is not the default one.
+
+        Not a reason to refuse the start: the engine has to run for the user to change it
+        back, so the problem goes to the Log page of the app instead.
+        """
+        scelta = Path(engine.settings.download_dir)
+        if scelta == default or _scrivibile(scelta):
+            return
+        engine.emit_log(f"Attenzione: xdccMule non può scrivere nella cartella dei download "
+                        f"scelta ({scelta}): i download non andranno a buon fine. Cambiala in "
+                        f"Impostazioni → Download (quella del telefono è {default}).")
 
     async def _main(self, on_ready, on_error) -> None:
         self._stop = asyncio.Event()
@@ -130,6 +151,7 @@ class Servizio:
         # only the app's key opens the page: the password is off for this instance (in
         # memory: the settings file is not rewritten for this)
         engine.settings.web_require_password = False
+        self._controlla_scelta(engine, self.download_dir)
         engine.add_listener(self._on_event)
         self.motore = engine
         code = await serve(engine, HOST, 0, on_ready=on_ready, stop=self._stop,
