@@ -2,12 +2,271 @@
 <html lang="it">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#e9edf3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1c2027" media="(prefers-color-scheme: dark)">
 <title>xdccMule</title>
 <link rel="icon" href="/icons/download.png">
+<link rel="stylesheet" href="/static/app.css">
+<script type="module" src="/static/app.js"></script>
 </head>
 <body>
-<h1>xdccMule</h1>
-<p>La pagina web è in preparazione. Il server è attivo: le API rispondono su <code>/api</code>.</p>
+
+<!-- accesso e prima configurazione -->
+<div id="auth" class="auth" hidden>
+  <div class="auth-card">
+    <div class="auth-brand"><img src="/icons/download@2x.png" alt="" width="48" height="48"><span>xdccMule</span></div>
+    <form id="login-form" class="auth-form" hidden>
+      <h1>Accedi</h1>
+      <label class="field"><span>Password</span>
+        <input id="login-password" type="password" autocomplete="current-password" required></label>
+      <p class="form-error" id="login-error" role="alert"></p>
+      <button class="btn primary big" type="submit">Entra</button>
+    </form>
+    <form id="setup-form" class="auth-form" hidden>
+      <h1>Crea una password</h1>
+      <p class="muted">È il primo avvio: scegli la password per usare xdccMule da questo e dagli altri dispositivi di casa.</p>
+      <label class="field"><span>Codice di configurazione</span>
+        <input id="setup-code" inputmode="numeric" autocomplete="one-time-code" maxlength="12" required></label>
+      <p class="hint">Lo trovi nel registro del servizio o nel terminale in cui hai avviato xdccmule-web («Codice di configurazione: …»).</p>
+      <label class="field"><span>Password (almeno 6 caratteri)</span>
+        <input id="setup-password" type="password" autocomplete="new-password" minlength="6" required></label>
+      <label class="field"><span>Ripeti la password</span>
+        <input id="setup-password2" type="password" autocomplete="new-password" minlength="6" required></label>
+      <p class="form-error" id="setup-error" role="alert"></p>
+      <button class="btn primary big" type="submit">Crea password</button>
+    </form>
+    <p id="auth-loading" class="muted">Caricamento…</p>
+  </div>
+</div>
+
+<div id="app" class="app" hidden>
+  <!-- barra grande stile eMule (schermo largo) -->
+  <header class="toolbar" id="toolbar">
+    <div class="brand"><img src="/icons/download.png" srcset="/icons/download@2x.png 2x" alt="" width="24" height="24"><span>xdccMule</span></div>
+    <nav class="tools" aria-label="Sezioni">
+      <button class="tool" data-page="novita" type="button"><img src="/icons/news.png" srcset="/icons/news@2x.png 2x" alt="" width="32" height="32"><span>Novità</span></button>
+      <button class="tool" data-page="cerca" type="button"><img src="/icons/search.png" srcset="/icons/search@2x.png 2x" alt="" width="32" height="32"><span>Cerca</span></button>
+      <button class="tool" data-page="download" type="button"><img src="/icons/download.png" srcset="/icons/download@2x.png 2x" alt="" width="32" height="32"><span>Download</span></button>
+      <button class="tool" data-page="archivio" type="button"><img src="/icons/database.png" srcset="/icons/database@2x.png 2x" alt="" width="32" height="32"><span>Archivio</span></button>
+      <button class="tool" data-page="registro" type="button"><img src="/icons/todo_list.png" srcset="/icons/todo_list@2x.png 2x" alt="" width="32" height="32"><span>Registro</span></button>
+      <button class="tool" data-page="impostazioni" type="button"><img src="/icons/settings.png" srcset="/icons/settings@2x.png 2x" alt="" width="32" height="32"><span>Impostazioni</span></button>
+    </nav>
+  </header>
+
+  <!-- intestazione compatta (telefono) -->
+  <header class="mobile-head" id="mobile-head">
+    <img src="/icons/download.png" srcset="/icons/download@2x.png 2x" alt="" width="22" height="22">
+    <span class="mobile-title" id="mobile-title">xdccMule</span>
+  </header>
+
+  <div id="banner" class="banner" role="status" hidden>Riconnessione…</div>
+
+  <main class="pages">
+    <!-- Novità -->
+    <section class="page" id="page-novita" data-page="novita" hidden>
+      <div class="bar">
+        <button class="btn" id="news-refresh" type="button"><img src="/icons/refresh.png" srcset="/icons/refresh@2x.png 2x" alt="" width="20" height="20">Aggiorna</button>
+        <span class="muted grow" id="news-status">Caricamento novità…</span>
+        <button class="btn primary desktop-only" id="news-search" type="button" disabled>Cerca</button>
+      </div>
+      <p class="error-line" id="news-error" hidden></p>
+      <div class="news-split">
+        <div class="list news-cats" id="news-cats" role="listbox" aria-label="Categorie"></div>
+        <div class="list news-titles" id="news-titles" role="listbox" aria-label="Titoli"></div>
+      </div>
+      <p class="hint mobile-only">Tocca un titolo per cercarlo.</p>
+    </section>
+
+    <!-- Cerca -->
+    <section class="page" id="page-cerca" data-page="cerca" hidden>
+      <form class="search-row" id="search-form" autocomplete="off">
+        <div class="search-box">
+          <img src="/icons/search.png" srcset="/icons/search@2x.png 2x" alt="" width="20" height="20">
+          <input id="search-input" type="search" placeholder="Cerca un file…" list="search-history" maxlength="200" enterkeyhint="search" aria-label="Cerca un file">
+          <datalist id="search-history"></datalist>
+        </div>
+        <button class="btn primary" id="search-button" type="submit"><img id="search-button-icon" src="/icons/search.png" srcset="/icons/search@2x.png 2x" alt="" width="20" height="20"><span id="search-button-text">Cerca</span></button>
+      </form>
+      <div class="filters">
+        <label class="filter"><span>Rete:</span><select id="filter-network"><option value="">Tutte</option></select></label>
+        <label class="filter"><span>Categoria:</span><select id="filter-category"><option value="">Tutte</option></select></label>
+        <input class="filter-text" id="filter-text" type="search" placeholder="Filtra per nome file" aria-label="Filtra per nome file">
+        <label class="filter mobile-only"><span>Ordina:</span><select id="sort-select">
+          <option value="">Arrivo</option><option value="0:1">Nome</option><option value="1:-1">Dimensione</option><option value="2:-1">Fonti</option>
+        </select></label>
+        <span class="muted count" id="results-count"></span>
+        <button class="btn desktop-only" id="download-selected" type="button" title="Scarica il file selezionato" disabled><img src="/icons/download.png" srcset="/icons/download@2x.png 2x" alt="" width="20" height="20">Scarica</button>
+      </div>
+      <div class="tabs" id="search-tabs" role="tablist" aria-label="Ricerche"></div>
+      <div class="results" id="results">
+        <div class="results-head" id="results-head" role="row">
+          <button class="col col-0" data-col="0" type="button">File</button>
+          <button class="col col-1 num" data-col="1" type="button">Dimensione</button>
+          <button class="col col-2" data-col="2" type="button">Fonti</button>
+          <button class="col col-3" data-col="3" type="button">Bot</button>
+          <button class="col col-4 num" data-col="4" type="button">Pacchetto</button>
+          <button class="col col-5" data-col="5" type="button">Canale</button>
+          <button class="col col-6" data-col="6" type="button">Rete</button>
+          <button class="col col-7" data-col="7" type="button">Categoria</button>
+        </div>
+        <div class="vscroll" id="results-scroll" tabindex="0" aria-label="Risultati">
+          <div class="vinner" id="results-inner"></div>
+        </div>
+        <div class="empty" id="results-empty">Scrivi un titolo e premi Invio</div>
+      </div>
+    </section>
+
+    <!-- Download -->
+    <section class="page" id="page-download" data-page="download" hidden>
+      <div class="queue-panel">
+        <div class="bar">
+          <strong class="grow" id="queue-title">Download</strong>
+          <div class="actions desktop-only" id="queue-actions">
+            <button class="btn" data-act="stop" type="button" disabled><img src="/icons/cancel.png" srcset="/icons/cancel@2x.png 2x" alt="" width="18" height="18">Ferma</button>
+            <button class="btn" data-act="resume" type="button" disabled>Riprendi</button>
+            <button class="btn" data-act="retry" type="button" disabled><img src="/icons/refresh.png" srcset="/icons/refresh@2x.png 2x" alt="" width="18" height="18">Riprova</button>
+            <button class="btn" data-act="remove" type="button" disabled>Rimuovi</button>
+            <button class="btn danger" data-act="delete" type="button" disabled>Rimuovi ed elimina file parziale</button>
+          </div>
+        </div>
+        <div class="queue" id="queue">
+          <div class="queue-head" role="row">
+            <span>File</span><span class="num">Dimensione</span><span>Avanzamento</span><span class="num">Velocità</span><span class="num">Tempo mancante</span><span>Stato</span><span>Fonti</span>
+          </div>
+          <div class="queue-body" id="queue-body"></div>
+          <div class="empty" id="queue-empty">Nessun download: cerca un file e premi Scarica</div>
+        </div>
+      </div>
+      <div class="sheet-backdrop" id="sources-backdrop" hidden></div>
+      <aside class="sources-panel" id="sources-panel" aria-label="Fonti del download">
+        <div class="sheet-head mobile-only">
+          <strong class="grow" id="sources-title">Fonti</strong>
+          <button class="btn" id="sources-close" type="button">Chiudi</button>
+        </div>
+        <div class="empty" id="sources-empty">Seleziona un download per vederne le fonti</div>
+        <div class="sources-details" id="sources-details" hidden>
+          <p class="hint-line" id="sources-hint"></p>
+          <div class="segs" id="segs">
+            <div class="seg seg-head"><span>Pezzo</span><span>Da</span><span>A</span><span>Fonte</span><span>Canale</span><span>Rete</span><span>Stato</span><span>Velocità</span><span>Ricevuto</span></div>
+            <div id="segs-body"></div>
+          </div>
+          <div id="failed-box" hidden>
+            <strong class="small-title">Fonti scartate</strong>
+            <ul class="failed" id="failed-list"></ul>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- Archivio -->
+    <section class="page" id="page-archivio" data-page="archivio" hidden>
+      <div class="bar wrap">
+        <button class="btn" id="arc-add-net" type="button">Aggiungi rete</button>
+        <button class="btn" id="arc-add-ch" type="button">Aggiungi canale</button>
+        <button class="btn" id="arc-edit" type="button" disabled>Modifica</button>
+        <button class="btn" id="arc-remove" type="button" disabled>Rimuovi</button>
+        <button class="btn" id="arc-import" type="button"><img src="/icons/opened_folder.png" srcset="/icons/opened_folder@2x.png 2x" alt="" width="18" height="18">Importa DataBase.db…</button>
+        <input type="file" id="arc-file" accept=".db,application/octet-stream,text/plain" hidden>
+      </div>
+      <div class="arc-head desktop-only"><span>Nome</span><span>Lista web</span><span>Categoria</span><span>Riservato</span><span>Ultima verifica</span></div>
+      <div class="arc-tree" id="arc-tree" role="tree" aria-label="Reti e canali"></div>
+      <div class="bar wrap">
+        <button class="btn" id="arc-verify" type="button"><img src="/icons/refresh.png" srcset="/icons/refresh@2x.png 2x" alt="" width="18" height="18">Verifica liste</button>
+        <button class="btn" id="arc-disable" type="button">Disattiva quelle che non rispondono</button>
+        <span class="muted grow" id="arc-count"></span>
+      </div>
+      <div class="progress" id="arc-progress" hidden><div class="progress-fill" id="arc-progress-fill"></div></div>
+      <p class="status-line" id="arc-status" role="status"></p>
+    </section>
+
+    <!-- Registro -->
+    <section class="page" id="page-registro" data-page="registro" hidden>
+      <div class="log" id="log" tabindex="0" aria-label="Registro" aria-live="off"></div>
+      <div class="bar end">
+        <button class="btn" id="log-copy" type="button">Copia</button>
+        <button class="btn" id="log-clear" type="button">Svuota</button>
+      </div>
+    </section>
+
+    <!-- Impostazioni -->
+    <section class="page" id="page-impostazioni" data-page="impostazioni" hidden>
+      <div class="tabs settings-tabs" id="settings-tabs" role="tablist">
+        <button class="tab" data-tab="download" type="button" role="tab">Download</button>
+        <button class="tab" data-tab="termine" type="button" role="tab">Al termine</button>
+        <button class="tab" data-tab="rete" type="button" role="tab">Rete</button>
+        <button class="tab" data-tab="aspetto" type="button" role="tab">Aspetto</button>
+        <button class="tab" data-tab="accesso" type="button" role="tab">Accesso web</button>
+      </div>
+      <form class="settings" id="settings-form" autocomplete="off" novalidate>
+        <div class="stab" data-tab="download">
+          <label class="field"><span>Cartella di destinazione</span><input name="download_dir" type="text" spellcheck="false"></label>
+          <p class="hint">Percorso sul computer dove gira xdccMule.</p>
+          <label class="check"><input name="ask_each_time" type="checkbox"><span>Chiedi la cartella a ogni download</span></label>
+          <label class="field"><span>Download contemporanei</span><input name="max_parallel" type="number" min="1" max="10" step="1" inputmode="numeric"></label>
+          <label class="field"><span>Limite di velocità (KB/s, 0 = nessun limite)</span><input name="speed_limit_kbps" type="number" min="0" max="100000" step="1" inputmode="numeric"></label>
+          <label class="check"><input name="autostart_queue" type="checkbox"><span>Riprendi la coda all'avvio</span></label>
+          <label class="check"><input name="auto_retry" type="checkbox"><span>Riprova automaticamente dopo un errore</span></label>
+          <label class="check"><input name="multi_source" type="checkbox"><span>Scarica da più fonti</span></label>
+          <label class="field"><span>Fonti per download</span><input name="max_sources" type="number" min="1" max="5" step="1" inputmode="numeric"></label>
+        </div>
+        <div class="stab" data-tab="termine">
+          <label class="check"><input name="notify_done" type="checkbox"><span>Mostra un avviso a download completato</span></label>
+          <label class="check"><input name="sound_done" type="checkbox"><span>Emetti un suono a download completato</span></label>
+          <label class="check"><input name="category_subfolders" type="checkbox"><span>Una sottocartella per categoria</span></label>
+        </div>
+        <div class="stab" data-tab="rete">
+          <label class="field"><span>Nick</span><input name="nick" type="text" spellcheck="false" autocapitalize="off"></label>
+          <label class="field"><span>Timeout ricerca (s)</span><input name="search_timeout" type="number" min="2" max="30" step="1" inputmode="numeric"></label>
+          <label class="field"><span>Attesa del bot (s)</span><input name="offer_timeout" type="number" min="30" max="600" step="1" inputmode="numeric"></label>
+          <label class="field"><span>Indirizzo delle novità</span><input name="news_url" type="url" spellcheck="false" autocapitalize="off"></label>
+        </div>
+        <div class="stab" data-tab="aspetto">
+          <p class="muted">Il tema chiaro o scuro segue quello del dispositivo.</p>
+          <strong class="small-title">Colonne dei risultati</strong>
+          <div id="columns-boxes" class="columns-boxes"></div>
+        </div>
+        <div class="stab" data-tab="accesso">
+          <label class="check"><input id="require-password" type="checkbox"><span>Richiedi password</span></label>
+          <p class="warning" id="nopass-warning" hidden>Senza password chiunque sia collegato alla rete di casa ha il pieno controllo di xdccMule: può avviare e cancellare download, cambiare l'archivio e le impostazioni.</p>
+          <div class="box">
+            <strong class="small-title">Cambia password</strong>
+            <label class="field" id="pw-current-field"><span>Password attuale</span><input id="pw-current" type="password" autocomplete="current-password"></label>
+            <label class="field"><span>Nuova password (almeno 6 caratteri)</span><input id="pw-new" type="password" autocomplete="new-password"></label>
+            <label class="field"><span>Ripeti la nuova password</span><input id="pw-new2" type="password" autocomplete="new-password"></label>
+            <p class="form-error" id="pw-error" role="alert"></p>
+            <button class="btn" id="pw-save" type="button">Cambia password</button>
+          </div>
+          <button class="btn big" id="logout" type="button">Esci</button>
+        </div>
+        <p class="form-error" id="settings-error" role="alert"></p>
+        <div class="bar end settings-buttons" id="settings-buttons">
+          <button class="btn" id="settings-reset" type="button">Annulla</button>
+          <button class="btn primary" id="settings-save" type="submit">Salva</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <footer class="statusbar" id="statusbar" role="status">↓ 0 KB/s · 0 download attivi · 0 reti collegate · liste —</footer>
+
+  <!-- barra a schede (telefono) -->
+  <nav class="tabbar" id="tabbar" aria-label="Sezioni">
+    <button data-page="novita" type="button"><img src="/icons/news.png" srcset="/icons/news@2x.png 2x" alt="" width="26" height="26"><span>Novità</span></button>
+    <button data-page="cerca" type="button"><img src="/icons/search.png" srcset="/icons/search@2x.png 2x" alt="" width="26" height="26"><span>Cerca</span></button>
+    <button data-page="download" type="button"><img src="/icons/download.png" srcset="/icons/download@2x.png 2x" alt="" width="26" height="26"><span>Download</span><b class="badge" id="tab-badge" hidden></b></button>
+    <button data-page="altro" type="button"><img src="/icons/settings.png" srcset="/icons/settings@2x.png 2x" alt="" width="26" height="26"><span>Altro</span></button>
+  </nav>
+  <div class="sheet-backdrop" id="more-backdrop" hidden></div>
+  <div class="more-sheet" id="more-sheet" hidden>
+    <button data-page="archivio" type="button"><img src="/icons/database.png" srcset="/icons/database@2x.png 2x" alt="" width="32" height="32"><span>Archivio</span></button>
+    <button data-page="registro" type="button"><img src="/icons/todo_list.png" srcset="/icons/todo_list@2x.png 2x" alt="" width="32" height="32"><span>Registro</span></button>
+    <button data-page="impostazioni" type="button"><img src="/icons/settings.png" srcset="/icons/settings@2x.png 2x" alt="" width="32" height="32"><span>Impostazioni</span></button>
+  </div>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<dialog class="dialog" id="dialog"></dialog>
 </body>
 </html>

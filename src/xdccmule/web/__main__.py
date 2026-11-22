@@ -31,6 +31,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--allowed-host", action="append", default=[], metavar="NOME",
                    help="nome con cui raggiungi il server oltre a IP, localhost e il nome "
                         "del computer (ripetibile)")
+    p.add_argument("--demo", action="store_true", help=argparse.SUPPRESS)  # dati finti, senza rete
     a = p.parse_args(argv)
     a.data_dir = a.data_dir.expanduser()
     a.download_dir = a.download_dir.expanduser()
@@ -62,7 +63,11 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Un altro xdccMule web sta già usando la cartella dati {args.data_dir}.",
               file=sys.stderr)
         raise SystemExit(1)
-    engine = Engine(args.data_dir, args.download_dir)
+    if args.demo:
+        from xdccmule.web.demo import demo_engine
+        engine = demo_engine(args.data_dir, args.download_dir)
+    else:
+        engine = Engine(args.data_dir, args.download_dir)
     engine.add_listener(lambda name, data: log.info("%s", data["line"]) if name == "log" else None)
     code = asyncio.run(serve(engine, args.host, args.port, allowed_hosts=args.allowed_host))
     raise SystemExit(code)

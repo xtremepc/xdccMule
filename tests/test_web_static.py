@@ -1,0 +1,173 @@
+"""Web page: files served with the right types, CSP-safe markup, no external resources,
+no HTML parsing of data in the scripts, the app's Italian texts; the hidden demo mode."""
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from xdccmule.core.downloads import State
+from xdccmule.web import demo
+from xdccmule.web.__main__ import parse_args
+
+STATIC = Path(__file__).resolve().parent.parent / "src" / "xdccmule" / "web" / "static"
+ICONS = Path(__file__).resolve().parent.parent / "src" / "xdccmule" / "resources" / "icons"
+JS = sorted(STATIC.glob("*.js"))
+ALL = sorted(p for p in STATIC.iterdir() if p.suffix in (".html", ".js", ".css"))
+
+
+def text(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+def all_text() -> str:
+    return "\n".join(text(p) for p in ALL)
+
+
+def test_static_files_exist():
+    names = {p.name for p in ALL}
+    assert {"index.html", "app.css", "app.js"} <= names
+    assert len(JS) >= 2
+
+
+async def test_page_and_assets_are_served_with_their_types(web):
+    client = await web(require=False)
+    r = await client.get("/")
+    assert r.status == 200
+    assert r.content_type == "text/html"
+    page = await r.text()
+    assert '<script type="module" src="/static/app.js"></script>' in page
+    assert "Content-Security-Policy" in r.headers
+    for path in JS:
+        r = await client.get(f"/static/{path.name}")
+        assert r.status == 200, path.name
+        assert r.content_type in ("text/javascript", "application/javascript"), path.name
+    r = await client.get("/static/app.css")
+    assert r.status == 200 and r.content_type == "text/css"
+    r = await client.get("/icons/download.png")
+    assert r.status == 200 and r.content_type == "image/png"
+
+
+async def test_page_is_public_but_api_is_not(web):
+    client = await web(require=True, password="segreta1")
+    assert (await client.get("/")).status == 200
+    assert (await client.get("/static/app.js")).status == 200
+    assert (await client.get("/api/state")).status == 401
+
+
+def test_no_external_resources():
+    for path in ALL:
+        found = re.findall(r"""(?:https?:)?//[a-z0-9.-]+\.[a-z]{2,}""", text(path), re.IGNORECASE)
+        assert not found, f"{path.name}: {found}"
+
+
+def test_scripts_never_parse_html():
+    banned = re.compile(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\s*\(|new Function"
+                        r"|createContextualFragment|DOMParser|srcdoc")
+    for path in JS:
+        assert not banned.search(text(path)), path.name
+
+
+def test_markup_is_csp_compatible():
+    page = text(STATIC / "index.html")
+    for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", page, re.DOTALL | re.IGNORECASE):
+        assert "src=" in m.group(1) and not m.group(2).strip(), "inline script"
+    assert not re.search(r"<style\b", page, re.IGNORECASE)
+    assert not re.search(r"""\sstyle\s*=""", page, re.IGNORECASE)
+    assert not re.search(r"""\son[a-z]+\s*=""", page, re.IGNORECASE)
+    assert "javascript:" not in all_text().lower()
+
+
+def test_links_from_data_are_checked():
+    """site/list_url become links only through the http(s) check, opened without opener."""
+    dom = text(STATIC / "dom.js")
+    assert 'u.protocol === "http:" || u.protocol === "https:"' in dom
+    assert 'rel: "noopener noreferrer"' in dom
+    for path in JS:
+        if path.name != "dom.js":
+            assert "href" not in text(path), path.name
+
+
+def test_modules_and_icons_exist():
+    for path in JS:
+        for name in re.findall(r"""from\s+["']\./([\w.-]+)["']""", text(path)):
+            assert (STATIC / name).exists(), f"{path.name} imports {name}"
+    for name in set(re.findall(r"/icons/([\w]+)(?:@2x)?\.png", all_text())):
+        assert (ICONS / f"{name}.png").exists(), name
+        assert (ICONS / f"{name}@2x.png").exists(), name
+
+
+def test_responsive_and_themes():
+    page = text(STATIC / "index.html")
+    css = text(STATIC / "app.css")
+    assert 'name="viewport"' in page and "viewport-fit=cover" in page
+    assert "prefers-color-scheme: dark" in css
+    assert "max-width: 899.98px" in css
+    assert "env(safe-area-inset-bottom)" in css
+    assert "min-height: 44px" in css
+    assert "#3cb371" in css and "#3d7eff" in css          # the app's pieces colours
+
+
+@pytest.mark.parametrize("phrase", [
+    "Novità", "Cerca", "Download", "Archivio", "Registro", "Impostazioni", "Altro",
+    "Riconnessione…", "Download completato: ", "Aggiunto alla coda: ",
+    "Scrivi un titolo e premi Invio", "Ricerca in corso…", "Nessun risultato con questi filtri",
+    "Ricerca interrotta", "Prova con meno parole o parole diverse.", "Filtra per nome file",
+    "Disponibile da ", "gruppi", "Canale riservato: il bot potrebbe rifiutare la richiesta",
+    "Seleziona un download per vederne le fonti", "Fonti scartate",
+    "Ferma", "Riprendi", "Riprova", "Rimuovi ed elimina file parziale",
+    "Caricamento novità…", "Novità non disponibili: ", "Aggiornate alle",
+    "Aggiungi rete", "Aggiungi canale", "Importa DataBase.db…", "Verifica liste",
+    "Disattiva quelle che non rispondono", "Verificate ", "Seleziona prima una rete.",
+    "Copia", "Svuota",
+    "Al termine", "Rete", "Aspetto", "Accesso web", "Colonne dei risultati",
+    "Richiedi password", "Cambia password", "Esci", "Password attuale",
+    "chiunque sia collegato alla rete di casa", "Codice di configurazione",
+    "registro del servizio", "Crea password", "Entra",
+])
+def test_italian_texts(phrase):
+    assert phrase in all_text()
+
+
+# ---------------------------------------------------------------------- demo mode
+def test_demo_option_is_hidden():
+    out = subprocess.run([sys.executable, "-m", "xdccmule.web", "--help"],
+                         capture_output=True, text=True, check=True).stdout
+    assert "--demo" not in out
+    assert parse_args(["--demo"]).demo is True
+    assert parse_args([]).demo is False
+
+
+async def test_demo_search_news_and_lists_without_network(tmp_path):
+    packs, outcomes = [], []
+    targets = [(n, c) for n in demo.demo_networks() for c in n.channels]
+    await demo.fake_search(targets, "Il Grande Viaggio", 5, packs.extend, outcomes.append)
+    assert packs and len(outcomes) == len(targets)
+    assert any(not o.ok for o in outcomes)               # a list in error, as at home
+    names = [p.filename for p in packs]
+    assert any(names.count(n) >= 2 for n in names)       # the Fonti column has something to show
+    empty = []
+    await demo.fake_search(targets, "niente", 5, empty.extend, lambda o: None)
+    assert empty == []
+    news = await demo.fake_news("http://non-usato")
+    assert news.categories and all(items for _, items in news.categories)
+
+
+async def test_demo_engine_never_starts_a_transfer(tmp_path):
+    engine = demo.demo_engine(tmp_path / "dati", tmp_path / "scaricati")
+    assert engine.settings.web_require_password is False          # fresh folder: no login
+    events = []
+    engine.add_listener(lambda name, data: events.append(name))
+    await engine.start()
+    try:
+        items = {i.id: i for i in engine.manager.items()}
+        assert items["demo-multi"].segments and len(items["demo-multi"].sources) == 3
+        assert items["demo-done"].state == State.DONE
+        assert engine.manager._runs == {}                          # nothing really connects
+        ok, total = await engine.verify_lists(0.1)
+        assert total == 8 and ok == 7
+        assert engine.connected_networks() == 2
+    finally:
+        await engine.stop()
+    assert "lists_verified" in events
