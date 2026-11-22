@@ -32,7 +32,6 @@ def test_toolbar_is_big_and_switches_pages(qtbot):
         assert checked == [name]
     assert not w.toolbar_actions["archivio"].isCheckable()
     assert not w.toolbar_actions["impostazioni"].isCheckable()
-    assert "Novità in arrivo" in w.page("novita").text()
 
 
 def test_show_page_checks_its_button(qtbot):

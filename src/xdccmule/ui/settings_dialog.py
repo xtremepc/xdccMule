@@ -89,10 +89,12 @@ class SettingsDialog(QDialog):
         self.offer_timeout.setRange(30, 600)
         self.offer_timeout.setSuffix(" s")
         self.offer_timeout.setValue(min(max(int(s.offer_timeout), 30), 600))
+        self.news_url = QLineEdit(s.news_url)
         network = QFormLayout()
         network.addRow("Nick", self.nick)
         network.addRow("Timeout ricerca", self.timeout)
         network.addRow("Attesa del bot", self.offer_timeout)
+        network.addRow("Indirizzo delle novità", self.news_url)
 
         # --- Aspetto
         self.theme = QComboBox()
@@ -155,6 +157,11 @@ class SettingsDialog(QDialog):
             self.tabs.setCurrentIndex(2)
             self.error.setText("Il nick non può essere vuoto né contenere spazi.")
             return
+        news_url = self.news_url.text().strip()
+        if not news_url.lower().startswith(("http://", "https://")) or " " in news_url:
+            self.tabs.setCurrentIndex(2)
+            self.error.setText("L'indirizzo delle novità deve iniziare con http:// o https://.")
+            return
         if not folder:
             self.tabs.setCurrentIndex(0)
             self.error.setText("Scegli una cartella di destinazione.")
@@ -179,6 +186,7 @@ class SettingsDialog(QDialog):
         s.notify_done = self.notify_done.isChecked()
         s.sound_done = self.sound_done.isChecked()
         s.offer_timeout = self.offer_timeout.value()
+        s.news_url = news_url
         s.theme = self.theme.currentData()
         s.hidden_columns = [n for n, b in self.column_boxes.items()
                             if n != "File" and not b.isChecked()]

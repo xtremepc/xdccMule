@@ -9,6 +9,7 @@ from PySide6.QtCore import QObject, Signal
 
 from xdccmule.core.archive import ArchiveStore
 from xdccmule.core.downloads import DownloadManager
+from xdccmule.core.news import NewsError, fetch_news
 from xdccmule.core.netpool import NetworkPool
 from xdccmule.core.search import search_all
 from xdccmule.core.settings import Settings, load_settings, save_settings
@@ -35,9 +36,11 @@ class EngineBridge(QObject):
     item_changed = Signal(object)
     item_done = Signal(object)
     log = Signal(str)
+    news_ready = Signal(object)        # a core.news.News
+    news_failed = Signal(str)          # Italian-ready reason
 
     def __init__(self, data_dir: Path, default_download_dir: Path, parent=None, *,
-                 search_fn=search_all) -> None:
+                 search_fn=search_all, news_fn=fetch_news) -> None:
         super().__init__(parent)
         # Lines logged before anyone listens (e.g. during start()) are kept here
         # until drain_log_backlog(); every line is also emitted as usual.
@@ -55,6 +58,8 @@ class EngineBridge(QObject):
         self._search_tasks: set[asyncio.Future] = set()     # running or still unwinding
         self._search_seq = 0
         self._search_fn = search_fn
+        self._news_fn = news_fn
+        self._news_task: asyncio.Future | None = None
         self._connected = 0
 
     def _on_net_event(self, network: str, kind: str, data: dict) -> None:
@@ -89,6 +94,11 @@ class EngineBridge(QObject):
 
     async def stop(self) -> None:
         self.cancel_search()
+        news, self._news_task = self._news_task, None
+        if news is not None and not news.done():
+            news.cancel()
+        if news is not None:
+            await asyncio.gather(news, return_exceptions=True)
         # every search is cancelled by now, but may still be unwinding (closing its HTTP
         # client): wait for all of them without cancelling them again mid-cleanup
         tasks = list(self._search_tasks)
@@ -136,3 +146,25 @@ class EngineBridge(QObject):
             if self._search_task is task:
                 self._search_task = None
                 self.search_finished.emit(sid)
+
+    def refresh_news(self) -> None:
+        """Fetch the Novità list; ignored while a fetch is already running."""
+        if self._news_task is not None and not self._news_task.done():
+            return
+        self._news_task = asyncio.ensure_future(self._news())
+
+    async def _news(self) -> None:
+        task = asyncio.current_task()
+        try:
+            news = await self._news_fn(self.settings.news_url)
+        except asyncio.CancelledError:
+            raise
+        except NewsError as exc:
+            self.news_failed.emit(exc.reason)
+        except Exception as exc:
+            self.news_failed.emit(str(exc) or "errore")
+        else:
+            self.news_ready.emit(news)
+        finally:
+            if self._news_task is task:
+                self._news_task = None

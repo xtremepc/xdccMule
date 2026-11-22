@@ -74,6 +74,8 @@ class QFakeBridge(QObject):
     item_done = Signal(object)
     networks_changed = Signal()
     log = Signal(str)
+    news_ready = Signal(object)
+    news_failed = Signal(str)
 
     def __init__(self, items=(), download_dir="/tmp/dl"):
         super().__init__()
@@ -83,6 +85,7 @@ class QFakeBridge(QObject):
         self.backlog: list[str] = []
     def start_search(self, q): return 1
     def cancel_search(self): pass
+    def refresh_news(self): pass
     def connected_networks(self): return 0
     def list_count(self): return 0
     def save_settings(self): pass

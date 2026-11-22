@@ -41,6 +41,7 @@ async def run(bridge: EngineBridge, on_shown=None) -> None:
 
     await bridge.start()
     window = MainWindow(bridge, shutdown)
+    bridge.refresh_news()
     try:
         window.show()
         if on_shown:

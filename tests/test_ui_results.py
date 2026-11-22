@@ -65,9 +65,12 @@ class FakeBridge(QObject):
     item_done = Signal(object)
     networks_changed = Signal()
     log = Signal(str)
+    news_ready = Signal(object)
+    news_failed = Signal(str)
 
     def __init__(self):
         super().__init__()
+        self.news_calls = 0
         self.manager = FakeManager()
         self.settings = Settings(download_dir="/tmp", history=["old"])
         self.queries = []; self.cancelled = 0
@@ -79,6 +82,7 @@ class FakeBridge(QObject):
         self.queries.append(q)
         return len(self.queries)
     def cancel_search(self): self.cancelled += 1
+    def refresh_news(self): self.news_calls += 1
     def save_settings(self): pass
     def connected_networks(self): return self.nets
     def list_count(self): return self.lists

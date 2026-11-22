@@ -14,6 +14,7 @@ from xdccmule.core.downloads import State
 from xdccmule.ui.download_page import ACTIVE, DownloadPage
 from xdccmule.ui.icons import icon
 from xdccmule.ui.log_page import LogPage
+from xdccmule.ui.news_page import NewsPage
 from xdccmule.ui.queue_model import format_speed
 from xdccmule.ui.search_page import SearchPage
 from xdccmule.ui.theme import apply_theme
@@ -67,8 +68,8 @@ class MainWindow(QMainWindow):
 
         self.search_page = SearchPage(bridge)
         self.download_page = DownloadPage(bridge)
-        self.news_page = QLabel("Novità in arrivo")     # placeholder until the Novità page
-        self.news_page.setAlignment(Qt.AlignCenter)
+        self.news_page = NewsPage(bridge)
+        self.news_page.search_requested.connect(self._search_from_news)
         self.log_page = LogPage()          # created at startup: buffers every line
         bridge.log.connect(self.log_page.append)
         for line in bridge.drain_log_backlog():    # logged during bridge.start()
@@ -108,6 +109,10 @@ class MainWindow(QMainWindow):
         self._update_status_bar()
         apply_theme(QApplication.instance(), bridge.settings.theme)
         self.apply_columns(bridge.settings.hidden_columns)
+
+    def _search_from_news(self, query: str) -> None:
+        self.show_page("cerca")
+        self.search_page.start_search(query)
 
     def changeEvent(self, event) -> None:
         if event.type() == QEvent.ApplicationPaletteChange:
