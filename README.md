@@ -21,6 +21,61 @@ Aspetto più vicino a eMule:
   ricerca. Le novità arrivano da xdccmule.org (`http://xdccmule.org/news.php`); l'indirizzo si
   cambia in Impostazioni → scheda Rete → "Indirizzo delle novità" (vuoto = quello predefinito).
 
+## Versione web
+
+Oltre all'app per Mac, xdccMule si può usare da browser: un servizio (senza Qt) gira su un
+computer di casa e lo comandi dal telefono o dal PC. Stesso motore, stessa coda, stesso archivio.
+
+**Installazione dai sorgenti** (in un ambiente virtuale):
+
+```
+python3 -m venv .venv
+.venv/bin/pip install -e '.[web]'
+```
+
+**Avvio:**
+
+```
+.venv/bin/xdccmule-web
+```
+
+Opzioni (tutte facoltative):
+
+- `--host`: indirizzo di ascolto (predefinito `0.0.0.0`, cioè raggiungibile dalla rete di casa).
+- `--port`: porta (predefinita `9999`).
+- `--data-dir`: cartella di impostazioni, coda e archivio (predefinita `~/.local/share/xdccmule`).
+- `--download-dir`: cartella dei download (predefinita `~/Downloads/xdccMule`).
+- `--allowed-host NOME`: un nome con cui raggiungi il server (per esempio `nas.casa`) oltre a IP,
+  `localhost` e al nome del computer; si può ripetere. Gli altri nomi sono rifiutati.
+
+**Primo avvio.** Il servizio stampa nel registro un *codice di configurazione* di sei cifre
+(`Codice di configurazione: 123456`). Apri la pagina, inserisci il codice e crea la password
+(almeno 6 caratteri). Il codice serve una volta sola, finché la password non esiste.
+
+**Dal telefono o dal PC di casa.** Apri `http://<indirizzo-del-computer>:9999`: l'indirizzo è
+scritto nel registro all'avvio ("dagli altri dispositivi di casa: ..."). Dopo l'accesso il
+browser resta collegato per 30 giorni; cambiare la password scollega tutti gli altri browser.
+
+**Password sì/no.** In Impostazioni si può disattivare la richiesta di password (solo se la rete
+di casa è fidata: chiunque la raggiunga potrà usare e cambiare tutto) e riattivarla. Per
+cambiare l'impostazione serve la password attuale; la pagina avverte dei rischi.
+
+**Le cartelle.** Impostazioni, coda e archivio stanno nella cartella dati (`--data-dir`); i file
+scaricati nella cartella dei download (`--download-dir`, modificabile anche dalle Impostazioni).
+Il lock `web.lock` impedisce di avviare due servizi sulla stessa cartella dati.
+
+**Sicurezza.** Pensato solo per la rete di casa: la connessione è in chiaro (HTTP, niente HTTPS),
+quindi la password viaggia non cifrata nella rete locale. **Non esporre la porta a Internet**
+(niente inoltro di porte sul router, niente tunnel pubblici). Il servizio rifiuta nomi di host
+sconosciuti e richieste da altri siti, limita i tentativi di accesso sbagliati e non mostra mai
+la password.
+
+**Per provarlo senza rete:** `xdccmule-web --demo` usa dati finti in cartelle temporanee e ascolta
+solo su `127.0.0.1`.
+
+Prossimamente: lo script di installazione per Raspberry/Debian (servizio che parte da solo) e le
+destinazioni di rete (NAS) per i download.
+
 ## Le pagine
 
 - **Novità**: categorie a sinistra (con il numero di titoli), titoli a destra, pulsante per
@@ -136,7 +191,7 @@ bash packaging/build_mac.sh
 Serve il `.venv` con il gruppo `desktop` (PySide6, qasync) e PyInstaller (gruppo `dev`):
 se mancano, lo script li installa con `.venv/bin/pip install -e '.[dev,desktop]'`.
 
-Produce `dist/xdccMule.app` e `dist/xdccMule-1.3.2-arm64.dmg` (con dentro l'app, il collegamento
+Produce `dist/xdccMule.app` e `dist/xdccMule-1.4.0-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
 `.venv/bin/python packaging/make_icons.py`.
 
@@ -158,9 +213,13 @@ del tuo Paese.
 
 ## Prove eseguite
 
-Data: 22/11/2026, macOS Apple Silicon, versione 1.3.2 (icone colorate; il resto come la 1.3.0).
+Data: 22/11/2026, macOS Apple Silicon, versione 1.4.0 (app Mac come la 1.3.x, più la versione web).
 
-- Suite di test automatici: 474 test, tutti verdi (`pytest -q -W error`), eseguita tre volte di
+- Versione web: provata con i test automatici (server vero su porta locale, client HTTP e
+  WebSocket, accesso con password, limiti sui tentativi, arresto ordinato) e con `--demo`. Non è
+  stata provata su un Raspberry né da un telefono vero: va verificato a mano.
+
+- Suite di test automatici: 621 test, tutti verdi (`pytest -q -W error`), eseguita due volte di
   fila con esito sempre verde.
 - Novità: l'elenco è stato letto da una risposta reale di xdccmule.org del 22/11/2026 (salvata in
   `tests/data/news_full.txt`) e il lettore è provato su quel testo; le quattro pagine sono state
@@ -169,7 +228,7 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.3.2 (icone colorate; il resto 
   XDCC finti in locale: divisione in pezzi, controllo delle sovrapposizioni, fonti con contenuti
   diversi, ripresa dopo il riavvio, unione). **Non è stato provato con bot reali**: va verificato
   a mano (vedi sotto).
-- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.3.2-arm64.dmg`.
+- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.4.0-arm64.dmg`.
 - Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
   traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
   stata avviata, per non toccare la coda reale dell'utente; l'avvio e la chiusura dei sorgenti sono

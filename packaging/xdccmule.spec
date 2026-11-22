@@ -24,7 +24,7 @@ EXCLUDES = [
     "PySide6.QtSpatialAudio", "PySide6.QtTextToSpeech", "PySide6.QtHttpServer",
     "PySide6.QtStateMachine", "PySide6.QtUiTools", "PySide6.QtXml", "PySide6.QtConcurrent",
     "PySide6.QtDBus", "PySide6.QtNetworkAuth", "PySide6.QtPrintSupport",
-    "tkinter", "pytest",
+    "tkinter", "pytest", "aiohttp",
 ]
 
 a = Analysis(
@@ -53,8 +53,8 @@ else:
         info_plist={
             "CFBundleName": "xdccMule",
             "CFBundleDisplayName": "xdccMule",
-            "CFBundleShortVersionString": "1.3.2",
-            "CFBundleVersion": "1.3.2",
+            "CFBundleShortVersionString": "1.4.0",
+            "CFBundleVersion": "1.4.0",
             "NSHighResolutionCapable": True,
         },
     )
