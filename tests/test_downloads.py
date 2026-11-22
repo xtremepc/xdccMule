@@ -1043,3 +1043,38 @@ async def test_bot_text_does_not_trigger_session_limit(env):
     await env.wait_for(lambda: item.state == State.WAITING and item.error)
     assert "300 s" not in item.error and SESSION_REASON not in item.error
     m.stop(item.id)
+
+
+async def test_session_limit_refusal_at_registration_is_recognised(env):
+    FakeXdccBot(env.server, "Bot", payload=b"abc")
+    env.server.refuse_with = "Closing Link: 1.2.3.4 (Session limit exceeded)"
+    m = await env.manager(retry_delays=(0.05, 0.05, 0.05))
+    item = m.add(pack_for("Bot", b"abc"))
+    await env.wait_for(lambda: item.state == State.WAITING and item.error)
+    assert item.error == f"nuovo tentativo tra 300 s (1/3): {SESSION_REASON}"
+    assert m._retry_timers[item.id].when() - asyncio.get_running_loop().time() > 290
+    m.stop(item.id)
+
+
+async def test_cooldown_holds_every_item_of_the_network(env):
+    FakeXdccBot(env.server, "Bot", payload=b"abc", queue_position=3)
+    FakeXdccBot(env.server, "Bot2", payload=b"abc", filename="due.bin", queue_position=3)
+    m = await env.manager(retry_delays=(0.05, 0.05, 0.05))
+    a = m.add(pack_for("Bot", b"abc"))
+    await env.wait_state(a, State.BOT_QUEUE)
+    m._on_net_event("Finta", "disconnected", {"reason": "Session limit exceeded"})
+    await env.wait_for(lambda: a.state == State.WAITING and a.error)
+    connects = len([r for r in env.server.received if r.startswith("NICK")])
+    b = m.add(pack_for("Bot2", b"abc", filename="due.bin"))                     # added during the cooldown
+    await asyncio.sleep(0.3)
+    assert b.state == State.WAITING and SESSION_REASON in b.error and " s: " in b.error
+    assert a.state == State.WAITING and SESSION_REASON in a.error
+    assert len([r for r in env.server.received if r.startswith("NICK")]) == connects   # no reconnect
+    m._retry_due(a.id)                                       # its own timer fires early: still held
+    assert a.state == State.WAITING
+    m._cooldown_over("finta")                                # deadline reached
+    m._retry_due(a.id)
+    await env.wait_state(a, State.BOT_QUEUE)
+    await env.wait_state(b, State.BOT_QUEUE)
+    m.stop(a.id)
+    m.stop(b.id)

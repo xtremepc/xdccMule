@@ -55,14 +55,14 @@ SESSION_LIMIT_WAIT = 300.0   # seconds between retries when the server limits ou
 _SESSION_LIMIT_MARKS = ("session limit", "too many connections", "too many sessions",
                         "too many clones", "clone limit")
 _SESSION_LIMIT_WINDOW = 10.0   # a server text counts for the disconnect that follows it
+ERR_QUEUE_TOO_LONG = "in coda dal bot da troppo tempo"
+ERR_NO_RESUME = "il bot non accetta la ripresa"
+ERR_BAD_RESUME = "ripresa non valida dal bot"
 
 
 def is_session_limit(text: str) -> bool:
     low = text.lower()
     return any(mark in low for mark in _SESSION_LIMIT_MARKS)
-ERR_QUEUE_TOO_LONG = "in coda dal bot da troppo tempo"
-ERR_NO_RESUME = "il bot non accetta la ripresa"
-ERR_BAD_RESUME = "ripresa non valida dal bot"
 
 
 class State(StrEnum):
@@ -213,6 +213,8 @@ class DownloadManager:
         self._search_fn = search_fn or search_all
         self._min_split = min_split
         self._session_limit_seen: dict[str, float] = {}   # network -> when the server said so
+        self._cooldown: dict[str, float] = {}             # network -> monotonic deadline
+        self._cooldown_timers: dict[str, asyncio.TimerHandle] = {}
         self._join_failed: set[str] = set()       # networks whose last join timed out
         self._background: set[asyncio.Task] = set()
         self._started = False
@@ -366,6 +368,8 @@ class DownloadManager:
                 break
             if item.state != State.WAITING or item.id in self._retry_timers:
                 continue
+            if self._cooling(item):
+                continue
             name = norm_name(item.pack.filename)
             if self._bot_key(item) in busy or name in names or self._part_wait.get(item.id) in parts:
                 continue
@@ -431,6 +435,9 @@ class DownloadManager:
         for handle in self._retry_timers.values():
             handle.cancel()
         self._retry_timers.clear()
+        for handle in self._cooldown_timers.values():
+            handle.cancel()
+        self._cooldown_timers.clear()
         runs = list(self._runs.values())
         for run in runs:
             if run.task is not None:
@@ -653,12 +660,13 @@ class DownloadManager:
             seen = self._session_limit_seen.pop(network.lower(), None)
             limited = is_session_limit(data.get("reason", "") or "") or (
                 seen is not None and time.monotonic() - seen <= _SESSION_LIMIT_WINDOW)
+            if limited:
+                self._start_cooldown(network)
             # A DCC transfer has its own socket: only runs still talking to the
             # server (joining, requesting, in the bot queue) are lost.
             for run in list(self._runs.values()) + list(self._extra.values()):
                 if run.network == network.lower() and self._talking(run):
                     run.fail_reason, run.fail_temporary = ERR_LOST, True
-                    run.fail_wait = None
                     if limited:
                         run.fail_reason, run.fail_wait = ERR_SESSION_LIMIT, SESSION_LIMIT_WAIT
                     task = run.req if run.req is not None and not run.req.done() else run.task
@@ -714,7 +722,11 @@ class DownloadManager:
             self._part_wait[item.id] = str(e.part)
             self._set(item, State.WAITING, speed=0, queue_position=None)
         except (_Fail, IrcError, DccError) as e:
-            self._fail(item, e.reason, temporary=e.temporary)
+            if isinstance(e, IrcError) and self._refused_by_limit(item.pack.network, e.reason):
+                self._start_cooldown(item.pack.network)
+                self._fail(item, ERR_SESSION_LIMIT, temporary=True, wait=SESSION_LIMIT_WAIT)
+            else:
+                self._fail(item, e.reason, temporary=e.temporary)
         except OSError as e:
             self._fail(item, f"errore di scrittura: {e.strerror or e}")
         except Exception as e:
@@ -729,6 +741,40 @@ class DownloadManager:
             if self._runs.get(item.id) is run:
                 del self._runs[item.id]
             self.schedule()
+
+    def _refused_by_limit(self, network: str, reason: str) -> bool:
+        """The server refused our connection because of its session limit."""
+        seen = self._session_limit_seen.pop(network.lower(), None)
+        return is_session_limit(reason) or (
+            seen is not None and time.monotonic() - seen <= _SESSION_LIMIT_WINDOW)
+
+    def _start_cooldown(self, network: str) -> None:
+        """No new connection to this network for SESSION_LIMIT_WAIT: one shared deadline."""
+        key = network.lower()
+        now = time.monotonic()
+        if self._cooldown.get(key, 0.0) > now:
+            return
+        self._cooldown[key] = now + SESSION_LIMIT_WAIT
+        old = self._cooldown_timers.pop(key, None)
+        if old is not None:
+            old.cancel()
+        self._cooldown_timers[key] = asyncio.get_running_loop().call_later(
+            SESSION_LIMIT_WAIT, self._cooldown_over, key)
+
+    def _cooldown_over(self, key: str) -> None:
+        self._cooldown.pop(key, None)
+        self._cooldown_timers.pop(key, None)
+        self.schedule()
+
+    def _cooling(self, item: DownloadItem) -> bool:
+        key = item.pack.network.lower()
+        left = self._cooldown.get(key, 0.0) - time.monotonic()
+        if left <= 0:
+            return False
+        if ERR_SESSION_LIMIT not in item.error:
+            self._set(item, State.WAITING, error=f"nuovo tentativo tra {math.ceil(left)} s: "
+                      f"{ERR_SESSION_LIMIT}", speed=0, queue_position=None)
+        return True
 
     def _fail(self, item: DownloadItem, reason: str, *, temporary: bool = False,
               wait: float | None = None) -> None:

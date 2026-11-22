@@ -57,6 +57,7 @@ class FakeIrcServer:
         self.channel_errors: dict[str, tuple[str, str]] = {}
         self.channel_nicks: dict[str, list[str]] = {}
         self.received: list[str] = []
+        self.refuse_with = ""           # when set: answer registration with ERROR :<text> and close
         self.silent = False             # when True: record lines but never answer
         self.nickserv_reply = True
         self.bots: dict[str, FakeXdccBot] = {}
@@ -181,6 +182,10 @@ class FakeIrcServer:
     async def _maybe_welcome(self, cl: _Client) -> None:
         if cl.nick and cl.user and not cl.registered:
             cl.registered = True
+            if self.refuse_with:
+                await self._write(cl, f"ERROR :{self.refuse_with}")
+                cl.writer.close()
+                return
             await self._write(cl, f":{SERVER_NAME} 001 {cl.nick} :Welcome to the Fake IRC Network {cl.nick}")
             await self._write(cl, f":{SERVER_NAME} 376 {cl.nick} :End of /MOTD command.")
 
