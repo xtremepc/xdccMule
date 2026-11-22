@@ -1,14 +1,13 @@
-"""Download queue table model, number formatting and the progress-bar delegate."""
+"""Download queue table model and number formatting."""
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QRect, Qt
-from PySide6.QtGui import QPalette
-from PySide6.QtWidgets import (
-    QApplication, QStyle, QStyledItemDelegate, QStyleOptionProgressBar,
-)
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 
 from xdccmule.core.downloads import DownloadItem, State
+from xdccmule.ui.filetypes import file_kind
 from xdccmule.ui.formatting import format_size
+from xdccmule.ui.icons import icon_for_kind
+from xdccmule.ui.pieces_delegate import SPANS_ROLE, piece_spans
 
 COLUMNS = ["File", "Dimensione", "Avanzamento", "Velocità", "Tempo mancante", "Stato", "Fonti"]
 UNKNOWN = "—"
@@ -145,6 +144,10 @@ class QueueModel(QAbstractTableModel):
             if col == 6:
                 return sources_text(it)
             return state_text(it)
+        if role == Qt.DecorationRole and col == 0:
+            return icon_for_kind(file_kind(it.pack.filename))
+        if role == SPANS_ROLE and col == 2:
+            return piece_spans(it)
         if role == Qt.ToolTipRole and it.segments:
             return "\n".join(segment_line(it, s) for s in it.segments)
         if role == Qt.UserRole and col == 2:
@@ -171,31 +174,3 @@ class QueueModel(QAbstractTableModel):
         self.beginRemoveRows(QModelIndex(), row, row)
         del self._items[row]
         self.endRemoveRows()
-
-
-class ProgressDelegate(QStyledItemDelegate):
-    def paint(self, painter, option, index) -> None:
-        style = QApplication.style()
-        opt = QStyleOptionProgressBar()
-        opt.rect = option.rect.adjusted(2, 2, -2, -2)
-        opt.minimum, opt.maximum = 0, 100
-        opt.progress = int(index.data(Qt.UserRole) or 0)
-        opt.textVisible = False                 # the text is drawn below, legible on both parts
-        opt.state = option.state | QStyle.State_Enabled
-        opt.palette = option.palette
-        style.drawControl(QStyle.CE_ProgressBar, opt, painter)
-        text = index.data(Qt.DisplayRole)
-        if not text:
-            return
-        contents = style.subElementRect(QStyle.SE_ProgressBarContents, opt)
-        filled = QRect(contents.left(), opt.rect.top(),
-                       round(contents.width() * opt.progress / 100), opt.rect.height())
-        empty = QRect(filled.right() + 1, opt.rect.top(),
-                      opt.rect.right() - filled.right(), opt.rect.height())
-        pal = option.palette
-        for clip, role in ((filled, QPalette.HighlightedText), (empty, QPalette.Text)):
-            painter.save()
-            painter.setClipRect(clip)
-            painter.setPen(pal.color(role))
-            painter.drawText(opt.rect, Qt.AlignCenter, text)
-            painter.restore()

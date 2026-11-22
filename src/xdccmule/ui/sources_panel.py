@@ -1,10 +1,11 @@
-"""Non-modal dialog with the pieces and sources of one download."""
+"""Panel under the queue with the pieces and sources of the selected download."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QListWidget, QPushButton,
-    QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QAbstractItemView, QHeaderView, QLabel, QListWidget, QStackedLayout, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from xdccmule.ui.formatting import format_size
@@ -13,15 +14,17 @@ from xdccmule.ui.queue_model import (
 )
 
 HEADERS = ["Pezzo", "Da", "A", "Fonte", "Canale", "Rete", "Stato", "Velocità", "Ricevuto"]
+EMPTY_TEXT = "Seleziona un download per vederne le fonti"
 
 
-class SourcesDialog(QDialog):
-    def __init__(self, item, parent=None) -> None:
+class SourcesPanel(QWidget):
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.item = item
-        self.setWindowTitle(f"Fonti — {item.pack.filename}")
-        self.setModal(False)
-        self.resize(820, 420)
+        self.setObjectName("sourcesPanel")
+        self.item = None
+        self.empty_label = QLabel(EMPTY_TEXT)
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setForegroundRole(QPalette.PlaceholderText)
         self.table = QTableWidget(0, len(HEADERS))
         self.table.setHorizontalHeaderLabels(HEADERS)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -34,20 +37,37 @@ class SourcesDialog(QDialog):
         self.failed_label = QLabel("Fonti scartate")
         self.failed = QListWidget()
         self.failed.setMaximumHeight(90)
-        self.close_btn = QPushButton("Chiudi")
-        self.close_btn.clicked.connect(self.close)
-        row = QHBoxLayout()
-        row.addStretch(1)
-        row.addWidget(self.close_btn)
-        lay = QVBoxLayout(self)
-        lay.addWidget(self.table, 1)
-        lay.addWidget(self.failed_label)
-        lay.addWidget(self.failed)
-        lay.addLayout(row)
+        self.details = QWidget()
+        dlay = QVBoxLayout(self.details)
+        dlay.setContentsMargins(0, 0, 0, 0)
+        dlay.addWidget(self.table, 1)
+        dlay.addWidget(self.failed_label)
+        dlay.addWidget(self.failed)
+        lay = QStackedLayout(self)
+        lay.addWidget(self.empty_label)
+        lay.addWidget(self.details)
+        self._stack = lay
+        self.setFocusProxy(self.table)
+        self.show_item(None)
+
+    def show_item(self, item) -> None:
+        """Show ``item`` (None: the empty state)."""
+        self.item = item
         self.refresh()
+
+    def update_item(self, item) -> None:
+        """Fresh state of an item: shown only if it is the one on display."""
+        if self.item is not None and item.id == self.item.id:
+            self.item = item
+            self.refresh()
 
     def refresh(self) -> None:
         it = self.item
+        self._stack.setCurrentWidget(self.empty_label if it is None else self.details)
+        if it is None:
+            self.table.setRowCount(0)
+            self.failed.clear()
+            return
         segs = sorted(it.segments, key=lambda s: s.start)
         self.table.setRowCount(len(segs))
         for r, s in enumerate(segs):

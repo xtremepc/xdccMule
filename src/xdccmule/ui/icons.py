@@ -6,6 +6,7 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPalette, QPen,
 from PySide6.QtWidgets import QApplication
 
 NAMES = ("search", "stop", "download", "settings", "archive", "log", "folder")
+KINDS = ("video", "audio", "archive", "document", "program", "other")
 _SIZE = 64
 
 
@@ -46,12 +47,58 @@ def _draw(name: str, p: QPainter, color: QColor) -> None:
         p.drawPath(path)
 
 
+def _draw_kind(kind: str, p: QPainter, color: QColor) -> None:
+    pen = QPen(color, 5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    if kind == "video":                       # film strip: frame with sprocket holes
+        p.drawRoundedRect(QRectF(10, 12, 44, 40), 5, 5)
+        p.drawLine(QPointF(22, 12), QPointF(22, 52))
+        p.drawLine(QPointF(42, 12), QPointF(42, 52))
+        for y in (22, 32, 42):
+            p.drawPoint(QPointF(16, y)); p.drawPoint(QPointF(48, y))
+    elif kind == "audio":                     # beamed note
+        p.drawLine(QPointF(24, 44), QPointF(24, 14))
+        p.drawLine(QPointF(24, 14), QPointF(46, 10))
+        p.drawLine(QPointF(46, 10), QPointF(46, 40))
+        p.setBrush(color)
+        p.drawEllipse(QRectF(14, 40, 12, 10))
+        p.drawEllipse(QRectF(36, 36, 12, 10))
+    elif kind == "archive":                   # box with a zip line
+        p.drawRect(QRectF(12, 8, 40, 48))
+        p.drawLine(QPointF(32, 8), QPointF(32, 30))
+        for y in (14, 22):
+            p.drawLine(QPointF(28, y), QPointF(36, y))
+        p.drawRoundedRect(QRectF(26, 30, 12, 12), 3, 3)
+    elif kind == "document":                  # page with text lines
+        path = QPainterPath()
+        path.moveTo(14, 8); path.lineTo(38, 8); path.lineTo(50, 20)
+        path.lineTo(50, 56); path.lineTo(14, 56); path.closeSubpath()
+        p.drawPath(path)
+        for y in (30, 40, 48):
+            p.drawLine(QPointF(22, y), QPointF(42, y))
+    elif kind == "program":                   # gear
+        p.drawEllipse(QRectF(22, 22, 20, 20))
+        for k in range(8):
+            p.save()
+            p.translate(32, 32)
+            p.rotate(k * 45)
+            p.drawLine(QPointF(0, -14), QPointF(0, -24))
+            p.restore()
+    else:                                     # generic file: folded-corner sheet
+        path = QPainterPath()
+        path.moveTo(14, 8); path.lineTo(38, 8); path.lineTo(50, 20)
+        path.lineTo(50, 56); path.lineTo(14, 56); path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(38, 8), QPointF(38, 20)); p.drawLine(QPointF(38, 20), QPointF(50, 20))
+
+
 def _pixmap(name: str, color: QColor) -> QPixmap:
     pm = QPixmap(_SIZE, _SIZE)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
-    _draw(name, p, color)
+    (_draw_kind if name in KINDS else _draw)(name, p, color)
     p.end()
     return pm
 
@@ -64,4 +111,23 @@ def icon(name: str) -> QIcon:
     out = QIcon()
     out.addPixmap(_pixmap(name, pal.color(QPalette.Active, QPalette.ButtonText)), QIcon.Normal)
     out.addPixmap(_pixmap(name, pal.color(QPalette.Disabled, QPalette.ButtonText)), QIcon.Disabled)
+    return out
+
+
+_kind_cache: dict[tuple[str, str], QIcon] = {}
+
+
+def icon_for_kind(kind: str) -> QIcon:
+    """File-type icon (kind from ``filetypes.file_kind``), tinted for the current palette.
+    Cached per colour: the model asks for it on every repaint."""
+    if kind not in KINDS:
+        kind = "other"
+    color = QApplication.palette().color(QPalette.Active, QPalette.Text)
+    key = (kind, color.name())
+    out = _kind_cache.get(key)
+    if out is None:
+        if len(_kind_cache) > 32:
+            _kind_cache.clear()
+        out = QIcon(_pixmap(kind, color))
+        _kind_cache[key] = out
     return out

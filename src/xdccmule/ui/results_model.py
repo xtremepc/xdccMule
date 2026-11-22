@@ -6,7 +6,9 @@ from PySide6.QtCore import (
 )
 
 from xdccmule.core.search import Pack
+from xdccmule.ui.filetypes import file_kind
 from xdccmule.ui.formatting import format_size
+from xdccmule.ui.icons import icon_for_kind
 
 COLUMNS = ["File", "Dimensione", "Bot", "Pacchetto", "Canale", "Rete", "Categoria"]
 RESTRICTED_TIP = "Canale riservato: il bot potrebbe rifiutare la richiesta"
@@ -39,6 +41,8 @@ class ResultsModel(QAbstractTableModel):
             size = format_size(p.size_bytes) if p.size_bytes else p.size_text
             return (p.filename, size, p.bot, str(p.number),
                     (LOCK if p.restricted else "") + p.channel, p.network, p.category)[col]
+        if role == Qt.DecorationRole and col == 0:
+            return icon_for_kind(file_kind(p.filename))
         if role == Qt.UserRole:      # sort key: numeric for size/number, text otherwise
             if col == 1:
                 return p.size_bytes

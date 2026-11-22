@@ -16,8 +16,9 @@ from xdccmule.core.downloads import State
 from xdccmule.core.settings import add_history
 from xdccmule.ui.icons import icon
 from xdccmule.ui.log_window import LogWindow
-from xdccmule.ui.sources_dialog import SourcesDialog
-from xdccmule.ui.queue_model import ProgressDelegate, QueueModel
+from xdccmule.ui.pieces_delegate import PiecesDelegate
+from xdccmule.ui.sources_panel import SourcesPanel
+from xdccmule.ui.queue_model import QueueModel
 from xdccmule.ui.results_model import COLUMNS as RESULT_COLUMNS, ResultsFilter, ResultsModel
 from xdccmule.ui.theme import apply_theme
 
@@ -141,7 +142,7 @@ class MainWindow(QMainWindow):
         self.queue_model = QueueModel(self)
         self.queue_view = QTableView()
         self.queue_view.setModel(self.queue_model)
-        self.queue_view.setItemDelegateForColumn(2, ProgressDelegate(self.queue_view))
+        self.queue_view.setItemDelegateForColumn(2, PiecesDelegate(self.queue_view))
         self.queue_view.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.queue_view.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.queue_view.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -153,7 +154,6 @@ class MainWindow(QMainWindow):
         self.queue_view.setColumnWidth(2, 150)
         self.queue_view.setColumnWidth(5, 220)
         self.queue_view.setColumnWidth(6, 110)
-        self._sources_dialogs: dict[str, SourcesDialog] = {}
         self.queue_view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.queue_view.customContextMenuRequested.connect(self._queue_context_menu)
         self.queue_panel = QWidget()
@@ -166,6 +166,14 @@ class MainWindow(QMainWindow):
         self.queue_title.setContentsMargins(4, 4, 4, 0)
         qlay.addWidget(self.queue_title)
         qlay.addWidget(self.queue_view)
+        self.sources_panel = SourcesPanel()
+        self.queue_split = QSplitter(Qt.Vertical)      # queue + sources: moves as one block
+        self.queue_split.addWidget(self.queue_panel)
+        self.queue_split.addWidget(self.sources_panel)
+        self.queue_split.setStretchFactor(0, 3)
+        self.queue_split.setStretchFactor(1, 2)
+        self.queue_view.selectionModel().selectionChanged.connect(self._sync_sources_panel)
+        self.queue_model.rowsRemoved.connect(self._sync_sources_panel)
         for it in bridge.manager.items():
             self.queue_model.upsert(it)
         bridge.item_changed.connect(self._on_item_changed)
@@ -179,7 +187,7 @@ class MainWindow(QMainWindow):
 
         self.splitter = QSplitter(Qt.Vertical)
         self.splitter.addWidget(top)
-        self.splitter.addWidget(self.queue_panel)
+        self.splitter.addWidget(self.queue_split)
         self.splitter.setStretchFactor(0, 3)
         self.splitter.setStretchFactor(1, 2)
         self.setCentralWidget(self.splitter)
@@ -279,6 +287,8 @@ class MainWindow(QMainWindow):
         for key, act in self.toolbar_actions.items():
             act.setIcon(icon(names[key]))
         self._search_icon_action.setIcon(icon("search"))
+        for view in (self.results_view, self.queue_view):    # file-type icons: asked at paint
+            view.viewport().update()
 
     def _show_archive(self) -> None:
         from xdccmule.ui.archive_dialog import ArchiveDialog
@@ -357,23 +367,23 @@ class MainWindow(QMainWindow):
     def _on_item_changed(self, item) -> None:
         if any(i.id == item.id for i in self.bridge.manager.items()):
             self.queue_model.upsert(item)
-        dlg = self._sources_dialogs.get(item.id)
-        if dlg is not None:
-            dlg.item = item
-            dlg.refresh()
+        self.sources_panel.update_item(item)
         self._update_queue_title()
 
-    def show_sources(self, item) -> SourcesDialog:
-        """Open (or bring forward) the non-modal sources dialog of ``item``."""
-        dlg = self._sources_dialogs.get(item.id)
-        if dlg is None:
-            dlg = SourcesDialog(item, self)
-            dlg.setAttribute(Qt.WA_DeleteOnClose, False)
-            self._sources_dialogs[item.id] = dlg
-        dlg.show()
-        dlg.raise_()
-        dlg.activateWindow()
-        return dlg
+    def _sync_sources_panel(self, *_) -> None:
+        """The panel shows the one selected download (by item, not by row), else nothing."""
+        items = self._selected_items()
+        self.sources_panel.show_item(items[0] if len(items) == 1 else None)
+
+    def show_sources(self, item) -> SourcesPanel:
+        """Select the row of ``item`` and give the focus to the sources panel."""
+        for row in range(self.queue_model.rowCount()):
+            if self.queue_model.item_at(row).id == item.id:
+                self.queue_view.selectRow(row)
+                break
+        self.sources_panel.show_item(item)
+        self.sources_panel.setFocus()
+        return self.sources_panel
 
     def _update_queue_title(self) -> None:
         states = [self.queue_model.item_at(r).state for r in range(self.queue_model.rowCount())]
@@ -426,10 +436,9 @@ class MainWindow(QMainWindow):
     def _remove(self, item, delete_partial: bool) -> None:
         self.bridge.manager.remove(item.id, delete_partial)
         self.queue_model.remove(item.id)
-        dlg = self._sources_dialogs.pop(item.id, None)
-        if dlg is not None:
-            dlg.close()
-            dlg.deleteLater()
+        shown = self.sources_panel.item
+        if shown is not None and shown.id == item.id:
+            self.sources_panel.show_item(None)
         self._update_queue_title()
 
     def _folder_of(self, item) -> Path:

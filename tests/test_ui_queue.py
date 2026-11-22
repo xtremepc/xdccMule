@@ -202,7 +202,7 @@ def test_log_menu_enabled_and_buffers_before_open(qtbot):
 def test_progress_delegate_text_legible_light_and_dark(qtbot):
     from PySide6.QtGui import QColor, QImage, QPainter
     from PySide6.QtWidgets import QApplication, QStyleOptionViewItem
-    from xdccmule.ui.queue_model import ProgressDelegate
+    from xdccmule.ui.pieces_delegate import PiecesDelegate
     from xdccmule.ui.theme import apply_theme
     app = QApplication.instance()
     for theme in ("light", "dark"):
@@ -214,7 +214,7 @@ def test_progress_delegate_text_legible_light_and_dark(qtbot):
                 img = QImage(160, 26, QImage.Format_ARGB32); img.fill(QColor("#888888"))
                 opt = QStyleOptionViewItem(); opt.rect = img.rect()
                 p = QPainter(img)
-                ProgressDelegate().paint(p, opt, m.index(0, 2))
+                PiecesDelegate().paint(p, opt, m.index(0, 2))
                 p.end()
                 lights = [img.pixelColor(x, y).lightnessF()
                           for x in range(60, 100) for y in range(6, 20)]
@@ -263,33 +263,6 @@ def test_sources_tooltip_lists_segments(qtbot):
     assert m.index(1, 0).data(Qt.ToolTipRole) is None
 
 
-def test_sources_dialog_updates(qtbot):
-    from xdccmule.ui.sources_dialog import SourcesDialog
-    it = multi_item(id="m")
-    it.failed_sources = ["Rete/Bot3/#9: bot assente"]
-    w = make_window(qtbot, [it])
-    menu = w.build_queue_menu([it])
-    assert enabled(menu)["Dettagli fonti…"]
-    assert not enabled(w.build_queue_menu([item(id="z")]))["Dettagli fonti…"]
-    dlg = w.show_sources(it)
-    assert isinstance(dlg, SourcesDialog) and not dlg.isModal()
-    assert w.show_sources(it) is dlg
-    assert dlg.table.rowCount() == 3
-    assert [dlg.table.horizontalHeaderItem(i).text() for i in range(9)] == [
-        "Pezzo", "Da", "A", "Fonte", "Canale", "Rete", "Stato", "Velocità", "Ricevuto"]
-    assert dlg.table.item(1, 3).text() == "Bot2"
-    assert dlg.table.item(1, 6).text() == "in corso"
-    assert dlg.failed.count() == 1
-    assert dlg.failed.item(0).text() == "Bot3 su Rete (#9): bot assente"
-    hdr = dlg.table.horizontalHeader()
-    from PySide6.QtWidgets import QHeaderView
-    assert hdr.sectionResizeMode(3) == QHeaderView.Stretch and not hdr.stretchLastSection()
-    it.segments[1].state = "done"; it.segments[1].received = 5_000_000
-    w.bridge.item_changed.emit(it)
-    assert dlg.table.item(1, 6).text() == "completato"
-    assert dlg.close_btn.text() == "Chiudi"
-
-
 def test_failed_source_text_uses_known_sources():
     from xdccmule.ui.queue_model import failed_source_text
     it = multi_item(id="m")
@@ -298,11 +271,68 @@ def test_failed_source_text_uses_known_sources():
     assert failed_source_text(it, "strano") == "strano"
 
 
-def test_removing_an_item_closes_its_sources_dialog(qtbot):
+# ---------------------------------------------------------------- sources panel
+def test_panel_follows_selection_and_updates(qtbot):
+    from PySide6.QtWidgets import QHeaderView
+    from xdccmule.ui.sources_panel import SourcesPanel
+    it = multi_item(id="m")
+    it.failed_sources = ["Rete/Bot3/#9: bot assente"]
+    single = item(id="z")
+    w = make_window(qtbot, [it, single])
+    menu = w.build_queue_menu([it])
+    assert enabled(menu)["Dettagli fonti…"]
+    assert not enabled(w.build_queue_menu([single]))["Dettagli fonti…"]
+    p = w.sources_panel
+    assert isinstance(p, SourcesPanel) and w.queue_view.isAncestorOf(p) is False
+    assert p.empty_label.text() == "Seleziona un download per vederne le fonti"
+    assert p.empty_label.isVisibleTo(w) and not p.table.isVisibleTo(w)
+    w.queue_view.selectRow(0)
+    assert p.item.id == "m" and p.table.isVisibleTo(w) and not p.empty_label.isVisibleTo(w)
+    assert p.table.rowCount() == 3
+    assert [p.table.horizontalHeaderItem(i).text() for i in range(9)] == [
+        "Pezzo", "Da", "A", "Fonte", "Canale", "Rete", "Stato", "Velocità", "Ricevuto"]
+    assert p.table.item(1, 3).text() == "Bot2"
+    assert p.table.item(1, 6).text() == "in corso"
+    assert p.failed.count() == 1
+    assert p.failed.item(0).text() == "Bot3 su Rete (#9): bot assente"
+    hdr = p.table.horizontalHeader()
+    assert hdr.sectionResizeMode(3) == QHeaderView.Stretch and not hdr.stretchLastSection()
+    it.segments[1].state = "done"; it.segments[1].received = 5_000_000
+    w.bridge.item_changed.emit(it)
+    assert p.table.item(1, 6).text() == "completato"
+    w.bridge.item_changed.emit(item(id="other"))        # another id: panel unchanged
+    assert p.item.id == "m"
+    w.queue_view.selectRow(1)
+    assert p.item.id == "z" and p.table.rowCount() == 0   # single source: no pieces
+    w.queue_view.clearSelection()
+    assert p.item is None and p.empty_label.isVisibleTo(w)
+
+
+def test_panel_follows_item_not_row_after_removals(qtbot):
+    a, b = multi_item(id="a"), multi_item(id="b")
+    w = make_window(qtbot, [a, b])
+    w.queue_view.selectRow(1)
+    assert w.sources_panel.item.id == "b"
+    w._remove(a, False)                          # row of "b" shifts to 0
+    assert w.sources_panel.item.id == "b"
+    w._remove(b, False)
+    assert w.sources_panel.item is None
+    assert w.sources_panel.empty_label.isVisibleTo(w)
+
+
+def test_remove_without_selection_clears_panel(qtbot):
     it = multi_item(id="m")
     w = make_window(qtbot, [it])
-    dlg = w.show_sources(it)
-    assert dlg.isVisible()
+    w.sources_panel.show_item(it)
     w._remove(it, False)
-    assert not dlg.isVisible()
-    assert "m" not in w._sources_dialogs
+    assert w.sources_panel.item is None
+
+
+def test_details_entry_selects_row_and_focuses_panel(qtbot):
+    a, b = multi_item(id="a"), multi_item(id="b")
+    w = make_window(qtbot, [a, b])
+    w.show_sources(b)
+    assert w.sources_panel.item.id == "b"
+    assert [i.id for i in w._selected_items()] == ["b"]
+    assert w.sources_panel.table.hasFocus() or w.sources_panel.isAncestorOf(
+        w.focusWidget())
