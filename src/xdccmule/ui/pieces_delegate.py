@@ -10,6 +10,23 @@ from xdccmule.core.downloads import DownloadItem, State
 DONE = QColor("#3cb371")
 INCOMING = QColor("#3d7eff")
 SPANS_ROLE = Qt.UserRole + 1
+_DARK_TEXT = QColor("#10131a")
+_LIGHT_TEXT = QColor("#ffffff")
+
+
+def _luminance(c: QColor) -> float:
+    def lin(v: float) -> float:
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+    return 0.2126 * lin(c.redF()) + 0.7152 * lin(c.greenF()) + 0.0722 * lin(c.blueF())
+
+
+def text_color_on(fill: QColor) -> QColor:
+    """Dark or white text, whichever contrasts more with ``fill``."""
+    lf = _luminance(fill)
+    def contrast(c: QColor) -> float:
+        lc = _luminance(c)
+        return (max(lf, lc) + 0.05) / (min(lf, lc) + 0.05)
+    return max((_DARK_TEXT, _LIGHT_TEXT), key=contrast)
 
 
 def piece_spans(item: DownloadItem) -> list[tuple[float, float, str]]:
@@ -28,9 +45,9 @@ def piece_spans(item: DownloadItem) -> list[tuple[float, float, str]]:
             start, end = max(0, s.start), min(s.end, total)
             if end <= start:
                 continue
-            got = min(max(s.received, 0), end - start)
-            pieces.append((start, start + got,
-                           "done" if s.state in ("done", "verified") else "incoming"))
+            finished = s.state in ("done", "verified")
+            got = end - start if finished else min(max(s.received, 0), end - start)
+            pieces.append((start, start + got, "done" if finished else "incoming"))
             pieces.append((start + got, end, "missing"))
     pieces = sorted((p for p in pieces if p[1] > p[0]), key=lambda p: (p[0], p[1]))
     # lay the pieces on a cursor: a received range wins over an overlapping missing one
@@ -85,13 +102,13 @@ class PiecesDelegate(QStyledItemDelegate):
             return
         painter.save()
         painter.setClipRect(rect)
-        for r, state in pieces:                  # white over colour, text colour over grey
+        for r, state in pieces:                  # readable text per fill, palette text over grey
             if r.width() <= 0:
                 continue
             painter.save()
             painter.setClipRect(r)
             painter.setPen(pal.color(QPalette.Text) if state == "missing"
-                           else pal.color(QPalette.HighlightedText))
+                           else text_color_on(DONE if state == "done" else INCOMING))
             painter.drawText(rect, Qt.AlignCenter, text)
             painter.restore()
         painter.restore()

@@ -32,14 +32,22 @@ class SourcesPanel(QWidget):
         self.table.verticalHeader().setVisible(False)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(HEADERS.index("Fonte"), QHeaderView.Stretch)
-        header.setStretchLastSection(False)
+        fonte = HEADERS.index("Fonte")
+        header.setSectionResizeMode(fonte, QHeaderView.Interactive)
+        self.table.setColumnWidth(fonte, 160)
+        header.setMinimumSectionSize(40)
+        header.setStretchLastSection(True)        # the last column absorbs the slack
+        self.setMinimumHeight(120)
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        self.hint.setContentsMargins(6, 6, 6, 6)
         self.failed_label = QLabel("Fonti scartate")
         self.failed = QListWidget()
-        self.failed.setMaximumHeight(90)
+        self.failed.setMaximumHeight(60)
         self.details = QWidget()
         dlay = QVBoxLayout(self.details)
         dlay.setContentsMargins(0, 0, 0, 0)
+        dlay.addWidget(self.hint)
         dlay.addWidget(self.table, 1)
         dlay.addWidget(self.failed_label)
         dlay.addWidget(self.failed)
@@ -68,6 +76,11 @@ class SourcesPanel(QWidget):
             self.table.setRowCount(0)
             self.failed.clear()
             return
+        p = it.pack
+        where = f"{p.bot} su {p.channel} ({p.network})" if p.channel else f"{p.bot} su {p.network}"
+        self.hint.setText(f"Scaricato da una sola fonte: {where}")
+        self.hint.setVisible(not it.segments)
+        self.table.setVisible(bool(it.segments))
         segs = sorted(it.segments, key=lambda s: s.start)
         self.table.setRowCount(len(segs))
         for r, s in enumerate(segs):

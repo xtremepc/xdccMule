@@ -293,17 +293,22 @@ def test_panel_follows_selection_and_updates(qtbot):
         "Pezzo", "Da", "A", "Fonte", "Canale", "Rete", "Stato", "Velocità", "Ricevuto"]
     assert p.table.item(1, 3).text() == "Bot2"
     assert p.table.item(1, 6).text() == "in corso"
-    assert p.failed.count() == 1
+    assert p.failed.count() == 1 and p.failed.isVisibleTo(w) and not p.hint.isVisibleTo(w)
     assert p.failed.item(0).text() == "Bot3 su Rete (#9): bot assente"
     hdr = p.table.horizontalHeader()
-    assert hdr.sectionResizeMode(3) == QHeaderView.Stretch and not hdr.stretchLastSection()
+    assert hdr.sectionResizeMode(3) == QHeaderView.Interactive and hdr.stretchLastSection()
+    assert hdr.sectionResizeMode(4) == QHeaderView.ResizeToContents
     it.segments[1].state = "done"; it.segments[1].received = 5_000_000
     w.bridge.item_changed.emit(it)
     assert p.table.item(1, 6).text() == "completato"
     w.bridge.item_changed.emit(item(id="other"))        # another id: panel unchanged
     assert p.item.id == "m"
     w.queue_view.selectRow(1)
+    assert not p.failed.isVisibleTo(w) and not p.failed_label.isVisibleTo(w)
     assert p.item.id == "z" and p.table.rowCount() == 0   # single source: no pieces
+    assert not p.table.isVisibleTo(w)
+    assert p.hint.text() == "Scaricato da una sola fonte: Bot su #c (Rete)"
+    assert p.failed.maximumHeight() <= 60
     w.queue_view.clearSelection()
     assert p.item is None and p.empty_label.isVisibleTo(w)
 

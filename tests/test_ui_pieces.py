@@ -91,3 +91,17 @@ def test_queue_and_results_have_type_icons(qtbot):
     assert m.index(0, 1).data(Qt.DecorationRole) is None
     r = ResultsModel(); r.append([Pack("R", "#c", "Film", "B", 1, "1K", 1000, "a.mp3", False)])
     assert not r.index(0, 0).data(Qt.DecorationRole).isNull()
+
+
+def test_text_colour_contrasts_with_each_fill():
+    from xdccmule.ui.pieces_delegate import DONE, INCOMING, _luminance, text_color_on
+    for fill in (DONE, INCOMING):
+        t = text_color_on(fill)
+        lf, lt = _luminance(fill), _luminance(t)
+        assert (max(lf, lt) + 0.05) / (min(lf, lt) + 0.05) >= 4.5
+    assert text_color_on(DONE).lightness() < 100          # dark text on green
+
+
+def test_finished_segment_is_fully_done():
+    segs = [Segment(0, 0, 500, 100, "k", "done"), Segment(1, 500, 1000, 0, "k", "verified")]
+    assert piece_spans(mk(segs=segs)) == [(0.0, 1.0, "done")]

@@ -172,6 +172,8 @@ class MainWindow(QMainWindow):
         self.queue_split.addWidget(self.sources_panel)
         self.queue_split.setStretchFactor(0, 3)
         self.queue_split.setStretchFactor(1, 2)
+        self.queue_split.setSizes([600, 400])
+        self.queue_split.setCollapsible(1, False)
         self.queue_view.selectionModel().selectionChanged.connect(self._sync_sources_panel)
         self.queue_model.rowsRemoved.connect(self._sync_sources_panel)
         for it in bridge.manager.items():
