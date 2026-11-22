@@ -119,3 +119,17 @@ def test_settings_multi_source_defaults_and_clamp(tmp_path):
     save_settings(path, s)
     again = load_settings(path, tmp_path / "dl")
     assert again.multi_source is False and again.max_sources == 2
+
+
+def test_settings_news_url_default_and_validation(tmp_path):
+    from xdccmule.core.settings import NEWS_URL_DEFAULT
+    path = tmp_path / "s.json"
+    assert load_settings(path, tmp_path).news_url == NEWS_URL_DEFAULT == "http://xdccmule.org/news.php"
+    for raw in (5, "", "ftp://x", "boh", None):
+        path.write_text(json.dumps({"nick": "io", "news_url": raw}), encoding="utf-8")
+        assert load_settings(path, tmp_path).news_url == NEWS_URL_DEFAULT
+    path.write_text(json.dumps({"nick": "io", "news_url": " https://e.org/n.php "}), encoding="utf-8")
+    s = load_settings(path, tmp_path)
+    assert s.news_url == "https://e.org/n.php"
+    save_settings(path, s)
+    assert load_settings(path, tmp_path).news_url == "https://e.org/n.php"

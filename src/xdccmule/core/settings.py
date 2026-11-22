@@ -18,6 +18,7 @@ THEMES = ("system", "light", "dark")
 MAX_SOURCES_DEFAULT = 3
 MAX_SOURCES_MIN = 1
 MAX_SOURCES_MAX = 5
+NEWS_URL_DEFAULT = "http://xdccmule.org/news.php"
 
 
 @dataclass
@@ -39,6 +40,7 @@ class Settings:
     hidden_columns: list[str] = field(default_factory=list)
     multi_source: bool = True              # download one file from several bots at once
     max_sources: int = MAX_SOURCES_DEFAULT   # sources per download, MAX_SOURCES_MIN..MAX
+    news_url: str = NEWS_URL_DEFAULT
 
 
 def random_nick() -> str:
@@ -75,6 +77,9 @@ def load_settings(path: Path, default_download_dir: Path) -> Settings:
     history = _typed(data, "history", list, [])
     hidden = _typed(data, "hidden_columns", list, [])
     theme = _typed(data, "theme", str, "system")
+    news_url = _typed(data, "news_url", str, "").strip()
+    if not news_url.lower().startswith(("http://", "https://")):
+        news_url = NEWS_URL_DEFAULT
     s = Settings(
         download_dir=_typed(data, "download_dir", str, "") or str(default_download_dir),
         nick=_typed(data, "nick", str, "").strip(),
@@ -95,6 +100,7 @@ def load_settings(path: Path, default_download_dir: Path) -> Settings:
         multi_source=_typed(data, "multi_source", bool, True),
         max_sources=min(MAX_SOURCES_MAX, max(
             MAX_SOURCES_MIN, _typed(data, "max_sources", int, MAX_SOURCES_DEFAULT))),
+        news_url=news_url,
     )
     if not s.nick:
         s.nick = random_nick()
