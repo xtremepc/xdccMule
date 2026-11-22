@@ -4,9 +4,38 @@ Client XDCC desktop (Python / PySide6) per cercare e scaricare pacchetti dai bot
 Gestisce un archivio di reti e canali, ricerca su tutte le liste dei bot, coda di download
 con ripresa dei trasferimenti interrotti.
 
+## Novità della 1.3
+
+Aspetto più vicino a eMule:
+
+- Barra grande in alto con le pagine Novità, Cerca, Download, Archivio, Registro, Impostazioni
+  (icone grandi con il testo sotto; la pagina attiva resta evidenziata).
+- **Cerca**: ogni ricerca si apre in una scheda propria (si può chiudere; chiudere una scheda in
+  corso annulla quella ricerca); i filtri per rete, categoria e nome valgono per la scheda corrente.
+- **Download**: la coda ha una barra a pezzi (quali parti del file sono arrivate, in arrivo o
+  mancanti) e, sotto, il pannello delle fonti del download selezionato (pezzo per pezzo: bot,
+  canale, stato, velocità).
+- Icone per tipo di file (video, audio, archivio, documento, programma) in risultati e coda.
+- Barra di stato in basso: velocità, download attivi, reti collegate, liste raggiunte.
+- **Novità**: l'elenco dei titoli recenti per categoria; il doppio click su un titolo apre una
+  ricerca. Le novità arrivano da xdccmule.org (`http://xdccmule.org/news.php`); l'indirizzo si
+  cambia in Impostazioni → scheda Rete → "Indirizzo delle novità" (vuoto = quello predefinito).
+
+## Le pagine
+
+- **Novità**: categorie a sinistra (con il numero di titoli), titoli a destra, pulsante per
+  ricaricare; doppio click su un titolo = ricerca in una nuova scheda.
+- **Cerca**: campo grande con cronologia, filtri, tabella dei risultati; doppio click = scarica,
+  "Scarica" per i selezionati.
+- **Download**: coda con barra a pezzi e colonna "Fonti"; il pannello in basso mostra le fonti del
+  download selezionato (stesso contenuto di "Dettagli fonti…" nel menu della riga).
+- **Archivio**: pulsante in barra, apre la finestra con reti e canali.
+- **Impostazioni**: pulsante in barra o Cmd+, (menu xdccMule → Impostazioni…), vedi sotto.
+- **Registro**: pagina con le righe di log dell'app (anche quelle precedenti alla sua apertura).
+
 ## Novità della 1.2
 
-- Download da più fonti (vedi sotto), colonna "Fonti" nella coda e finestra "Dettagli fonti…".
+- Download da più fonti (vedi sotto), colonna "Fonti" nella coda e "Dettagli fonti…" (dalla 1.3 anche il pannello fonti nella pagina Download).
 
 ## Download da più fonti
 
@@ -97,7 +126,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' && .venv/bin/python -
 bash packaging/build_mac.sh
 ```
 
-Produce `dist/xdccMule.app` e `dist/xdccMule-1.2.0-arm64.dmg` (con dentro l'app, il collegamento
+Produce `dist/xdccMule.app` e `dist/xdccMule-1.3.0-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
 `.venv/bin/python packaging/make_icons.py`.
 
@@ -115,16 +144,18 @@ del tuo Paese.
 
 ## Prove eseguite
 
-Data: 22/11/2026, macOS Apple Silicon, versione 1.2.0.
+Data: 22/11/2026, macOS Apple Silicon, versione 1.3.0.
 
-- Suite di test automatici: 362 test, tutti verdi (`pytest -q -W error`), eseguita tre volte di
-  fila con esito sempre verde dopo la correzione di una connessione che, annullata nel momento
-  sbagliato, lasciava un socket aperto (prima la suite completa poteva fallire per questo).
+- Suite di test automatici: 454 test, tutti verdi (`pytest -q -W error`), eseguita due volte di
+  fila con esito sempre verde.
+- Novità: l'elenco è stato letto da una risposta reale di xdccmule.org del 22/11/2026 (salvata in
+  `tests/data/news_full.txt`) e il lettore è provato su quel testo; le quattro pagine sono state
+  controllate con schermate offscreen, in tema chiaro e scuro.
 - Download da più fonti: provato **solo con bot simulati** nei test automatici (server IRC e bot
   XDCC finti in locale: divisione in pezzi, controllo delle sovrapposizioni, fonti con contenuti
   diversi, ripresa dopo il riavvio, unione). **Non è stato provato con bot reali**: va verificato
   a mano (vedi sotto).
-- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.2.0-arm64.dmg`.
+- Costruzione: `bash packaging/build_mac.sh` riuscita, produce `xdccMule-1.3.0-arm64.dmg`.
 - Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
   traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
   stata avviata, per non toccare la coda reale dell'utente; l'avvio e la chiusura dei sorgenti sono
