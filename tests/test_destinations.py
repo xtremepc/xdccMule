@@ -1079,6 +1079,32 @@ def test_pace_stays_small_enough():
     assert dmod._Pace.target() == pytest.approx(dmod.STALL_TIMEOUT / 60)
 
 
+def test_sftp_pace_grows_to_256_kib_and_still_shrinks():
+    assert dmod.SFTP_CHUNK == 256 * 1024 and dmod.CHUNK == 64 * 1024
+    pace = dmod._Pace(dmod.SFTP_CHUNK)
+    for _ in range(20):
+        pace.done(pace.size, 0.0001)
+    assert pace.size == dmod.SFTP_CHUNK
+    pace.done(pace.size, dmod.SFTP_CHUNK / 1024)     # 1 KiB/s now
+    assert pace.size == dmod.SLOW_CHUNK
+
+
+async def test_sftp_writes_grow_past_the_smb_ceiling(tmp_path, sftp_factory, monkeypatch):
+    sizes = []
+    real_done = dmod._Pace.done
+
+    def done(self, n, elapsed):
+        sizes.append((self.ceiling, n))
+        real_done(self, n, 0.0001)                    # a fast link, whatever the machine
+    monkeypatch.setattr(dmod._Pace, "done", done)
+    server = await sftp_factory()
+    src = _file(tmp_path / "dl" / "film.mkv", 3_000_000)
+    await upload(src, _sftp_dest(server), "")
+    assert (server.root / "upload" / "film.mkv").read_bytes() == src.read_bytes()
+    assert {c for c, _ in sizes} == {dmod.SFTP_CHUNK}
+    assert max(n for _, n in sizes) == dmod.SFTP_CHUNK
+
+
 async def test_sftp_slow_copy_is_not_aborted(tmp_path, sftp_factory, monkeypatch):
     monkeypatch.setattr(dmod, "STALL_TIMEOUT", 0.5)
     monkeypatch.setattr(dmod, "SLOW_CHUNK", 256)

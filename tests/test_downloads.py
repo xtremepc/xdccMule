@@ -1078,3 +1078,24 @@ async def test_cooldown_holds_every_item_of_the_network(env):
     await env.wait_state(b, State.BOT_QUEUE)
     m.stop(a.id)
     m.stop(b.id)
+
+
+@pytest.mark.parametrize("text", [
+    "Closing Link: 1.2.3.4 (Too many host connections (local))",
+    "Closing Link: 1.2.3.4 (Too many host connections (global))",
+    "Closing Link: 1.2.3.4 (Too many user connections (global))",
+    "ERROR :Closing link: (u@1.2.3.4) [No more connections allowed from your host via this "
+    "connect class (local)]",
+])
+def test_session_limit_wording_of_real_servers(text):
+    # Hybrid/Solanum/Rizon and InspIRCd
+    from xdccmule.core.downloads import is_session_limit
+    assert is_session_limit(text)
+    assert is_session_limit(text.upper())
+
+
+def test_ordinary_disconnects_are_not_a_session_limit():
+    from xdccmule.core.downloads import is_session_limit
+    for text in ("Connection reset by peer", "Ping timeout: 240 seconds",
+                 "Closing Link: 1.2.3.4 (K-Lined)", "Quit: bye"):
+        assert not is_session_limit(text)

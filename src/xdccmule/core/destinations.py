@@ -66,6 +66,7 @@ STALL_TIMEOUT = TIMEOUT * 2    # a transfer with no progress for this long is ab
 CLEANUP_TIMEOUT = 5.0          # removing the temp file after an error or a cancel
 COPY_THREADS = 4               # threads of the copy pool (MAX_UPLOADS copies + tests)
 CHUNK = 64 * 1024              # largest write (a fast link): small, see _Pace
+SFTP_CHUNK = 256 * 1024        # SFTP's largest write: asyncssh pipelines it, _Pace still shrinks it
 SLOW_CHUNK = 16 * 1024         # smallest write: on a slow link progress is still seen
 PROGRESS_INTERVAL = 0.25       # at most ~4 progress calls per second (+ the final one)
 MAX_NAME_TRIES = 1000          # a (1) … a (999)
@@ -823,16 +824,18 @@ class _Pace:
     grown on a fast link outlasts STALL_TIMEOUT only after a drop of more than ~60x
     (64 KiB at 64 KiB/s → under ~1 KiB/s) during that single write."""
 
-    def __init__(self) -> None:
+    def __init__(self, ceiling: int | None = None) -> None:
         self.size = SLOW_CHUNK
+        self.ceiling = ceiling        # None: CHUNK (SMB, local copies)
 
     @staticmethod
     def target() -> float:
         return STALL_TIMEOUT / 60
 
     def done(self, n: int, elapsed: float) -> None:
-        fit = n * self.target() / elapsed if elapsed > 0 else CHUNK
-        self.size = int(max(SLOW_CHUNK, min(CHUNK, self.size * 2, fit)))
+        top = self.ceiling or CHUNK
+        fit = n * self.target() / elapsed if elapsed > 0 else top
+        self.size = int(max(SLOW_CHUNK, min(top, self.size * 2, fit)))
 
 
 def _copy_chunks(fin, write: Callable[[memoryview], Any], chunk_done) -> None:
@@ -1432,7 +1435,7 @@ class _SftpOps(_Ops):
             async with asyncio.timeout(TIMEOUT):
                 remote = await self.sftp.open(self._path(parts, name), "wb")
             try:
-                pace = _Pace()
+                pace = _Pace(SFTP_CHUNK)
                 sent = 0
                 while True:
                     block = await _to_thread(fin.read, pace.size)

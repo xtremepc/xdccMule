@@ -581,3 +581,27 @@ async def test_offer_without_a_piece_leaves_the_bot_queue(env, monkeypatch):
     assert await env.server.wait_received("PRIVMSG XX|Due :xdcc remove #1", timeout=5)
     await env.wait_state(item, State.DONE, timeout=10)
     assert refused and (env.dl / "film.mkv").read_bytes() == data
+
+
+async def test_extra_source_waits_while_its_network_is_cooling(env):
+    import time
+    film = os.urandom(2_000_000)
+    FakeXdccBot(env.server, "WG|Uno", payload=film, filename="film.mkv", chunk_delay=SLOW,
+                support_resume=True)
+    FakeXdccBot(env.server, "XX|Due", payload=film, filename="film.mkv", chunk_delay=SLOW,
+                support_resume=True)
+    m = await env.manager()
+    item = m.add(pack_of("WG|Uno", film))
+    await env.wait_state(item, State.DOWNLOADING)
+    multi = m._runs[item.id].multi
+    assert multi is not None and not multi.workers
+    m._cooldown["finta"] = time.monotonic() + 300          # the server limited our sessions
+    item.sources = [item.pack, pack_of("XX|Due", film)]
+    multi.try_add()
+    assert not multi.workers                                # no new connection while cooling
+    assert item.sources[-1].bot == "XX|Due"                 # kept for later, not discarded
+    m._cooldown.pop("finta")
+    multi.try_add()
+    assert multi.workers                                    # after the wait it is used
+    await env.wait_state(item, State.DONE, timeout=15)
+    assert (env.dl / "film.mkv").read_bytes() == film

@@ -53,7 +53,10 @@ ERR_SESSION_LIMIT = ("il server accetta poche connessioni dal tuo indirizzo: "
                      "forse xdccMule è aperto anche su un altro dispositivo")
 SESSION_LIMIT_WAIT = 300.0   # seconds between retries when the server limits our sessions
 _SESSION_LIMIT_MARKS = ("session limit", "too many connections", "too many sessions",
-                        "too many clones", "clone limit")
+                        "too many clones", "clone limit",
+                        # Hybrid/Solanum/Rizon, InspIRCd
+                        "too many host connections", "too many user connections",
+                        "no more connections allowed")
 _SESSION_LIMIT_WINDOW = 10.0   # a server text counts for the disconnect that follows it
 ERR_QUEUE_TOO_LONG = "in coda dal bot da troppo tempo"
 ERR_NO_RESUME = "il bot non accetta la ripresa"
@@ -771,6 +774,10 @@ class DownloadManager:
         self._cooldown.pop(key, None)
         self._cooldown_timers.pop(key, None)
         self.schedule()
+
+    def network_cooling(self, network: str) -> bool:
+        """No new connection to this network now (the server limited our sessions)."""
+        return self._cooldown.get(network.lower(), 0.0) > time.monotonic()
 
     def _cooling(self, item: DownloadItem) -> bool:
         key = item.pack.network.lower()

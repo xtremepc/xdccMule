@@ -12,7 +12,7 @@ Serve internet durante l'installazione (per le parti di Python e i pacchetti di 
 Installare
 ----------
 1. Copia questo file .tar.gz sul Raspberry (chiavetta, oppure dal Mac:
-   scp xdccmule-*-linux.tar.gz pi@raspberry.local:).
+   scp xdccmule-*-linux.tar.gz pi@raspberrypi.local:).
 2. Sul Raspberry:
      tar xzf xdccmule-*-linux.tar.gz
      cd xdccmule-*/
@@ -24,7 +24,8 @@ Installare
 Opzioni:
   --cartella DIR   dove salvare i download (predefinita /srv/xdccmule; senza l'opzione la
                    prima installazione la chiede). Non in /usr, /boot, /efi o /etc: per il
-                   servizio sono di sola lettura.
+                   servizio sono di sola lettura. Né in /opt/xdccmule o
+                   /var/lib/xdccmule: la disinstallazione li cancella.
   --porta N        porta web, da 1024 a 65535 (predefinita 9999)
   --nome NOME      altro nome con cui apri la pagina, es. raspberry.fritz.box (ripetibile).
                    IP, localhost, il nome del computer e <nome>.local vanno già bene.

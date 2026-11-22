@@ -6,6 +6,7 @@
 #
 # Rilanciarlo con un pacchetto più nuovo aggiorna il programma e conserva dati e impostazioni.
 set -euo pipefail
+umask 022     # programma, conf e unità leggibili da tutti anche con un umask restrittivo
 
 QUI="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -62,6 +63,8 @@ controlla_cartella() {
     case "$c/" in
         /usr/*|/boot/*|/efi/*|/etc/*)
             errore "la cartella dei download non può stare in /usr, /boot, /efi o /etc: per il servizio sono di sola lettura (es. /srv/xdccmule)." ;;
+        /opt/xdccmule/*|/var/lib/xdccmule/*)
+            errore "la cartella dei download non può stare in /opt/xdccmule o /var/lib/xdccmule: la disinstallazione la cancellerebbe (es. /srv/xdccmule)." ;;
     esac
     CARTELLA_OK="$c"
 }
@@ -154,6 +157,9 @@ fi
 RUOTA=""
 for f in "$QUI"/xdccmule-*-py3-none-any.whl; do
     if [[ -f "$f" ]]; then
+        if [[ -n "$RUOTA" ]]; then
+            errore "nella cartella del pacchetto ci sono più versioni del programma ($(basename "$RUOTA"), $(basename "$f")): estrai il pacchetto in una cartella nuova e lancia install.sh da lì."
+        fi
         RUOTA="$f"
     fi
 done
@@ -319,8 +325,10 @@ NUOVO="$PROGRAMMA/venv-$(date +%Y%m%d%H%M%S)"
 PRECEDENTE=""
 SCAMBIATO=0
 REGISTRO_PIP="$(mktemp)"
+COPIE="$(mktemp -d)"          # avvia, comando, unità e conf di prima: tornano con il programma
 pulisci() {
     rm -f "$REGISTRO_PIP"
+    rm -rf "$COPIE"
     if [[ "$SCAMBIATO" == 0 ]]; then
         rm -rf "$NUOVO"
     fi
@@ -386,6 +394,12 @@ fi
 
 # ---------------------------------------------------------------- 4. configurazione e servizio
 passo "Configurazione e servizio"
+FILE_SALVATI=("$PROGRAMMA/avvia" "$COMANDO" "$UNITA" "$CONF")
+for i in "${!FILE_SALVATI[@]}"; do
+    if [[ -f "${FILE_SALVATI[$i]}" ]]; then
+        cp -p "${FILE_SALVATI[$i]}" "$COPIE/$i"
+    fi
+done
 install -m 0755 "$QUI/avvia" "$PROGRAMMA/avvia"
 install -m 0755 "$QUI/xdccmule-servizio" "$COMANDO"
 
@@ -442,6 +456,22 @@ rimetti_precedente() {
     fi
     rm -rf "$NUOVO"
     PRECEDENTE=""
+    local i
+    for i in "${!FILE_SALVATI[@]}"; do
+        if [[ -f "$COPIE/$i" ]]; then
+            cp -p "$COPIE/$i" "${FILE_SALVATI[$i]}"
+        else
+            rm -f "${FILE_SALVATI[$i]}"        # non c'era prima
+        fi
+    done
+    if servizio_systemd; then
+        systemctl daemon-reload || true
+    fi
+    # la porta di prima, per l'attesa della risposta
+    if [[ -r "$CONF" ]]; then
+        # shellcheck source=/dev/null
+        PORTA="$(PORTA=""; . "$CONF"; printf '%s' "${PORTA:-$PORTA_PREDEFINITA}")"
+    fi
 }
 
 UNITA_C_ERA=0

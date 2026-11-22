@@ -133,7 +133,7 @@ sudo bash install.sh
 
 La prima volta chiede la cartella dei download (predefinita `/srv/xdccmule`). Opzioni:
 `--cartella DIR` (non in `/usr`, `/boot`, `/efi`, `/etc`: per il servizio sono di sola
-lettura), `--porta N` (da 1024 a 65535, predefinita 9999), `--nome NOME` (ripetibile) per un
+lettura; né in `/opt/xdccmule` o `/var/lib/xdccmule`, che la disinstallazione cancella), `--porta N` (da 1024 a 65535, predefinita 9999), `--nome NOME` (ripetibile) per un
 altro nome con cui apri la pagina, per esempio `raspberry.fritz.box`; IP, `localhost`, il nome
 del computer e `<nome>.local` sono già accettati.
 
@@ -441,7 +441,7 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.6.0 (app Mac come la 1.3.x, pi
   asyncssh per SFTP, SMB con un client sostituito da una cartella) e con la demo. **Non sono
   state provate con un NAS vero**, né con un SMB reale: va verificato a mano (aggiungi una
   destinazione, «Prova connessione», un download di prova, controlla il file sul NAS).
-- Suite di test automatici: 812 test verdi e 5 saltati (le prove `shellcheck`, che qui non è
+- Suite di test automatici: 827 test verdi e 5 saltati (le prove `shellcheck`, che qui non è
   installato) con `pytest -q -W error`, su Python 3.13 e su Python 3.11.
 - Novità: l'elenco è stato letto da una risposta reale di xdccmule.org del 22/11/2026 (salvata in
   `tests/data/news_full.txt`) e il lettore è provato su quel testo; le quattro pagine sono state

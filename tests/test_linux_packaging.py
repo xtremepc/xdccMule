@@ -184,7 +184,8 @@ def test_install_without_root_stops_with_a_message():
                                   ["--cartella", "relativa"], ["--cartella", "/"],
                                   ["--cartella", "//"], ["--cartella", "/usr/local/scaricati"],
                                   ["--cartella", "/boot"], ["--cartella", "/etc/x/"],
-                                  ["--cartella", "/efi/x"], ["--boh"],
+                                  ["--cartella", "/efi/x"], ["--cartella", "/opt/xdccmule"],
+                                  ["--cartella", "/var/lib/xdccmule/scaricati"], ["--boh"],
                                   ["--elimina-dati"], ["--nome", "a b"]])
 def test_install_refuses_bad_options(args):
     # validation comes before the root check: it runs here without touching anything
@@ -197,7 +198,8 @@ def test_install_refuses_bad_options(args):
 @pytest.mark.skipif(os.geteuid() == 0, reason="la prova vuole un utente normale")
 @pytest.mark.parametrize("args", [["--porta", "1024"], ["--porta", "65535"],
                                   ["--cartella", "/usrdati"], ["--cartella", "/srv/x/"],
-                                  ["--cartella", "/mnt/nas/scaricati"]])
+                                  ["--cartella", "/mnt/nas/scaricati"],
+                                  ["--cartella", "/opt/altro"], ["--cartella", "/var/lib/x"]])
 def test_install_accepts_good_options_up_to_the_root_check(args):
     r = run([BASH, str(LINUX / "install.sh"), *args], timeout=30)
     assert r.returncode != 0
@@ -279,3 +281,26 @@ def test_prova_docker_skips_when_docker_is_off(tmp_path):
     r = run([BASH, str(LINUX / "prova_docker.sh")], env=env, timeout=30)
     assert r.returncode == 0, r.stderr
     assert "Docker non attivo: prova saltata" in r.stdout
+
+
+def test_install_rollback_restores_the_files_it_overwrote():
+    text = (LINUX / "install.sh").read_text(encoding="utf-8")
+    saved = text[text.index("FILE_SALVATI=("):].split("\n", 1)[0]
+    for f in ('"$PROGRAMMA/avvia"', '"$COMANDO"', '"$UNITA"', '"$CONF"'):
+        assert f in saved, f
+    # copies are taken before the first file is overwritten
+    assert text.index("FILE_SALVATI=(") < text.index('install -m 0755 "$QUI/avvia"')
+    body = text[text.index("rimetti_precedente() {"):]
+    body = body[:body.index("\n}\n")]
+    assert 'cp -p "$COPIE/$i"' in body and "daemon-reload" in body
+
+
+def test_install_sets_umask_and_refuses_two_wheels():
+    text = (LINUX / "install.sh").read_text(encoding="utf-8")
+    assert "\numask 022" in text
+    assert "più versioni del programma" in text
+
+
+def test_leggimi_uses_the_same_host_name_as_the_readme():
+    text = (LINUX / "LEGGIMI.txt").read_text(encoding="utf-8")
+    assert "pi@raspberrypi.local:" in text and "raspberry.local:" not in text

@@ -244,6 +244,8 @@ class MultiSource:
                 return
             if self.mgr._bot_busy(pack):
                 continue                         # busy with another of our downloads: later
+            if self.mgr.network_cooling(pack.network):
+                continue                         # session limit on that network: after the wait
             self._start_worker(pack)
             active += 1
 
