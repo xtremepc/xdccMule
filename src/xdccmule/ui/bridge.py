@@ -1,31 +1,13 @@
-"""Bridge from the asyncio engine to Qt signals. Sole owner of the engine objects."""
+"""Qt adapter over the Qt-free core Engine: turns its events into Qt signals."""
 from __future__ import annotations
 
-import asyncio
-from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from xdccmule.core.archive import ArchiveStore
-from xdccmule.core.downloads import DownloadManager
-from xdccmule.core import news as _news
-from xdccmule.core.news import NewsError
-from xdccmule.core.netpool import NetworkPool
+from xdccmule.core import news as _news  # noqa: F401  (tests patch _news.fetch_news here)
+from xdccmule.core.engine import LOG_BACKLOG, Engine, describe_event  # noqa: F401
 from xdccmule.core.search import search_all
-from xdccmule.core.settings import Settings, load_settings, save_settings
-
-LOG_BACKLOG = 500          # lines kept until the log window takes them
-
-
-def describe_event(network: str, kind: str, data: dict) -> str | None:
-    """Readable Italian log line for server/bot texts; None for other events."""
-    text = data.get("text") if isinstance(data, dict) else None
-    if not text:
-        return None
-    who = data.get("bot") or ""
-    prefix = f"{network}" + (f"/{who}" if who else "")
-    return f"[Rete] {prefix}: {text}"
 
 
 class EngineBridge(QObject):
@@ -44,129 +26,99 @@ class EngineBridge(QObject):
     def __init__(self, data_dir: Path, default_download_dir: Path, parent=None, *,
                  search_fn=search_all, news_fn=None) -> None:
         super().__init__(parent)
-        # Lines logged before anyone listens (e.g. during start()) are kept here
-        # until drain_log_backlog(); every line is also emitted as usual.
-        self._log_backlog: deque[str] | None = deque(maxlen=LOG_BACKLOG)
-        data_dir = Path(data_dir)
-        data_dir.mkdir(parents=True, exist_ok=True)
-        self.settings_path = data_dir / "settings.json"
-        self.archive = ArchiveStore(data_dir / "archive.json")
-        self.settings: Settings = load_settings(self.settings_path, default_download_dir)
-        self.pool = NetworkPool(lambda: self.settings.nick, self._on_net_event)
-        self.manager = DownloadManager(
-            self.archive, self.settings, data_dir / "queue.json", self.pool,
-            self.item_changed.emit, self.emit_log, on_done=self.item_done.emit)
-        self._search_task: asyncio.Future | None = None
-        self._search_tasks: set[asyncio.Future] = set()     # running or still unwinding
-        self._search_seq = 0
-        self._search_fn = search_fn
-        self._news_fn = news_fn
-        self._news_task: asyncio.Future | None = None
-        self._connected = 0
+        self._log_drained = False
+        self.engine = Engine(data_dir, default_download_dir,
+                             search_fn=search_fn, news_fn=news_fn)
+        self._signals = {
+            "packs_found": lambda d: self.packs_found.emit(d["sid"], d["packs"]),
+            "list_outcome": lambda d: self.list_outcome.emit(d["sid"], d["outcome"]),
+            "search_finished": lambda d: self.search_finished.emit(d["sid"]),
+            "networks_changed": lambda d: self.networks_changed.emit(),
+            "item_changed": lambda d: self.item_changed.emit(d["item"]),
+            "item_done": lambda d: self.item_done.emit(d["item"]),
+            "log": lambda d: self.log.emit(d["line"]),
+            "news_ready": lambda d: self.news_ready.emit(d["news"]),
+            "news_failed": lambda d: self.news_failed.emit(d["reason"]),
+            "lists_verified": lambda d: self.lists_verified.emit(d["ok"], d["total"]),
+        }
+        self.engine.add_listener(self._on_engine_event)
+
+    def _on_engine_event(self, name: str, data: dict) -> None:
+        emit = self._signals.get(name)
+        if emit is not None:
+            emit(data)
+
+    # the engine objects the pages and dialogs use directly
+    @property
+    def settings(self):
+        return self.engine.settings
+
+    @property
+    def settings_path(self) -> Path:
+        return self.engine.settings_path
+
+    @property
+    def archive(self):
+        return self.engine.archive
+
+    @property
+    def pool(self):
+        return self.engine.pool
+
+    @property
+    def manager(self):
+        return self.engine.manager
+
+    @property
+    def _search_task(self):
+        return self.engine._search_task
+
+    @property
+    def _news_task(self):
+        return self.engine._news_task
 
     def _on_net_event(self, network: str, kind: str, data: dict) -> None:
-        line = describe_event(network, kind, data)
-        if line:
-            self.emit_log(line)
-        count = self.pool.connected_count()
-        if count != self._connected:
-            self._connected = count
-            self.networks_changed.emit()
+        self.engine._on_net_event(network, kind, data)
 
     def connected_networks(self) -> int:
-        return self.pool.connected_count()
+        return self.engine.connected_networks()
 
     def list_count(self) -> int:
         """Number of lists a search queries now."""
-        return len(self.archive.enabled_channels())
+        return self.engine.list_count()
+
+    def last_lists(self) -> tuple[int, int] | None:
+        return self.engine.last_lists()
 
     def emit_log(self, line: str) -> None:
-        if self._log_backlog is not None:
-            self._log_backlog.append(line)
-        self.log.emit(line)
+        self.engine.emit_log(line)
 
     def drain_log_backlog(self) -> list[str]:
         """Lines logged so far, once: call it right after connecting to ``log``."""
-        lines = list(self._log_backlog or ())
-        self._log_backlog = None
-        return lines
+        if self._log_drained:
+            return []
+        self._log_drained = True
+        return self.engine.log_backlog()
 
     async def start(self) -> None:
-        await self.manager.start()
+        await self.engine.start()
 
     async def stop(self) -> None:
-        self.cancel_search()
-        news, self._news_task = self._news_task, None
-        if news is not None and not news.done():
-            news.cancel()
-        if news is not None:
-            await asyncio.gather(news, return_exceptions=True)
-        # every search is cancelled by now, but may still be unwinding (closing its HTTP
-        # client): wait for all of them without cancelling them again mid-cleanup
-        tasks = list(self._search_tasks)
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        await self.manager.shutdown()
-        await self.pool.close_all()
+        await self.engine.stop()
 
     def save_settings(self) -> None:
-        save_settings(self.settings_path, self.settings)
+        self.engine.save_settings()
 
     def start_search(self, query: str) -> int:
         """Start a search (cancelling the running one); returns its id."""
-        self.cancel_search()
-        self._search_seq += 1
-        sid = self._search_seq
-        task = asyncio.ensure_future(self._search(sid, query))
-        self._search_task = task
-        self._search_tasks.add(task)
-        task.add_done_callback(self._search_tasks.discard)
-        return sid
+        return self.engine.start_search(query)
 
     def cancel_search(self) -> None:
-        task, self._search_task = self._search_task, None
-        if task is not None and not task.done():
-            task.cancel()
-
-    async def _search(self, sid: int, query: str) -> None:
-        task = asyncio.current_task()
-        try:
-            targets = self.archive.enabled_channels()
-            def current() -> bool:
-                return self._search_task is task      # drop anything from a superseded search
-
-            await self._search_fn(
-                targets, query, self.settings.search_timeout,
-                lambda packs: current() and self.packs_found.emit(sid, packs),
-                lambda o: current() and self.list_outcome.emit(sid, o))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self.emit_log(f"[Ricerca] errore: {exc}")
-        finally:
-            # a cancelled/superseded search has already been detached: no signal
-            if self._search_task is task:
-                self._search_task = None
-                self.search_finished.emit(sid)
+        self.engine.cancel_search()
 
     def refresh_news(self) -> None:
         """Fetch the Novità list; ignored while a fetch is already running."""
-        if self._news_task is not None and not self._news_task.done():
-            return
-        self._news_task = asyncio.ensure_future(self._news())
+        self.engine.refresh_news()
 
-    async def _news(self) -> None:
-        task = asyncio.current_task()
-        try:
-            news = await (self._news_fn or _news.fetch_news)(self.settings.news_url)
-        except asyncio.CancelledError:
-            raise
-        except NewsError as exc:
-            self.news_failed.emit(exc.reason)
-        except Exception as exc:
-            self.news_failed.emit("errore di rete")
-        else:
-            self.news_ready.emit(news)
-        finally:
-            if self._news_task is task:
-                self._news_task = None
+    async def verify_lists(self, timeout: float | None = None, **kw) -> tuple[int, int]:
+        return await self.engine.verify_lists(timeout, **kw)

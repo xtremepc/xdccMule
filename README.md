@@ -118,7 +118,7 @@ riavvio. Un `settings.json` della 1.0 si carica senza problemi (le opzioni nuove
 ## Eseguire dai sorgenti
 
 ```
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' && .venv/bin/python -m xdccmule
+python3 -m venv .venv && .venv/bin/pip install -e '.[dev,desktop]' && .venv/bin/python -m xdccmule
 ```
 
 ## Test

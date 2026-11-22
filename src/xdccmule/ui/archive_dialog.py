@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import logging
 from datetime import datetime
 
 from PySide6.QtCore import Qt
@@ -18,11 +17,8 @@ from xdccmule.core.archive import merge_networks, parse_database_db, read_text_t
 from xdccmule.core.models import Channel, Network
 from xdccmule.core.search import check_list
 
-log = logging.getLogger(__name__)
-
 _GREEN = QBrush(QColor("#1e8e3e"))
 _RED = QBrush(QColor("#c0392b"))
-_VERIFY_CONCURRENCY = 10
 
 
 class _Form(QDialog):
@@ -280,36 +276,15 @@ class ArchiveDialog(QDialog):
         self._verify_task = asyncio.ensure_future(self._verify())
 
     async def _verify(self) -> None:
-        channels = [c for n in self.networks for c in n.channels]
-        total, done = len(channels), 0
-        sem = asyncio.Semaphore(_VERIFY_CONCURRENCY)
-        timeout = self.bridge.settings.search_timeout
-        self.status.setText(f"Verificate 0 di {total}")
-
-        async def one(ch: Channel) -> None:
-            nonlocal done
-            async with sem:
-                try:
-                    ok = bool(await self._check_fn(ch, timeout))
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    log.warning("verifica di %s fallita: %s", ch.name, exc, exc_info=True)
-                    self.bridge.emit_log(f"[Archivio] verifica di {ch.name} fallita: {exc}")
-                    ok = False
-            ch.last_ok = ok
-            ch.last_check = datetime.now().isoformat(timespec="seconds")
-            done += 1
+        def progress(done: int, total: int) -> None:
             self.status.setText(f"Verificate {done} di {total}")
 
-        # On cancellation (dialog closed) CancelledError propagates and no widget is touched.
-        await asyncio.gather(*(one(c) for c in channels))
+        # the engine marks the working copy in place (saved only on OK) and emits
+        # lists_verified; on cancellation (dialog closed) no widget is touched
+        ok, total = await self.bridge.verify_lists(
+            networks=self.networks, check_fn=self._check_fn, on_progress=progress)
         self._rebuild()
-        bad = sum(1 for c in channels if c.last_ok is False)
-        self.status.setText(f"Verificate {total} di {total}: {bad} non rispondono")
-        signal = getattr(self.bridge, "lists_verified", None)
-        if signal is not None:
-            signal.emit(total - bad, total)
+        self.status.setText(f"Verificate {total} di {total}: {total - ok} non rispondono")
         self.verify_btn.setEnabled(True)
 
     def _cancel_verify(self) -> None:
