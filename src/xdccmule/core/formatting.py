@@ -13,8 +13,9 @@ from xdccmule.core.models import Channel
 
 UNKNOWN = "—"
 _UNITS = ("KB", "MB", "GB", "TB")
-# states in which a download occupies a slot (status bar "download attivi")
-ACTIVE = {State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
+# states in which a download is at work (status bar "download attivi", queue title);
+# UPLOADING has its own slots (the copies), not a download slot
+ACTIVE = {State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING, State.UPLOADING}
 SEGMENT_STATES = {"pending": "in attesa", "active": "in corso", "done": "completato",
                   "verified": "verificato", "failed": "fallito"}
 
@@ -95,13 +96,25 @@ def size_text(it: DownloadItem) -> str:
 
 
 def speed_text(it: DownloadItem) -> str:
+    if it.state == State.UPLOADING:
+        return format_speed(it.upload_speed)
     return format_speed(it.speed) if it.state == State.DOWNLOADING else UNKNOWN
 
 
 def eta_seconds(it: DownloadItem) -> float | None:
+    if it.state == State.UPLOADING:
+        if it.upload_speed > 0 and it.upload_total > 0:
+            return max(0, it.upload_total - it.upload_sent) / it.upload_speed
+        return None
     if it.state == State.DOWNLOADING and it.speed > 0 and it.total > 0:
         return (it.total - it.received) / it.speed
     return None
+
+
+def upload_percent(it: DownloadItem) -> int:
+    if it.upload_total <= 0:
+        return 0
+    return max(0, min(100, int(it.upload_sent * 100 / it.upload_total)))
 
 
 def eta_text(it: DownloadItem) -> str:
@@ -109,6 +122,8 @@ def eta_text(it: DownloadItem) -> str:
 
 
 def state_text(it: DownloadItem) -> str:
+    if it.state == State.UPLOADING:
+        return f"copia su {it.destination_name or it.destination} {upload_percent(it)}%"
     if it.state == State.BOT_QUEUE and it.queue_position is not None:
         return f"{it.state.value} (posizione {it.queue_position})"
     if it.state == State.ERROR:

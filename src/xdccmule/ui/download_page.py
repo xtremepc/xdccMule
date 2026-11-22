@@ -18,7 +18,8 @@ from xdccmule.ui.sources_panel import SourcesPanel
 from xdccmule.ui.theme import style_table
 
 # same "active" as the status bar: a pack in the bot's queue is already being worked on
-_STOPPABLE = {State.WAITING, State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING}
+_STOPPABLE = {State.WAITING, State.CONNECTING, State.REQUESTED, State.BOT_QUEUE, State.DOWNLOADING,
+              State.UPLOADING}
 
 
 class DownloadPage(QWidget):

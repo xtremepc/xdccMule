@@ -32,7 +32,8 @@ from xdccmule.core.netpool import NetworkPool
 from xdccmule.core.ratelimit import RateLimiter
 from xdccmule.core.search import Pack, search_all
 from xdccmule.core.segments import MIN_SPLIT, Segment, segment_path
-from xdccmule.core.settings import Settings, write_json_atomic
+from xdccmule.core.settings import LOCAL_DESTINATION, Settings, write_json_atomic
+from xdccmule.core.uploads import MAX_UPLOADS, Uploader, category_dir, copy_pending, needs_copy
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +57,7 @@ class State(StrEnum):
     REQUESTED = "richiesto"
     BOT_QUEUE = "in coda dal bot"
     DOWNLOADING = "in download"
+    UPLOADING = "copia"            # downloaded, being copied to its network destination
     DONE = "completato"
     ERROR = "errore"
     STOPPED = "fermato"
@@ -81,6 +83,15 @@ class DownloadItem:
     segments: list[Segment] = field(default_factory=list)   # multi-source pieces ([] = one source)
     sources: list[Pack] = field(default_factory=list)       # known sources, the chosen one first
     failed_sources: list[str] = field(default_factory=list)  # "network/bot/#n: reason"
+    destination: str = ""          # destination id ("" = local: queued before destinations)
+    destination_name: str = ""     # its name when last seen (it may be deleted meanwhile)
+    upload_sent: int = 0
+    upload_total: int = 0
+    upload_speed: float = 0
+    remote_path: str = ""          # where the copy landed (shown, never opened)
+    upload_failed: bool = False    # ERROR of the copy: Riprova copies again, no download
+    upload_temporary: bool = False  # that error was temporary (retried, also after a restart)
+    found_local: bool = False      # the local file was already there: kept after the copy
 
 
 class _Fail(Exception):
@@ -129,6 +140,21 @@ def _ip_int(ip: str) -> int:
     return int(addr)
 
 
+def _tolerate_upload_fields(item: DownloadItem) -> None:
+    """Copy fields of a saved item with a wrong type (or an older queue) get defaults."""
+    for name in ("destination", "destination_name", "remote_path"):
+        if not isinstance(getattr(item, name), str):
+            setattr(item, name, "")
+    for name in ("upload_sent", "upload_total"):
+        value = getattr(item, name)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            setattr(item, name, 0)
+    for name in ("upload_failed", "upload_temporary", "found_local"):
+        if not isinstance(getattr(item, name), bool):
+            setattr(item, name, False)
+    item.upload_speed = 0
+
+
 def _size(path: Path) -> int:
     try:
         return path.stat().st_size
@@ -145,7 +171,8 @@ class DownloadManager:
                  bot_queue_timeout: float = BOT_QUEUE_TIMEOUT,
                  retry_delays: tuple[float, ...] = RETRY_DELAYS,
                  on_done: Callable[[DownloadItem], None] | None = None,
-                 search_fn: Callable | None = None, min_split: int = MIN_SPLIT) -> None:
+                 search_fn: Callable | None = None, min_split: int = MIN_SPLIT,
+                 max_uploads: int = MAX_UPLOADS) -> None:
         self._archive = archive
         self._settings = settings
         self._queue_path = Path(queue_path)
@@ -174,13 +201,24 @@ class DownloadManager:
         self._shutting_down = False
         self._last_save = 0.0
         self._save_handle: asyncio.TimerHandle | None = None
+        self._uploads = Uploader(self, max_uploads)
         pool.add_listener(self._on_net_event)
 
     # ------------------------------------------------------------------ public API
     def items(self) -> list[DownloadItem]:
         return list(self._items)
 
-    def add(self, pack: Pack, dest_dir: str | None = None) -> DownloadItem:
+    def add(self, pack: Pack, dest_dir: str | None = None,
+            destination: str | None = None) -> DownloadItem:
+        """Queue a pack; ``destination`` is a destination id (None/"" = the default one,
+        or the local folder when the default is gone). Raises ValueError for an unknown
+        explicit destination."""
+        from xdccmule.core.destinations import get_destination
+        dest = get_destination(self._settings, destination or self._settings.default_destination)
+        if dest is None:
+            if destination:
+                raise ValueError("Destinazione sconosciuta.")
+            dest = get_destination(self._settings, LOCAL_DESTINATION)
         for it in self._items:
             p = it.pack
             if (p.network.lower(), p.bot.lower(), p.number) == \
@@ -189,7 +227,8 @@ class DownloadManager:
                     self.resume(it.id)
                 return it
         item = DownloadItem(id=uuid.uuid4().hex[:12], pack=pack, state=State.WAITING,
-                            total=pack.size_bytes, dest_dir=dest_dir or "")
+                            total=pack.size_bytes, dest_dir=dest_dir or "",
+                            destination=dest.id, destination_name=dest.name)
         self._items.append(item)
         self._log(f"in coda: {pack.filename} (#{pack.number} da {pack.bot} su {pack.network})")
         self._changed(item, save=True)
@@ -201,8 +240,10 @@ class DownloadManager:
         if item is None or item.state in (State.DONE, State.STOPPED):
             return
         self._forget_retry(item.id)
+        self._uploads.cancel(item)
         self._cancel_run(item)
-        self._set(item, State.STOPPED, speed=0, queue_position=None, error="")
+        self._set(item, State.STOPPED, speed=0, upload_speed=0, upload_failed=False,
+                  queue_position=None, error="")
         self.schedule()
 
     def resume(self, id: str) -> None:
@@ -214,6 +255,9 @@ class DownloadManager:
         if item.state not in (State.STOPPED, State.ERROR) and not retry_pending:
             return
         self._forget_retry(item.id)
+        if copy_pending(item):                 # downloaded already: only the copy again
+            self._uploads.restart(item)
+            return
         self._set(item, State.WAITING, error="")
         self.schedule()
 
@@ -223,8 +267,16 @@ class DownloadManager:
             return
         self._forget_retry(item.id)
         self._part_wait.pop(item.id, None)
+        pending = copy_pending(item)
+        copy = self._uploads.cancel(item)
         run = self._cancel_run(item)
         self._items.remove(item)
+        if delete_partial and pending:            # "elimina file locale"
+            final = Path(item.final_file)
+            if copy is not None and not copy.done():
+                copy.add_done_callback(lambda _t: self._unlink(final))
+            else:
+                self._unlink(final)
         if delete_partial and item.part_file:
             part = Path(item.part_file)
 
@@ -270,6 +322,7 @@ class DownloadManager:
         for run in list(self._runs.values()):
             if run.multi is not None:
                 run.multi.try_add()
+        self._uploads.pump()
 
     def _multi_for(self, run: _Run) -> MultiSource | None:
         """Multi-source helper of a run: when other sources can be searched (lists with
@@ -328,6 +381,7 @@ class DownloadManager:
         tasks = [r.task for r in runs if r.task is not None]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self._uploads.shutdown()          # UPLOADING stays saved: the copy restarts
         if self._background:
             await asyncio.gather(*self._background, return_exceptions=True)
         if self._save_handle is not None:
@@ -440,7 +494,8 @@ class DownloadManager:
             self._save_handle = None
         self._last_save = time.monotonic()
         data = {"version": 1, "items": [
-            {**asdict(i), "state": i.state.value, "speed": 0} for i in self._items]}
+            {**asdict(i), "state": i.state.value, "speed": 0, "upload_speed": 0}
+            for i in self._items]}
         try:
             write_json_atomic(self._queue_path, data)
         except OSError as e:
@@ -479,7 +534,10 @@ class DownloadManager:
                 item.failed_sources = [f for f in item.failed_sources or [] if isinstance(f, str)]
                 if not isinstance(item.dest_dir, str):
                     item.dest_dir = ""
-                if item.state not in (State.DONE, State.STOPPED):
+                _tolerate_upload_fields(item)
+                if self._copy_on_load(item):
+                    pass
+                elif item.state not in (State.DONE, State.STOPPED):
                     item.state = State.WAITING if self._settings.autostart_queue else State.STOPPED
                     item.speed, item.queue_position, item.error = 0, None, ""
                     self._received_from_disk(item)    # a corrupt piece fails here
@@ -489,6 +547,23 @@ class DownloadManager:
             self._items.append(item)
         for item in self._items:
             self._changed(item)
+
+    def _copy_on_load(self, item: DownloadItem) -> bool:
+        """An item saved during its copy (or after a temporary copy error) copies again
+        from scratch, without downloading again. False for every other item."""
+        copying = item.state == State.UPLOADING
+        if not (copying or (item.state == State.ERROR and item.upload_failed)) \
+                or not copy_pending(item):
+            if copying:               # unusable (no file or no destination): download again
+                item.final_file = ""
+            return False
+        item.upload_sent, item.upload_speed, item.queue_position = 0, 0, None
+        if copying or item.upload_temporary:
+            if self._settings.autostart_queue:
+                item.state, item.error, item.upload_failed = State.UPLOADING, "", False
+            elif copying:
+                item.state, item.error = State.STOPPED, ""
+        return True
 
     def _received_from_disk(self, item: DownloadItem) -> None:
         """The files on disk are the truth: each piece resumes from its own file size."""
@@ -555,7 +630,7 @@ class DownloadManager:
             self._pool.acquire(network.name)
             acquired = True
             await self._process(run, network)
-            if item.state == State.DONE:
+            if item.state in (State.DONE, State.UPLOADING):
                 self._attempts.pop(item.id, None)
         except asyncio.CancelledError:
             if self._shutting_down:
@@ -619,6 +694,11 @@ class DownloadManager:
     def _already_done(self, item: DownloadItem, final: Path, size: int) -> bool:
         if size > 0 and final.is_file() and _size(final) == size:
             self._log(f"{final.name} è già presente: niente da scaricare")
+            if needs_copy(item):          # copied, but a file we did not write stays here
+                item.final_file = str(final)
+                self._uploads.begin(item, total=size, received=size, part_file="",
+                                    found_local=True)
+                return True
             self._set(item, State.DONE, total=size, received=size, final_file=str(final),
                       part_file="", error="", queue_position=None)
             return True
@@ -675,6 +755,11 @@ class DownloadManager:
                     part = await multi.finish(run, network, error)
 
         final = self._into_category(finalize(part), pack)
+        if needs_copy(item):                  # DONE (and on_done) only after the copy
+            self._log(f"scaricato: {final.name}, ora la copia su {item.destination_name}")
+            item.final_file = str(final)
+            self._uploads.begin(item, received=item.total, part_file="", found_local=False)
+            return
         self._log(f"completato: {final.name}")
         self._set(item, State.DONE, received=item.total, speed=0, part_file="",
                   final_file=str(final))
@@ -739,10 +824,8 @@ class DownloadManager:
     def _into_category(self, final: Path, pack: Pack) -> Path:
         """With category_subfolders, move the finished file into ``<folder>/<category>/``
         (never overwriting); on any error the file stays where it is."""
-        if not self._settings.category_subfolders:
-            return final
-        cat = safe_filename(pack.category or "")
-        if cat == "file":                 # empty or nothing left after cleaning
+        cat = category_dir(self._settings, pack.category)
+        if not cat:
             return final
         folder = final.parent / cat
         try:

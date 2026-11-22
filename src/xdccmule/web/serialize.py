@@ -83,7 +83,8 @@ def item_to_dict(it: DownloadItem) -> dict:
         "size_text": fmt.size_text(it),
         "received_text": fmt.format_size(it.received),
         "percent": fmt.percent(it),
-        "speed": it.speed if it.state == State.DOWNLOADING else 0,
+        "speed": it.speed if it.state == State.DOWNLOADING
+        else it.upload_speed if it.state == State.UPLOADING else 0,
         "speed_text": fmt.speed_text(it),
         "eta": fmt.eta_seconds(it),
         "eta_text": fmt.eta_text(it),
