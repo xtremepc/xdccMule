@@ -1,5 +1,5 @@
 // xdccMule web: access, pages, WebSocket and status bar.
-import { $, h, clear, setText, isNarrow } from "./dom.js";
+import { $, h, setText, isNarrow, isTouch } from "./dom.js";
 import { api, get, post, setUnauthorizedHandler, ApiError } from "./api.js";
 import * as search from "./search.js";
 import * as downloads from "./downloads.js";
@@ -27,30 +27,74 @@ function toast(text, kind = "") {
   setTimeout(() => el.remove(), kind === "error" ? 6600 : 4600);
 }
 
+// ---------------------------------------------------------------------- overlays and Back
+// Sheets and dialogs own one history entry: the phone's Back button closes them instead of
+// leaving the page. Closing one by hand gives the entry back (after a moment, so a dialog
+// that opens right after another one reuses it).
+const overlays = [];               // close functions, the top one last
+let ignorePops = 0;
+let backTimer = 0;
+
+function overlayOpened(close) {
+  overlays.push(close);
+  clearTimeout(backTimer);
+  if (!(history.state && history.state.xmOverlay)) history.pushState({ xmOverlay: true }, "");
+  return () => {
+    const i = overlays.indexOf(close);
+    if (i < 0) return;
+    overlays.splice(i, 1);
+    if (overlays.length) return;
+    clearTimeout(backTimer);
+    backTimer = setTimeout(() => {
+      if (!overlays.length && history.state && history.state.xmOverlay) {
+        ignorePops += 1;
+        history.back();
+      }
+    }, 80);
+  };
+}
+
+window.addEventListener("popstate", () => {
+  if (ignorePops) {
+    ignorePops -= 1;
+    return;
+  }
+  const close = overlays.pop();
+  if (!close) return;
+  close();
+  if (overlays.length) history.pushState({ xmOverlay: true }, "");
+});
+
 /**
- * Modal dialog. `buttons`: [{label, kind, value, action}]; an action returning false keeps
- * the dialog open (e.g. after showing an error inside it). Resolves with the value.
+ * Modal dialog, a new <dialog> element for each call (a late `close` event of the previous
+ * one can never close the next). `buttons`: [{label, kind, value, action}]; an action
+ * returning false keeps the dialog open (e.g. after showing an error inside it).
+ * Resolves with the value of the button, null when dismissed.
  */
 function dialog({ title, body = [], buttons = [{ label: "OK", kind: "primary", value: true }] }) {
-  const dlg = $("dialog");
-  if (dlg.open) dlg.close("");
-  clear(dlg);
+  const dlg = h("dialog", { class: "dialog" });
+  document.body.append(dlg);
   return new Promise((resolve) => {
     let settled = false;
+    let release = null;
     const finish = (value) => {
       if (settled) return;
       settled = true;
       if (dlg.open) dlg.close();
+      dlg.remove();
+      if (release) release();
       resolve(value);
     };
     const error = h("p", { class: "form-error", role: "alert" });
     const row = h("div", { class: "dialog-buttons" });
     const form = h("form", { class: "dialog-form", method: "dialog", novalidate: true },
       h("h2", { text: title }), h("div", { class: "dialog-body" }, body), error, row);
+    const isPrimary = (b) => !!b.kind && b.kind.startsWith("primary");
     for (const b of buttons) {
-      const btn = h("button", { class: `btn ${b.kind || ""}`, type: b.kind && b.kind.startsWith("primary") ? "submit" : "button" }, b.label);
+      const btn = h("button", { class: `btn ${b.kind || ""}`, type: isPrimary(b) ? "submit" : "button" }, b.label);
       const run = async (ev) => {
         if (ev) ev.preventDefault();
+        if (settled) return;
         if (b.action) {
           setText(error, "");
           btn.disabled = true;
@@ -67,15 +111,15 @@ function dialog({ title, body = [], buttons = [{ label: "OK", kind: "primary", v
         finish(b.value);
       };
       // the submit button runs on submit only (a click on it also submits the form)
-      if (b.kind && b.kind.startsWith("primary")) form.addEventListener("submit", run);
+      if (isPrimary(b)) form.addEventListener("submit", run);
       else btn.addEventListener("click", run);
       row.append(btn);
     }
-    if (!buttons.some((b) => b.kind && b.kind.startsWith("primary"))) form.addEventListener("submit", (e) => e.preventDefault());
+    if (!buttons.some(isPrimary)) form.addEventListener("submit", (e) => e.preventDefault());
     dlg.append(form);
-    dlg.addEventListener("close", () => finish(null), { once: true });
-    dlg.addEventListener("cancel", () => finish(null), { once: true });
+    dlg.addEventListener("close", () => finish(null));
     dlg.showModal();
+    release = overlayOpened(() => finish(null));
     const first = dlg.querySelector("input, select, textarea");
     if (first) first.focus();
   });
@@ -112,22 +156,36 @@ function showPage(name, { push = true } = {}) {
   pages.onShow(name);
 }
 
+let moreRelease = null;
 function openMore() {
+  if (!$("more-sheet").hidden) return;
   $("more-sheet").hidden = false;
   $("more-backdrop").hidden = false;
   requestAnimationFrame(() => $("more-sheet").classList.add("open"));
+  moreRelease = overlayOpened(closeMore);
 }
 
 function closeMore() {
   $("more-sheet").classList.remove("open");
   $("more-sheet").hidden = true;
   $("more-backdrop").hidden = true;
+  const release = moreRelease;
+  moreRelease = null;
+  if (release) release();
 }
 
 function routeFromHash() {
   const [page, arg] = location.hash.slice(1).split("/");
   showPage(PAGES.includes(page) ? page : S.page, { push: false });
-  if (page === "download" && arg) downloads.select(decodeURIComponent(arg));
+  if (page === "download" && arg) {
+    let id = null;
+    try {
+      id = decodeURIComponent(arg);
+    } catch (e) {
+      id = null;                      // a broken address must not stop the page
+    }
+    if (id) downloads.select(id);
+  }
   if (page === "impostazioni" && arg) pages.settingsTab(arg);
 }
 
@@ -143,9 +201,20 @@ function renderStatus() {
 
 // ---------------------------------------------------------------------- completion
 let audio = null;
+function unlockAudio() {
+  // browsers allow sound only after a gesture: prepare it on the first touch or click
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === "suspended") audio.resume();
+  } catch (e) {
+    audio = null;
+  }
+}
+
 function beep() {
   try {
     audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    if (audio.state === "suspended") audio.resume();
     const osc = audio.createOscillator();
     const gain = audio.createGain();
     osc.frequency.value = 880;
@@ -392,7 +461,7 @@ async function logout() {
 }
 
 // ---------------------------------------------------------------------- start
-const ctx = { S, toast, dialog, confirmDialog, showPage, logout, api, isNarrow };
+const ctx = { S, toast, dialog, confirmDialog, showPage, logout, api, isNarrow, isTouch, overlayOpened };
 
 function bindNav() {
   for (const b of document.querySelectorAll(".tool, #tabbar button, #more-sheet button")) {
@@ -408,11 +477,30 @@ function bindNav() {
   });
   // phones suspend pages in the background: reconnect as soon as it is visible again
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && wsWanted && !ws) {
+    if (document.visibilityState !== "visible" || !wsWanted) return;
+    if (!ws) {
       retry = 0;
       connect();
+      return;
     }
+    if (ws.readyState !== WebSocket.OPEN) return;
+    // a phone may wake up with a socket that looks open but is dead: ask, and start over
+    // when nothing comes back within 5 s
+    const sock = ws;
+    const asked = Date.now();
+    try {
+      sock.send("ping");
+    } catch (e) {
+      /* closing anyway below */
+    }
+    setTimeout(() => {
+      if (ws === sock && lastPong < asked) {
+        retry = 0;
+        sock.close();
+      }
+    }, 5000);
   });
+  document.addEventListener("pointerdown", unlockAudio, { once: true, capture: true });
 }
 
 function start() {

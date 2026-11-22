@@ -271,7 +271,7 @@ function makeRow() {
     renderCount();
   });
   el.addEventListener("dblclick", () => {
-    if (el._p && !ctx.isNarrow()) queuePack(el._p);
+    if (el._p && !ctx.isTouch()) queuePack(el._p);
   });
   $("results-inner").append(el);
   return el;
@@ -422,6 +422,7 @@ function packBody(p) {
 
 async function chooseFolder() {
   const folders = ctx.S.folders.length ? ctx.S.folders : [ctx.S.settings.download_dir];
+  if (folders.length === 1) return folders[0];          // nothing to choose from
   let chosen = folders[0];
   const list = h("div", { class: "choices" }, folders.map((f, i) => h("label", { class: "check" },
     h("input", { type: "radio", name: "dest", value: f, checked: i === 0,

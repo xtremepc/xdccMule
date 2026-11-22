@@ -221,18 +221,24 @@ function renderSources() {
   for (const f of failed) list.append(h("li", { text: f.text }));
 }
 
+let sheetRelease = null;
 function openSheet() {
   if (!ctx.isNarrow()) {
     $("sources-panel").focus();
     return;
   }
+  if ($("sources-panel").classList.contains("open")) return;
   $("sources-backdrop").hidden = false;
   $("sources-panel").classList.add("open");
+  sheetRelease = ctx.overlayOpened(closeSheet);
 }
 
 export function closeSheet() {
   $("sources-backdrop").hidden = true;
   $("sources-panel").classList.remove("open");
+  const release = sheetRelease;
+  sheetRelease = null;
+  if (release) release();
 }
 
 // ---------------------------------------------------------------------- actions

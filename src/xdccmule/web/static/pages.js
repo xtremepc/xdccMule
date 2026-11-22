@@ -52,7 +52,7 @@ function renderNews() {
     box.append(h("button", { class: on ? "item active" : "item", type: "button", role: "option",
       "aria-selected": on ? "true" : "false", title: it.query,
       onclick: () => {
-        if (ctx.isNarrow()) {
+        if (ctx.isTouch()) {
           searchNews(it);
           return;
         }
@@ -287,13 +287,18 @@ async function removeSelected() {
   const nets = plain(arc.networks);
   if (ci === null) {
     const n = nets[ni];
-    if (n.channels.length) {
-      const ok = await ctx.confirmDialog("Rimuovere la rete?",
-        `«${n.name}» viene tolta dall'archivio con i suoi ${n.channels.length} canali.`, "Rimuovi", true);
-      if (!ok) return;
-    }
+    const ok = await ctx.confirmDialog("Rimuovere la rete?", n.channels.length
+      ? `«${n.name}» viene tolta dall'archivio con i suoi ${n.channels.length} canali.`
+      : `«${n.name}» viene tolta dall'archivio.`, "Rimuovi", true);
+    if (!ok) return;
     nets.splice(ni, 1);
-  } else nets[ni].channels.splice(ci, 1);
+  } else {
+    const c = nets[ni].channels[ci];
+    const ok = await ctx.confirmDialog("Rimuovere il canale?",
+      `«${c.name}» di ${nets[ni].name} viene tolto dall'archivio.`, "Rimuovi", true);
+    if (!ok) return;
+    nets[ni].channels.splice(ci, 1);
+  }
   arc.sel = null;
   try {
     await saveNetworks(nets);
@@ -612,7 +617,8 @@ function initSettings() {
 export function onHello(msg) {
   newsHello(msg);
   clear($("log"));
-  for (const line of msg.log || []) logLine(line);
+  const times = msg.log_times || [];
+  (msg.log || []).forEach((line, i) => logLine(times[i] ? `[${times[i]}] ${line}` : line));
   loadSettings();
   arc.verifying = !!msg.verifying;
   $("arc-progress").hidden = !arc.verifying;
@@ -630,7 +636,7 @@ export function onEvent(msg) {
       newsEvent(msg);
       break;
     case "log":
-      logLine(`[${timeStamp()}] ${msg.line}`);
+      logLine(`[${msg.time || timeStamp()}] ${msg.line}`);
       break;
     case "archive_changed":
     case "verify_progress":

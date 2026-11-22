@@ -71,6 +71,9 @@ html, body {
   -webkit-text-size-adjust: 100%;
 }
 body { overflow: hidden; }
+/* no pull-to-refresh reload, no scroll chaining from the lists to the page */
+html, body, .vscroll, .queue, .list, .log, .arc-tree, .sources-panel, #page-impostazioni,
+.dialog, .tabs, .news-cats { overscroll-behavior: contain; }
 
 button, input, select, textarea { font: inherit; color: inherit; }
 a { color: var(--accent); }
@@ -405,6 +408,22 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; margin: 0; 
 .auth-form h1 { font-size: 19px; margin: 10px 0 12px; }
 .auth-form .field input { min-height: 44px; font-size: 16px; }
 .auth-form .btn { width: 100%; margin-top: 6px; }
+
+/* ================================================================ touch screens (tablets too) */
+@media (pointer: coarse) {
+  .btn, .tool, .tab-title, .results-head .col { min-height: 44px; }
+  input[type=text], input[type=password], input[type=search], input[type=number], input[type=url],
+  input:not([type]), select { min-height: 44px; font-size: 16px; }
+  .tab-close { min-width: 44px; }
+  .check, .list .item, .qrow, .arc-net, .arc-ch { min-height: 44px; }
+  .expander { min-width: 44px; min-height: 44px; }
+  input[type=checkbox], input[type=radio] { width: 22px; height: 22px; }
+  .vscroll { --row-h: 48px; }
+  /* no double click on a touch screen: each result row gets its own Scarica button */
+  .results-head, .rrow { grid-template-columns: var(--cols) 56px; }
+  .rrow .dl { display: flex; width: 48px; height: 44px; min-height: 0; padding: 0; justify-self: center; }
+  .rrow .dl .dl-text { display: none; }
+}
 
 /* ================================================================ phone (< 900 px) */
 @media (max-width: 899.98px) {

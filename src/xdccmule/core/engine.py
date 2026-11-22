@@ -48,7 +48,7 @@ class Engine:
     def __init__(self, data_dir: Path, default_download_dir: Path, *,
                  search_fn=None, news_fn=None) -> None:
         self._listeners: list[Listener] = []
-        self._log_backlog: deque[str] = deque(maxlen=LOG_BACKLOG)
+        self._log_backlog: deque[tuple[str, str]] = deque(maxlen=LOG_BACKLOG)   # (HH:MM:SS, line)
         data_dir = Path(data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir = data_dir
@@ -91,11 +91,15 @@ class Engine:
 
     # ------------------------------------------------------------------ log
     def emit_log(self, line: str) -> None:
-        self._log_backlog.append(line)
+        self._log_backlog.append((datetime.now().strftime("%H:%M:%S"), line))
         self._emit("log", line=line)
 
     def log_backlog(self) -> list[str]:
         """The most recent log lines (at most LOG_BACKLOG), oldest first."""
+        return [line for _, line in self._log_backlog]
+
+    def log_backlog_timed(self) -> list[tuple[str, str]]:
+        """The same lines as log_backlog() with the time each was logged (HH:MM:SS)."""
         return list(self._log_backlog)
 
     # ------------------------------------------------------------------ state

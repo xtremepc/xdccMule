@@ -15,6 +15,7 @@ import socket
 import sys
 from collections import deque
 from dataclasses import fields
+from datetime import datetime
 from pathlib import Path
 from typing import Awaitable, Callable, Iterable
 
@@ -258,6 +259,7 @@ class WebState:
 
     def snapshot(self) -> dict:
         s = self.settings
+        timed = self.engine.log_backlog_timed()
         return {
             "settings": ser.settings_to_dict(s),
             "queue": [ser.item_to_dict(i) for i in self.engine.manager.items()],
@@ -266,7 +268,8 @@ class WebState:
             "news_error": self.news_error,
             "tabs": [t.to_dict() for t in self.tabs.values()],
             "running": self.running_sid,
-            "log": self.engine.log_backlog(),
+            "log": [line for _, line in timed],
+            "log_times": [t for t, _ in timed],           # parallel to "log"
             "folders": [s.download_dir],
             "lists": self.engine.list_count(),
             "verifying": self.verifying(),
@@ -316,7 +319,9 @@ class WebState:
         elif name == "news_failed":
             self.news_error = data["reason"]
             msg = {"reason": data["reason"]}
-        elif name in ("networks_changed", "log", "lists_verified"):
+        elif name == "log":
+            msg = {**data, "time": datetime.now().strftime("%H:%M:%S")}
+        elif name in ("networks_changed", "lists_verified"):
             msg = dict(data)
         if msg is not None:
             self.hub.broadcast({"type": name, **msg})
@@ -411,6 +416,8 @@ async def _security_headers(request: web.Request, response: web.StreamResponse) 
     h.setdefault("Content-Security-Policy", CSP)
     if request.path.startswith("/api/"):
         h["Cache-Control"] = "no-store"
+    elif request.path == "/" or request.path.startswith("/static/"):
+        h["Cache-Control"] = "no-cache"         # a new version is picked up at once
 
 
 # ---------------------------------------------------------------------- auth routes

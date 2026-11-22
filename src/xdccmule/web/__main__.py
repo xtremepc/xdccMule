@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 from xdccmule.core.engine import Engine
@@ -22,19 +23,30 @@ def default_data_dir() -> Path:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         prog="xdccmule-web", description="xdccMule da browser: motore e server web.")
-    p.add_argument("--host", default="0.0.0.0", help="indirizzo di ascolto (predefinito 0.0.0.0)")
+    p.add_argument("--host", default=None, help="indirizzo di ascolto (predefinito 0.0.0.0)")
     p.add_argument("--port", type=int, default=9999, help="porta (predefinita 9999)")
-    p.add_argument("--data-dir", type=Path, default=default_data_dir(),
+    p.add_argument("--data-dir", type=Path, default=None,
                    help="cartella di impostazioni, coda e archivio")
-    p.add_argument("--download-dir", type=Path, default=Path.home() / "Downloads" / "xdccMule",
+    p.add_argument("--download-dir", type=Path, default=None,
                    help="cartella di download predefinita")
     p.add_argument("--allowed-host", action="append", default=[], metavar="NOME",
                    help="nome con cui raggiungi il server oltre a IP, localhost e il nome "
                         "del computer (ripetibile)")
     p.add_argument("--demo", action="store_true", help=argparse.SUPPRESS)  # dati finti, senza rete
     a = p.parse_args(argv)
-    a.data_dir = a.data_dir.expanduser()
-    a.download_dir = a.download_dir.expanduser()
+    if a.demo:
+        # fake data must never land in the real folders, nor be reachable from the network
+        if a.data_dir is None:
+            a.data_dir = Path(tempfile.mkdtemp(prefix="xdccmule-demo-dati-"))
+        elif a.data_dir.expanduser().resolve() == default_data_dir().resolve():
+            p.error("--demo non può usare la cartella dati vera: indica un'altra --data-dir.")
+        if a.download_dir is None:
+            a.download_dir = Path(tempfile.mkdtemp(prefix="xdccmule-demo-scaricati-"))
+        if a.host is None:
+            a.host = "127.0.0.1"
+    a.host = a.host or "0.0.0.0"
+    a.data_dir = (a.data_dir or default_data_dir()).expanduser()
+    a.download_dir = (a.download_dir or Path.home() / "Downloads" / "xdccMule").expanduser()
     return a
 
 

@@ -12,7 +12,11 @@ export function h(tag, props, ...children) {
       if (k === "class") el.className = v;
       else if (k === "text") el.textContent = v;
       else if (k === "dataset") Object.assign(el.dataset, v);
-      else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+      else if (/^on/i.test(k)) {
+        // handlers only as functions: an on* attribute would be inline code
+        if (typeof v !== "function") throw new TypeError(`attributo non consentito: ${k}`);
+        el.addEventListener(k.slice(2), v);
+      }
       else if (k === "checked" || k === "disabled" || k === "value" || k === "hidden" || k === "selected") el[k] = v;
       else el.setAttribute(k, v === true ? "" : String(v));
     }
@@ -103,3 +107,5 @@ export function plural(n, one, many) {
 }
 
 export const isNarrow = () => window.matchMedia("(max-width: 899.98px)").matches;
+/** Phone layout or a touch screen (tablet): one tap acts, no double click. */
+export const isTouch = () => isNarrow() || window.matchMedia("(pointer: coarse)").matches;

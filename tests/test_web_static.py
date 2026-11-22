@@ -3,13 +3,14 @@ no HTML parsing of data in the scripts, the app's Italian texts; the hidden demo
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from xdccmule.core.downloads import State
 from xdccmule.web import demo
-from xdccmule.web.__main__ import parse_args
+from xdccmule.web.__main__ import default_data_dir, parse_args
 
 STATIC = Path(__file__).resolve().parent.parent / "src" / "xdccmule" / "web" / "static"
 ICONS = Path(__file__).resolve().parent.parent / "src" / "xdccmule" / "resources" / "icons"
@@ -45,8 +46,19 @@ async def test_page_and_assets_are_served_with_their_types(web):
         assert r.content_type in ("text/javascript", "application/javascript"), path.name
     r = await client.get("/static/app.css")
     assert r.status == 200 and r.content_type == "text/css"
+    assert r.headers["Cache-Control"] == "no-cache"      # a new version is used at once
     r = await client.get("/icons/download.png")
     assert r.status == 200 and r.content_type == "image/png"
+    assert (await client.get("/")).headers["Cache-Control"] == "no-cache"
+
+
+async def test_log_lines_keep_their_time(web):
+    client = await web(require=False)
+    client.engine.emit_log("una riga")
+    st = await (await client.get("/api/state")).json()
+    assert st["log"][-1] == "una riga"
+    assert re.fullmatch(r"\d\d:\d\d:\d\d", st["log_times"][-1])
+    assert len(st["log_times"]) == len(st["log"])
 
 
 async def test_page_is_public_but_api_is_not(web):
@@ -77,6 +89,27 @@ def test_markup_is_csp_compatible():
     assert not re.search(r"""\sstyle\s*=""", page, re.IGNORECASE)
     assert not re.search(r"""\son[a-z]+\s*=""", page, re.IGNORECASE)
     assert "javascript:" not in all_text().lower()
+
+
+def test_each_dialog_is_a_new_element():
+    """A late `close` event of one dialog must not close the next (Rimuovi → conferma)."""
+    assert "<dialog" not in text(STATIC / "index.html")
+    app = text(STATIC / "app.js")
+    assert 'const dlg = h("dialog"' in app and "dlg.remove()" in app
+
+
+def test_on_attributes_are_refused():
+    dom = text(STATIC / "dom.js")
+    assert "attributo non consentito" in dom
+
+
+def test_back_button_and_touch():
+    app = text(STATIC / "app.js")
+    css = text(STATIC / "app.css")
+    assert "popstate" in app and "pushState" in app
+    assert "overscroll-behavior: contain" in css
+    assert "@media (pointer: coarse)" in css
+    assert '"pointerdown"' in app
 
 
 def test_links_from_data_are_checked():
@@ -135,8 +168,24 @@ def test_demo_option_is_hidden():
     out = subprocess.run([sys.executable, "-m", "xdccmule.web", "--help"],
                          capture_output=True, text=True, check=True).stdout
     assert "--demo" not in out
-    assert parse_args(["--demo"]).demo is True
     assert parse_args([]).demo is False
+
+
+def test_demo_never_uses_the_real_folders(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
+    a = parse_args(["--demo"])
+    assert a.demo is True
+    assert a.data_dir.parent == tmp_path / "tmp" and a.download_dir.parent == tmp_path / "tmp"
+    assert a.data_dir != default_data_dir()
+    assert a.host == "127.0.0.1"                        # fake data stays on this computer
+    assert parse_args(["--demo", "--host", "0.0.0.0"]).host == "0.0.0.0"
+    with pytest.raises(SystemExit):
+        parse_args(["--demo", "--data-dir", str(default_data_dir())])
+    plain = parse_args([])                              # without --demo nothing changes
+    assert (plain.host, plain.data_dir) == ("0.0.0.0", default_data_dir())
+    assert plain.download_dir == Path.home() / "Downloads" / "xdccMule"
 
 
 async def test_demo_search_news_and_lists_without_network(tmp_path):
