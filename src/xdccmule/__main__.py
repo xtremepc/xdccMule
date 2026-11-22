@@ -5,13 +5,25 @@ import asyncio
 import sys
 from pathlib import Path
 
-import qasync
-from PySide6.QtCore import (QCoreApplication, QEvent, QLibraryInfo, QLocale, QLockFile,
-                            QStandardPaths, QTranslator)
-from PySide6.QtWidgets import QApplication, QMessageBox
+from xdccmule.core.datalock import DataDirLocked
 
-from xdccmule.ui.bridge import EngineBridge
-from xdccmule.ui.main_window import MainWindow
+MSG_NO_DESKTOP = ("La versione desktop di xdccMule non è installata (mancano PySide6 o qasync).\n"
+                  "Installa la versione desktop con: pip install -e '.[desktop]'")
+
+try:
+    import qasync
+    from PySide6.QtCore import (QCoreApplication, QEvent, QLibraryInfo, QLocale, QLockFile,
+                                QStandardPaths, QTranslator)
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from xdccmule.ui.bridge import EngineBridge
+    from xdccmule.ui.main_window import MainWindow
+except ModuleNotFoundError as _exc:          # web-only install: explain instead of a traceback
+    if (_exc.name or "").split(".")[0] not in ("PySide6", "shiboken6", "qasync"):
+        raise
+    _MISSING_DESKTOP = True
+else:
+    _MISSING_DESKTOP = False
 
 
 def _location(kind: QStandardPaths.StandardLocation) -> Path:
@@ -56,7 +68,16 @@ async def run(bridge: EngineBridge, on_shown=None) -> None:
         QCoreApplication.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
+def _message(text: str) -> None:
+    box = QMessageBox(QMessageBox.Information, "xdccMule", text)
+    box.addButton("OK", QMessageBox.AcceptRole)
+    box.exec()
+
+
 def main() -> None:
+    if _MISSING_DESKTOP:
+        print(MSG_NO_DESKTOP, file=sys.stderr)
+        raise SystemExit(1)
     app = QApplication(sys.argv)
     translator = QTranslator()      # Qt's own Italian texts (the dialogs also set explicit labels)
     if translator.load(QLocale("it"), "qtbase", "_",
@@ -68,19 +89,22 @@ def main() -> None:
     data_dir = _location(QStandardPaths.AppDataLocation)
     lock = acquire_single_instance(data_dir)
     if lock is None:
-        box = QMessageBox(QMessageBox.Information, "xdccMule", "xdccMule è già aperto.")
-        box.addButton("OK", QMessageBox.AcceptRole)
-        box.exec()
+        _message("xdccMule è già aperto.")
         return
     loop = qasync.QEventLoop(app)
     asyncio.set_event_loop(loop)
     bridge = EngineBridge(data_dir,
                           _location(QStandardPaths.DownloadLocation) / "xdccMule")
+    refused: DataDirLocked | None = None
     with loop:
         try:
             loop.run_until_complete(run(bridge))
+        except DataDirLocked as e:     # xdccmule-web pointed at this folder (engine.lock)
+            refused = e
         finally:
             lock.unlock()
+    if refused is not None:
+        _message(str(refused))
 
 
 if __name__ == "__main__":

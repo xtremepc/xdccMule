@@ -24,6 +24,7 @@ from aiohttp import WSCloseCode, WSMsgType, web
 
 from xdccmule.core.archive import parse_database_db, read_text_tolerant, validate_channel
 from xdccmule.core.archive import disable_failing, validate_network
+from xdccmule.core.datalock import DataDirLocked
 from xdccmule.core.downloads import State
 from xdccmule.core.engine import Engine
 from xdccmule.core.formatting import ACTIVE
@@ -54,6 +55,7 @@ MSG_BAD_REQUEST = "Richiesta non valida."
 MSG_TOO_MANY = "Troppi tentativi sbagliati: riprova fra un minuto."
 MSG_VERIFYING = "Verifica delle liste in corso: riprova al termine."
 MSG_HOST = "Richiesta rifiutata: indirizzo non riconosciuto."
+_HOST_NAME = re.compile(r"[A-Za-z0-9.-]{1,253}", re.ASCII)
 MSG_TOO_BIG = "File o richiesta troppo grande (max 8 MB)."
 MSG_SHUTDOWN = "Servizio in arresto"
 _ASCII_CODE = re.compile(r"[0-9]{6}", re.ASCII)
@@ -325,7 +327,12 @@ class WebState:
             msg = {"reason": data["reason"]}
         elif name == "log":
             msg = {**data, "time": datetime.now().strftime("%H:%M:%S")}
-        elif name in ("networks_changed", "lists_verified"):
+        elif name == "lists_verified":
+            # the status bar shows the checked lists too, as the desktop window does
+            self.lists_ok, self.lists_total = data["ok"], data["total"]
+            self.lists_seen = data["total"]
+            msg = dict(data)
+        elif name == "networks_changed":
             msg = dict(data)
         if msg is not None:
             self.hub.broadcast({"type": name, **msg})
@@ -383,6 +390,19 @@ def _needs_session(path: str) -> bool:
     return path == "/ws" or (path.startswith("/api/") and path not in _PUBLIC_API)
 
 
+def _host_page_text(host: str | None) -> str:
+    """What a person sees opening the page with a name the server does not know."""
+    name = (host or "").rsplit(":", 1)[0] if not (host or "").startswith("[") else ""
+    shown = name if _HOST_NAME.fullmatch(name) else ""
+    lines = [MSG_HOST, ""]
+    if shown:
+        lines.append(f"Il nome «{shown}» non è tra quelli riconosciuti da xdccMule web.")
+    lines.append("Aprilo con l'indirizzo IP del computer oppure riavvia il servizio "
+                 "aggiungendo il nome con l'opzione --allowed-host "
+                 f"{shown or 'NOME'}.")
+    return "\n".join(lines) + "\n"
+
+
 @web.middleware
 async def guard(request: web.Request, handler):
     st = _st(request)
@@ -391,7 +411,9 @@ async def guard(request: web.Request, handler):
         return _error(503, MSG_SHUTDOWN)
     if not host_allowed(request.host, st.allowed_hosts):
         log.warning("richiesta per un indirizzo sconosciuto rifiutata: Host %s", request.host)
-        return _error(403, MSG_HOST)
+        if path == "/ws" or path.startswith("/api/"):
+            return _error(403, MSG_HOST)
+        return web.Response(status=403, text=_host_page_text(request.host))
     changes = request.method not in ("GET", "HEAD", "OPTIONS") or path == "/ws"
     if changes and not same_origin(request.headers.get("Origin"),
                                    request.headers.get("Sec-Fetch-Site"), request.host):
@@ -969,7 +991,11 @@ async def serve(engine: Engine, host: str, port: int, *, static_dir: Path = STAT
         except (NotImplementedError, RuntimeError, ValueError):
             pass
     try:
-        await engine.start()
+        try:
+            await engine.start()
+        except DataDirLocked as e:            # the Mac app or another service on this folder
+            print(str(e), file=sys.stderr, flush=True)
+            return 1                  # stop() below leaves that folder alone
         engine.refresh_news()
         log.info("xdccMule web in ascolto su http://%s:%d", host, bound)
         if host in ("0.0.0.0", "::"):

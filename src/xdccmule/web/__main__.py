@@ -40,6 +40,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             a.data_dir = Path(tempfile.mkdtemp(prefix="xdccmule-demo-dati-"))
         elif a.data_dir.expanduser().resolve() == default_data_dir().resolve():
             p.error("--demo non può usare la cartella dati vera: indica un'altra --data-dir.")
+        for opt, folder in (("--data-dir", a.data_dir), ("--download-dir", a.download_dir)):
+            if folder is not None and _has_files(folder):
+                p.error(f"--demo vuole una cartella vuota per {opt}: {folder} contiene già "
+                        "dei file (ometti l'opzione per usare una cartella temporanea).")
         if a.download_dir is None:
             a.download_dir = Path(tempfile.mkdtemp(prefix="xdccmule-demo-scaricati-"))
         if a.host is None:
@@ -50,31 +54,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return a
 
 
-def _lock(data_dir: Path):
-    """An exclusive lock on the data folder: two servers would overwrite each other's queue."""
-    try:
-        import fcntl
-    except ImportError:                     # not on POSIX: no lock
+def _has_files(folder: Path) -> bool:
+    folder = folder.expanduser()
+    if not folder.exists():
+        return False
+    if not folder.is_dir():
         return True
-    data_dir.mkdir(parents=True, exist_ok=True)
-    fh = open(data_dir / "web.lock", "w")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        fh.close()
-        return None
-    return fh
+    return any(folder.iterdir())
 
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     logging.basicConfig(stream=sys.stdout, level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s")
-    lock = _lock(args.data_dir)
-    if lock is None:
-        print(f"Un altro xdccMule web sta già usando la cartella dati {args.data_dir}.",
-              file=sys.stderr)
-        raise SystemExit(1)
+    # the Engine locks the data folder (engine.lock) when it starts: serve() exits with 1
+    # and an Italian message if the Mac app or another service already uses it
     if args.demo:
         from xdccmule.web.demo import demo_engine
         engine = demo_engine(args.data_dir, args.download_dir)

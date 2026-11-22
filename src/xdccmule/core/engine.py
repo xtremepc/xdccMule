@@ -20,6 +20,7 @@ from typing import Callable, Iterable
 from xdccmule.core import news as _news
 from xdccmule.core import search as _search
 from xdccmule.core.archive import ArchiveStore
+from xdccmule.core.datalock import DataDirLock, DataDirLocked  # noqa: F401
 from xdccmule.core.downloads import DownloadManager
 from xdccmule.core.models import Channel, Network
 from xdccmule.core.netpool import NetworkPool
@@ -53,6 +54,8 @@ class Engine:
         data_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir = data_dir
         self.settings_path = data_dir / "settings.json"
+        self._lock = DataDirLock(data_dir)     # taken by start(), released by stop()
+        self._refused = False
         self.archive = ArchiveStore(data_dir / "archive.json")
         self.settings: Settings = load_settings(self.settings_path, default_download_dir)
         self.pool = NetworkPool(lambda: self.settings.nick, self._on_net_event)
@@ -128,7 +131,22 @@ class Engine:
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
-        await self.manager.start()
+        """Lock the data folder and resume the queue.
+
+        Raises DataDirLocked (Italian message) when another xdccMule uses the folder:
+        nothing is read back or written then, and stop() leaves the folder alone.
+        """
+        try:
+            self._lock.acquire()
+        except DataDirLocked:
+            self._refused = True
+            raise
+        self._refused = False
+        try:
+            await self.manager.start()
+        except BaseException:
+            self._lock.release()
+            raise
 
     async def stop(self) -> None:
         self.cancel_search()
@@ -142,8 +160,12 @@ class Engine:
         tasks = list(self._search_tasks)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        await self.manager.shutdown()
-        await self.pool.close_all()
+        try:
+            if not self._refused:            # never save over the other instance's queue
+                await self.manager.shutdown()
+            await self.pool.close_all()
+        finally:
+            self._lock.release()
 
     # ------------------------------------------------------------------ search
     def start_search(self, query: str) -> int:

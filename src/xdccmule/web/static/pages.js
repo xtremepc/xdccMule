@@ -522,7 +522,7 @@ function renderAccess() {
 async function disablePassword() {
   const pass = h("input", { type: "password", autocomplete: "current-password" });
   await ctx.dialog({ title: "Disattivare la password?", body: [
-    h("p", { class: "warning", text: "Senza password chiunque sia collegato alla rete di casa ha il pieno controllo di xdccMule: può avviare e cancellare download, cambiare l'archivio e le impostazioni." }),
+    h("p", { class: "warning", text: "Senza password chiunque sia collegato alla rete di casa ha il pieno controllo di xdccMule: può avviare e cancellare download, cambiare l'archivio e le impostazioni. Può anche leggere le password NickServ salvate nell'archivio." }),
     field("Password attuale", pass)], buttons: [
     { label: "Annulla", value: false },
     { label: "Disattiva", kind: "primary danger", value: true, action: async () => {

@@ -24,7 +24,13 @@ Aspetto più vicino a eMule:
 ## Versione web
 
 Oltre all'app per Mac, xdccMule si può usare da browser: un servizio (senza Qt) gira su un
-computer di casa e lo comandi dal telefono o dal PC. Stesso motore, stessa coda, stesso archivio.
+computer di casa e lo comandi dal telefono o dal PC. Stesso motore dell'app, ma dati propri:
+impostazioni, coda e archivio stanno nella cartella `--data-dir` (predefinita
+`~/.local/share/xdccmule`), separata da quella dell'app per Mac
+(`~/Library/Application Support/xdccMule`): le due versioni non condividono coda, archivio né
+impostazioni.
+
+Serve Python 3.11 o successivo (va bene quello di Raspberry Pi OS / Debian 12 "Bookworm").
 
 **Installazione dai sorgenti** (in un ambiente virtuale):
 
@@ -56,13 +62,27 @@ Opzioni (tutte facoltative):
 scritto nel registro all'avvio ("dagli altri dispositivi di casa: ..."). Dopo l'accesso il
 browser resta collegato per 30 giorni; cambiare la password scollega tutti gli altri browser.
 
+**Esci.** Il pulsante "Esci" scollega solo il browser da cui lo premi: gli altri restano
+collegati (per scollegarli tutti cambia la password).
+
+**Password dimenticata.** Ferma il servizio, apri `settings.json` nella cartella dati e togli la
+riga `"web_password_hash": "..."` (oppure metti `""` come valore), poi riavvia: nel registro
+compare un nuovo codice di configurazione (`Codice di configurazione: 123456`) e la pagina chiede
+di creare una password nuova. Coda, archivio e impostazioni restano come sono.
+
 **Password sì/no.** In Impostazioni si può disattivare la richiesta di password (solo se la rete
 di casa è fidata: chiunque la raggiunga potrà usare e cambiare tutto) e riattivarla. Per
-cambiare l'impostazione serve la password attuale; la pagina avverte dei rischi.
+cambiare l'impostazione serve la password attuale; la pagina avverte dei rischi. Senza password
+anche le password NickServ salvate nell'archivio sono visibili a chiunque sia collegato alla rete
+di casa.
 
 **Le cartelle.** Impostazioni, coda e archivio stanno nella cartella dati (`--data-dir`); i file
 scaricati nella cartella dei download (`--download-dir`, modificabile anche dalle Impostazioni).
-Il lock `web.lock` impedisce di avviare due servizi sulla stessa cartella dati.
+Una cartella dati la usa un solo xdccMule alla volta: all'avvio il motore prende il lock
+`engine.lock` e, se un altro xdccMule (un secondo servizio o l'app per Mac) la sta già usando, il
+servizio esce con il messaggio "Un altro xdccMule sta usando questa cartella dati: ...". Non
+indicare come `--data-dir` la cartella dell'app per Mac mentre l'app è aperta (e in generale
+meglio non condividerla: le due versioni salverebbero a turno sopra la stessa coda).
 
 **Sicurezza.** Pensato solo per la rete di casa: la connessione è in chiaro (HTTP, niente HTTPS),
 quindi la password viaggia non cifrata nella rete locale. **Non esporre la porta a Internet**
@@ -71,7 +91,11 @@ sconosciuti e richieste da altri siti, limita i tentativi di accesso sbagliati e
 la password.
 
 **Per provarlo senza rete:** `xdccmule-web --demo` usa dati finti in cartelle temporanee e ascolta
-solo su `127.0.0.1`.
+solo su `127.0.0.1`. Con `--demo` le opzioni `--data-dir` e `--download-dir` accettano solo
+cartelle vuote (o nuove).
+
+**Senza l'app desktop.** Con la sola installazione `'.[web]'` il comando `xdccmule` (l'app con
+finestre) avvisa che manca la versione desktop: si installa con `pip install -e '.[desktop]'`.
 
 Prossimamente: lo script di installazione per Raspberry/Debian (servizio che parte da solo) e le
 destinazioni di rete (NAS) per i download.
@@ -166,7 +190,8 @@ riavvio. Un `settings.json` della 1.0 si carica senza problemi (le opzioni nuove
 
 ## Requisiti
 
-- Python 3.12 o successivo (solo per eseguire dai sorgenti o costruire il pacchetto)
+- Python 3.11 o successivo (solo per eseguire dai sorgenti o costruire il pacchetto; la suite è
+  provata su 3.11 e 3.12)
 - macOS su Apple Silicon per il pacchetto `.dmg`; il `.spec` ha già il ramo Windows pronto
   (`icon.ico`, nessun BUNDLE) ma non è ancora stato provato
 
