@@ -1,0 +1,27 @@
+# xdccMule web come servizio: parte all'accensione, riparte se cade, si ferma in modo pulito.
+# Le impostazioni (porta, cartella, nomi) sono in /etc/xdccmule.conf.
+# Per un NAS montato nel sistema: sudo systemctl edit xdccmule e aggiungi
+#   [Unit]
+#   RequiresMountsFor=/percorso/del/nas
+[Unit]
+Description=xdccMule (interfaccia web)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=xdccmule
+Group=xdccmule
+ExecStart=/opt/xdccmule/avvia
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

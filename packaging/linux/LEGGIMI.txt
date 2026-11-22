@@ -1,0 +1,78 @@
+xdccMule su Raspberry e Debian
+==============================
+
+xdccMule resta acceso sul Raspberry (o su un PC Debian) e lo usi dal browser di qualsiasi
+dispositivo di casa, sulla porta 9999. Riparte da solo a ogni accensione.
+
+Sistemi: Raspberry Pi OS o Debian 12 o più recenti, 64 bit (aarch64, x86_64) o 32 bit (armv7l).
+I Raspberry di prima generazione e Zero (armv6l) non sono garantiti: lo script avvisa e prova.
+Serve internet durante l'installazione (per le parti di Python e i pacchetti di sistema).
+
+
+Installare
+----------
+1. Copia questo file .tar.gz sul Raspberry (chiavetta, oppure dal Mac:
+   scp xdccmule-*-linux.tar.gz pi@raspberry.local:).
+2. Sul Raspberry:
+     tar xzf xdccmule-*-linux.tar.gz
+     cd xdccmule-*/
+     sudo bash install.sh
+3. Alla fine lo script stampa l'indirizzo da aprire (es. http://192.168.1.20:9999) e il
+   codice di configurazione: la prima volta la pagina lo chiede per creare la password.
+   Se lo perdi: sudo xdccmule-servizio codice
+
+Opzioni:
+  --cartella DIR   dove salvare i download (predefinita /srv/xdccmule; senza l'opzione la
+                   prima installazione la chiede)
+  --porta N        porta web (predefinita 9999)
+  --nome NOME      altro nome con cui apri la pagina, es. raspberry.fritz.box (ripetibile).
+                   IP, localhost, il nome del computer e <nome>.local vanno già bene.
+
+Esempio: sudo bash install.sh --cartella /mnt/nas/download --nome raspberry.fritz.box
+
+
+Aggiornare
+----------
+Estrai il pacchetto nuovo e rilancia «sudo bash install.sh» dalla sua cartella.
+Dati, password, coda e impostazioni restano; il servizio riparte con la versione nuova.
+
+
+Comandi
+-------
+  xdccmule-servizio stato           è in funzione?
+  sudo xdccmule-servizio codice     codice di configurazione (finché la password non c'è)
+  sudo xdccmule-servizio registro   segue il registro (Ctrl+C per uscire)
+  sudo xdccmule-servizio riavvia    riavvia (anche dopo aver cambiato /etc/xdccmule.conf)
+  sudo xdccmule-servizio ferma      ferma
+  sudo xdccmule-servizio avvia      avvia
+  xdccmule-servizio indirizzo       indirizzo da aprire nel browser
+
+
+Dove sono le cose
+-----------------
+  /opt/xdccmule              il programma
+  /var/lib/xdccmule          impostazioni, coda, archivio (solo per l'utente xdccmule)
+  /srv/xdccmule              download (se non hai scelto un'altra cartella)
+  /etc/xdccmule.conf         porta, cartella e nomi (PORTA, CARTELLA, NOMI)
+
+Il servizio gira come utente «xdccmule». Se nelle Impostazioni scegli un'altra cartella dei
+download, deve essere scrivibile da quell'utente:
+  sudo mkdir -p /percorso/cartella && sudo chown xdccmule: /percorso/cartella
+
+NAS montato nel sistema (es. in /etc/fstab): monta la condivisione con uid=xdccmule e fai
+aspettare il montaggio al servizio:
+  sudo systemctl edit xdccmule
+    [Unit]
+    RequiresMountsFor=/mnt/nas
+In alternativa usa le destinazioni «Copia su» (SMB o SFTP) dalle Impostazioni di xdccMule.
+
+Se alla fine dell'installazione compare «Non disponibile su questo sistema», manca una parte
+che su questo processore non si è potuta installare (per esempio SFTP): il resto funziona.
+
+
+Disinstallare
+-------------
+  sudo bash install.sh --disinstalla                 toglie servizio, programma e utente;
+                                                     restano dati e download
+  sudo bash install.sh --disinstalla --elimina-dati  toglie anche /var/lib/xdccmule e
+                                                     /etc/xdccmule.conf (mai i download)

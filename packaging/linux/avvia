@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Avvia xdccMule web con le impostazioni di /etc/xdccmule.conf (lo lancia il servizio
+# xdccmule.service come utente xdccmule). Le variabili XDCCMULE_* servono solo alle prove.
+set -euo pipefail
+
+CONF="${XDCCMULE_CONF:-/etc/xdccmule.conf}"
+WEB="${XDCCMULE_WEB:-/opt/xdccmule/venv/bin/xdccmule-web}"
+DATI="${XDCCMULE_DATI:-/var/lib/xdccmule}"
+
+PORTA=9999
+CARTELLA=/srv/xdccmule
+NOMI=""
+if [[ -r "$CONF" ]]; then
+    # shellcheck source=/dev/null
+    . "$CONF"
+else
+    echo "Avviso: $CONF non trovato, uso porta $PORTA e cartella $CARTELLA." >&2
+fi
+
+if [[ ! -d "$DATI" || ! -w "$DATI" || ! -x "$DATI" ]]; then
+    echo "xdccMule non parte: la cartella dei dati $DATI non esiste o non è scrivibile" \
+         "dall'utente $(id -un). Rilancia «sudo bash install.sh» per sistemarla." >&2
+    exit 1
+fi
+if [[ ! -d "$CARTELLA" || ! -w "$CARTELLA" ]]; then
+    echo "Avviso: la cartella dei download $CARTELLA non esiste o non è scrivibile" \
+         "dall'utente $(id -un): i download non potranno essere salvati lì." >&2
+fi
+
+nomi=()
+read -r -a nomi <<< "$NOMI" || true
+extra=()
+for n in ${nomi[@]+"${nomi[@]}"}; do
+    extra+=(--allowed-host "$n")
+done
+
+export PYTHONUNBUFFERED=1
+exec "$WEB" --host 0.0.0.0 --port "$PORTA" --data-dir "$DATI" --download-dir "$CARTELLA" \
+    ${extra[@]+"${extra[@]}"}

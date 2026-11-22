@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# Comandi del servizio xdccMule (installato in /usr/local/bin da install.sh).
+set -euo pipefail
+
+SERVIZIO=xdccmule
+UTENTE=xdccmule
+CONF=/etc/xdccmule.conf
+DATI=/var/lib/xdccmule
+AVVIA=/opt/xdccmule/avvia
+PYTHON=/opt/xdccmule/venv/bin/python
+# senza systemd (prove in container): registro e numero del processo nella cartella dei dati
+REGISTRO="$DATI/servizio.log"
+PIDFILE="$DATI/servizio.pid"
+
+uso() {
+    cat <<'FINE'
+Uso: xdccmule-servizio COMANDO
+
+  stato      il servizio è in funzione? (con le ultime righe del registro)
+  codice     codice di configurazione per creare la password alla prima apertura
+  registro   segue il registro del servizio (Ctrl+C per uscire)
+  riavvia    riavvia il servizio
+  ferma      ferma il servizio (fino al prossimo «avvia» o alla riaccensione)
+  avvia      avvia il servizio
+  indirizzo  indirizzo da aprire nel browser
+FINE
+}
+
+senza_systemd() {
+    [[ "${XDCCMULE_SENZA_SYSTEMD:-0}" == 1 || ! -d /run/systemd/system ]]
+}
+
+porta() {
+    local PORTA=9999
+    if [[ -r "$CONF" ]]; then
+        # shellcheck source=/dev/null
+        . "$CONF"
+    fi
+    printf '%s\n' "$PORTA"
+}
+
+serve_root() {
+    if [[ "$(id -u)" -ne 0 ]]; then
+        if command -v sudo >/dev/null 2>&1; then
+            exec sudo -- "$0" "$@"
+        fi
+        echo "Errore: questo comando va lanciato come amministratore (sudo)." >&2
+        exit 1
+    fi
+}
+
+# "setup": serve ancora la password; "fatto": password creata o non richiesta; "": non risponde
+stato_password() {
+    [[ -x "$PYTHON" ]] || return 0
+    "$PYTHON" - "$(porta)" <<'FINE' 2>/dev/null || true
+import json, sys, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(f"http://127.0.0.1:{sys.argv[1]}/api/auth/state", timeout=5) as r:
+        st = json.load(r)
+except Exception:
+    sys.exit(0)
+print("setup" if st.get("setup_needed") else "fatto")
+FINE
+}
+
+# righe del registro dall'ultimo avvio del servizio
+righe_ultimo_avvio() {
+    if senza_systemd; then
+        if [[ -r "$REGISTRO" ]]; then
+            cat "$REGISTRO"
+        fi
+        return 0
+    fi
+    local id righe=""
+    id="$(systemctl show -p InvocationID --value "$SERVIZIO" 2>/dev/null || true)"
+    if [[ -n "$id" ]]; then
+        righe="$(journalctl -q -o cat -u "$SERVIZIO" "_SYSTEMD_INVOCATION_ID=$id" 2>/dev/null \
+            || true)"
+    fi
+    if [[ -z "$righe" ]]; then
+        righe="$(journalctl -q -o cat -u "$SERVIZIO" -b 2>/dev/null || true)"
+    fi
+    printf '%s\n' "$righe"
+}
+
+pid_attivo() {
+    local pid
+    [[ -r "$PIDFILE" ]] || return 1
+    pid="$(cat "$PIDFILE")"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        printf '%s\n' "$pid"
+        return 0
+    fi
+    return 1
+}
+
+avvia_senza_systemd() {
+    if pid_attivo >/dev/null; then
+        return 0
+    fi
+    rm -f "$PIDFILE"
+    # sh scrive il proprio numero e diventa (con exec) avvia e poi xdccmule-web
+    # shellcheck disable=SC2016  # le variabili le espande sh, non bash
+    setsid runuser -u "$UTENTE" -- sh -c 'echo "$$" > "$1"; exec "$2" > "$3" 2>&1' \
+        sh "$PIDFILE" "$AVVIA" "$REGISTRO" </dev/null >/dev/null 2>&1 &
+    for _ in $(seq 1 50); do
+        pid_attivo >/dev/null && return 0
+        sleep 0.2
+    done
+    echo "Errore: xdccMule non è partito (guarda $REGISTRO)." >&2
+    return 1
+}
+
+ferma_senza_systemd() {
+    local pid
+    pid="$(pid_attivo)" || return 0
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 150); do
+        kill -0 "$pid" 2>/dev/null || { rm -f "$PIDFILE"; return 0; }
+        sleep 0.2
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    rm -f "$PIDFILE"
+}
+
+indirizzo() {
+    local p ip="" altri nome
+    p="$(porta)"
+    read -r ip altri <<< "$(hostname -I 2>/dev/null || true)" || true
+    nome="$(hostname 2>/dev/null || true)"
+    nome="${nome%%.*}"
+    if [[ -n "$ip" ]]; then
+        echo "Apri dal browser: http://$ip:$p"
+    fi
+    if [[ -n "$nome" ]]; then
+        echo "Oppure: http://$nome.local:$p"
+    fi
+    if [[ -z "$ip" && -z "$nome" ]]; then
+        echo "Apri dal browser: http://<indirizzo di questo computer>:$p"
+    fi
+}
+
+codice() {
+    local stato riga
+    stato="$(stato_password)"
+    if [[ "$stato" == fatto ]]; then
+        echo "Nessun codice: password già creata o non richiesta."
+        return 0
+    fi
+    riga="$(righe_ultimo_avvio | grep 'Codice di configurazione:' | tail -n 1 || true)"
+    if [[ -n "$riga" ]]; then
+        printf '%s\n' "$riga"
+    elif [[ -z "$stato" ]]; then
+        echo "Nessun codice: il servizio non risponde (guarda «xdccmule-servizio stato»)."
+    else
+        echo "Il codice non è ancora nel registro: riprova tra qualche secondo."
+    fi
+}
+
+comando="${1:-}"
+case "$comando" in
+    stato)
+        if senza_systemd; then
+            if pid="$(pid_attivo)"; then
+                echo "xdccMule è in funzione (processo $pid)."
+            else
+                echo "xdccMule è fermo."
+            fi
+        else
+            systemctl status "$SERVIZIO" --no-pager || true
+        fi
+        ;;
+    codice)
+        serve_root "$@"
+        codice
+        ;;
+    registro)
+        serve_root "$@"
+        if senza_systemd; then
+            tail -n 50 -f "$REGISTRO"
+        else
+            journalctl -u "$SERVIZIO" -n 50 -f
+        fi
+        ;;
+    riavvia)
+        serve_root "$@"
+        if senza_systemd; then
+            ferma_senza_systemd
+            avvia_senza_systemd
+        else
+            systemctl restart "$SERVIZIO"
+        fi
+        echo "xdccMule riavviato."
+        ;;
+    ferma)
+        serve_root "$@"
+        if senza_systemd; then ferma_senza_systemd; else systemctl stop "$SERVIZIO"; fi
+        echo "xdccMule fermato."
+        ;;
+    avvia)
+        serve_root "$@"
+        if senza_systemd; then avvia_senza_systemd; else systemctl start "$SERVIZIO"; fi
+        echo "xdccMule avviato."
+        ;;
+    indirizzo)
+        indirizzo
+        ;;
+    -h|--help|aiuto)
+        uso
+        ;;
+    *)
+        if [[ -n "$comando" ]]; then
+            echo "Comando sconosciuto: $comando" >&2
+        fi
+        uso >&2
+        exit 2
+        ;;
+esac
