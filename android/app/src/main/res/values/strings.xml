@@ -17,6 +17,6 @@
     <string name="errore_collegamento">L\'app non riesce a collegarsi al motore di xdccMule. Tocca Riprova.</string>
     <string name="errore_pagina">La pagina di xdccMule non si apre: %1$s</string>
     <string name="errore_permesso_file">Su Android 10 xdccMule ha bisogno dell\'accesso ai file per scrivere nella cartella Download. Tocca Riprova e consentilo (se la richiesta non compare: Impostazioni → App → xdccMule → Autorizzazioni).</string>
-    <string name="chiusura_in_corso">xdccMule si sta chiudendo: riaprilo fra poco.</string>
+    <string name="chiusura_in_corso">Sto finendo di salvare la coda, poi xdccMule riparte da solo…</string>
     <string name="nessuna_app_link">Nessuna app per aprire questo collegamento.</string>
 </resources>

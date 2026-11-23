@@ -279,9 +279,13 @@ class MainActivity : Activity(), MotoreService.Ascoltatore {
     }
 
     override fun chiudi() {
-        // also when reopened during a long Esci: say why the app goes away
-        Toast.makeText(this, R.string.chiusura_in_corso, Toast.LENGTH_LONG).show()
         finishAndRemoveTask()
+    }
+
+    override fun inChiusura() {
+        caricata = null
+        mostraAvvio()
+        titolo.setText(R.string.chiusura_in_corso)
     }
 
     private fun mostraAvvio() {

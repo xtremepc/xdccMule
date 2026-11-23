@@ -51,21 +51,55 @@ FINE
 
 # la cartella dei download: percorso completo, non / e non dove il servizio non può scrivere
 # (ProtectSystem=full rende /usr, /boot, /efi e /etc di sola lettura). Risultato in CARTELLA_OK.
+# il percorso senza //, . e .. (senza guardare il disco): «/srv/../usr/x» diventa «/usr/x»
+normalizza() {
+    local -a pezzi=() fuori=()
+    local p
+    IFS=/ read -r -a pezzi <<< "$1"
+    for p in ${pezzi[@]+"${pezzi[@]}"}; do
+        case "$p" in
+            ''|.) ;;
+            ..) if [[ ${#fuori[@]} -gt 0 ]]; then unset 'fuori[${#fuori[@]}-1]'; fi ;;
+            *) fuori+=("$p") ;;
+        esac
+    done
+    local IFS=/
+    printf '/%s' "${fuori[*]-}"
+}
+# il percorso con i collegamenti simbolici risolti: della parte che esiste già sul disco
+risolvi() {
+    local p="$1" resto="" r
+    while [[ "$p" != / && ! -e "$p" ]]; do
+        resto="/${p##*/}$resto"
+        p="${p%/*}"
+        [[ -n "$p" ]] || p=/
+    done
+    r="$(readlink -f "$p" 2>/dev/null)" || r="$p"
+    [[ "$r" != / ]] || r=""
+    normalizza "$r$resto"
+}
+# il messaggio se la cartella non va bene, niente se va bene
+cartella_vietata() {
+    case "$1/" in
+        //)
+            echo "la cartella dei download non può essere / (es. /srv/xdccmule)." ;;
+        /usr/*|/boot/*|/efi/*|/etc/*)
+            echo "la cartella dei download non può stare in /usr, /boot, /efi o /etc: per il servizio sono di sola lettura (es. /srv/xdccmule)." ;;
+        /opt/xdccmule/*|/var/lib/xdccmule/*)
+            echo "la cartella dei download non può stare in /opt/xdccmule o /var/lib/xdccmule: la disinstallazione la cancellerebbe (es. /srv/xdccmule)." ;;
+    esac
+}
 controlla_cartella() {
-    local c="$1"
+    local c="$1" msg
     if [[ "$c" != /* ]]; then
         errore "la cartella va indicata con il percorso completo (es. /srv/xdccmule)."
     fi
-    while [[ "$c" == */ && "$c" != / ]]; do c="${c%/}"; done
-    if [[ "$c" == / ]]; then
-        errore "la cartella dei download non può essere / (es. /srv/xdccmule)."
+    c="$(normalizza "$c")"
+    msg="$(cartella_vietata "$c")"
+    if [[ -z "$msg" ]]; then          # anche dove porta davvero (collegamenti simbolici)
+        msg="$(cartella_vietata "$(risolvi "$c")")"
     fi
-    case "$c/" in
-        /usr/*|/boot/*|/efi/*|/etc/*)
-            errore "la cartella dei download non può stare in /usr, /boot, /efi o /etc: per il servizio sono di sola lettura (es. /srv/xdccmule)." ;;
-        /opt/xdccmule/*|/var/lib/xdccmule/*)
-            errore "la cartella dei download non può stare in /opt/xdccmule o /var/lib/xdccmule: la disinstallazione la cancellerebbe (es. /srv/xdccmule)." ;;
-    esac
+    [[ -z "$msg" ]] || errore "$msg"
     CARTELLA_OK="$c"
 }
 
@@ -326,12 +360,18 @@ PRECEDENTE=""
 SCAMBIATO=0
 REGISTRO_PIP="$(mktemp)"
 COPIE="$(mktemp -d)"          # avvia, comando, unità e conf di prima: tornano con il programma
+FILE_TOCCATI=0
 pulisci() {
-    rm -f "$REGISTRO_PIP"
-    rm -rf "$COPIE"
     if [[ "$SCAMBIATO" == 0 ]]; then
         rm -rf "$NUOVO"
+        # fermato fra la sovrascrittura dei file e lo scambio: tornano quelli di prima,
+        # che vanno con il programma ancora in uso
+        if [[ "$FILE_TOCCATI" == 1 ]]; then
+            rimetti_file || true
+        fi
     fi
+    rm -f "$REGISTRO_PIP"
+    rm -rf "$COPIE"
 }
 trap pulisci EXIT
 IN_USO="$(readlink -f "$VENV" 2>/dev/null || true)"
@@ -395,11 +435,25 @@ fi
 # ---------------------------------------------------------------- 4. configurazione e servizio
 passo "Configurazione e servizio"
 FILE_SALVATI=("$PROGRAMMA/avvia" "$COMANDO" "$UNITA" "$CONF")
+rimetti_file() {
+    local i
+    for i in "${!FILE_SALVATI[@]}"; do
+        if [[ -f "$COPIE/$i" ]]; then
+            cp -p "$COPIE/$i" "${FILE_SALVATI[$i]}"
+        else
+            rm -f "${FILE_SALVATI[$i]}"        # non c'era prima
+        fi
+    done
+    if servizio_systemd; then
+        systemctl daemon-reload || true
+    fi
+}
 for i in "${!FILE_SALVATI[@]}"; do
     if [[ -f "${FILE_SALVATI[$i]}" ]]; then
         cp -p "${FILE_SALVATI[$i]}" "$COPIE/$i"
     fi
 done
+FILE_TOCCATI=1
 install -m 0755 "$QUI/avvia" "$PROGRAMMA/avvia"
 install -m 0755 "$QUI/xdccmule-servizio" "$COMANDO"
 
@@ -456,17 +510,7 @@ rimetti_precedente() {
     fi
     rm -rf "$NUOVO"
     PRECEDENTE=""
-    local i
-    for i in "${!FILE_SALVATI[@]}"; do
-        if [[ -f "$COPIE/$i" ]]; then
-            cp -p "$COPIE/$i" "${FILE_SALVATI[$i]}"
-        else
-            rm -f "${FILE_SALVATI[$i]}"        # non c'era prima
-        fi
-    done
-    if servizio_systemd; then
-        systemctl daemon-reload || true
-    fi
+    rimetti_file
     # la porta di prima, per l'attesa della risposta
     if [[ -r "$CONF" ]]; then
         # shellcheck source=/dev/null

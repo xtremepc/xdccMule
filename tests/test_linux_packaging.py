@@ -185,7 +185,10 @@ def test_install_without_root_stops_with_a_message():
                                   ["--cartella", "//"], ["--cartella", "/usr/local/scaricati"],
                                   ["--cartella", "/boot"], ["--cartella", "/etc/x/"],
                                   ["--cartella", "/efi/x"], ["--cartella", "/opt/xdccmule"],
-                                  ["--cartella", "/var/lib/xdccmule/scaricati"], ["--boh"],
+                                  ["--cartella", "/var/lib/xdccmule/scaricati"],
+                                  ["--cartella", "/srv/../usr/x"], ["--cartella", "/a/b/../.."],
+                                  ["--cartella", "/srv/./x/../../etc/y"],
+                                  ["--cartella", "/opt/./xdccmule/x"], ["--boh"],
                                   ["--elimina-dati"], ["--nome", "a b"]])
 def test_install_refuses_bad_options(args):
     # validation comes before the root check: it runs here without touching anything
@@ -199,11 +202,27 @@ def test_install_refuses_bad_options(args):
 @pytest.mark.parametrize("args", [["--porta", "1024"], ["--porta", "65535"],
                                   ["--cartella", "/usrdati"], ["--cartella", "/srv/x/"],
                                   ["--cartella", "/mnt/nas/scaricati"],
-                                  ["--cartella", "/opt/altro"], ["--cartella", "/var/lib/x"]])
+                                  ["--cartella", "/opt/altro"], ["--cartella", "/var/lib/x"],
+                                  ["--cartella", "/srv/./x//"], ["--cartella", "/usr/../srv/x"],
+                                  ["--cartella", "/srv/con spazio/x"]])
 def test_install_accepts_good_options_up_to_the_root_check(args):
     r = run([BASH, str(LINUX / "install.sh"), *args], timeout=30)
     assert r.returncode != 0
     assert "amministratore" in r.stderr
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="la prova vuole un utente normale")
+def test_install_refuses_a_link_into_a_read_only_folder(tmp_path):
+    # tmp_path/nas -> /usr: the service could not write there, whatever the name says
+    (tmp_path / "nas").symlink_to("/usr")
+    for c in (tmp_path / "nas", tmp_path / "nas" / "nuova" / "sotto"):
+        r = run([BASH, str(LINUX / "install.sh"), "--cartella", str(c)], timeout=30)
+        assert r.returncode != 0
+        assert "sola lettura" in r.stderr, r.stderr
+    (tmp_path / "vera").mkdir()
+    (tmp_path / "buona").symlink_to(tmp_path / "vera")
+    r = run([BASH, str(LINUX / "install.sh"), "--cartella", str(tmp_path / "buona")], timeout=30)
+    assert "amministratore" in r.stderr, r.stderr
 
 
 def test_install_folder_messages_are_clear():
@@ -290,9 +309,26 @@ def test_install_rollback_restores_the_files_it_overwrote():
         assert f in saved, f
     # copies are taken before the first file is overwritten
     assert text.index("FILE_SALVATI=(") < text.index('install -m 0755 "$QUI/avvia"')
-    body = text[text.index("rimetti_precedente() {"):]
+    body = text[text.index("rimetti_file() {"):]
     body = body[:body.index("\n}\n")]
     assert 'cp -p "$COPIE/$i"' in body and "daemon-reload" in body
+    body = text[text.index("rimetti_precedente() {"):]
+    body = body[:body.index("\n}\n")]
+    assert "rimetti_file" in body
+
+
+def test_install_restores_the_files_when_it_stops_before_the_swap():
+    # an error between overwriting avvia/conf/unit and the swap leaves the old program in
+    # use: its own files must come back too, before the copies are deleted
+    text = (LINUX / "install.sh").read_text(encoding="utf-8")
+    body = text[text.index("pulisci() {"):]
+    body = body[:body.index("\n}\n")]
+    assert 'SCAMBIATO" == 0' in body and 'FILE_TOCCATI" == 1' in body
+    assert body.index("rimetti_file") < body.index('rm -rf "$COPIE"')
+    toccati = text.index("FILE_TOCCATI=1")
+    assert text.index('cp -p "${FILE_SALVATI[$i]}" "$COPIE/$i"') < toccati
+    assert toccati < text.index('install -m 0755 "$QUI/avvia"')
+    assert text.index("rimetti_file() {") < toccati
 
 
 def test_install_sets_umask_and_refuses_two_wheels():

@@ -40,6 +40,8 @@ class MotoreService : Service() {
         fun pronto(porta: Int, chiave: String)
         fun errore(testo: String)
         fun chiudi()
+        /** Opened while a stop is still saving the queue: wait, the engine starts again. */
+        fun inChiusura()
     }
 
     inner class Legame : Binder() {
@@ -77,6 +79,7 @@ class MotoreService : Service() {
     private var errore: String? = null
     private var avviando = false
     private var chiusura = false
+    private var finito = false                            // the stop of esci() is over
     private var distrutto = false                         // onDestroy ran: no more notifications
     private var inattivoDa = 0L
     private var testoNotifica = ""
@@ -116,6 +119,10 @@ class MotoreService : Service() {
         if (intent?.action == AZIONE_ESCI) {
             esci()
             return START_NOT_STICKY
+        }
+        if (chiusura && finito) {              // opened again after a finished Esci
+            riparti()
+            return START_STICKY
         }
         if (!chiusura && porta == null) {      // every start after an error is a new attempt
             errore = null
@@ -164,7 +171,8 @@ class MotoreService : Service() {
         val k = chiave
         val e = errore
         when {
-            chiusura -> a.chiudi()
+            chiusura && finito -> riparti()      // a start from scratch; pronto() follows
+            chiusura -> a.inChiusura()
             p != null && k != null -> a.pronto(p, k)
             e != null -> a.errore(e)
         }
@@ -309,8 +317,12 @@ class MotoreService : Service() {
         if (chiusura) return
         chiusura = true
         giro?.cancel(false)
+        giro = null
         aggiornaNotifica(getString(R.string.notifica_chiusura))
-        ascoltatori.toList().forEach { it.chiudi() }
+        // the pages open now go away; one opened from here on waits and gets a new start
+        val aperte = ascoltatori.toList()
+        ascoltatori.clear()
+        aperte.forEach { it.chiudi() }
         python.execute {
             // the foreground service stays until the engine has stopped (queue saved, a
             // copy to the network finished): Android would otherwise freeze it mid-save
@@ -323,11 +335,35 @@ class MotoreService : Service() {
                 } while (!finito && giri < TENTATIVI_ARRESTO)
             }
             main.post {
-                rilasciaLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                Log.i(TAG, "Esci: fine (distrutto=$distrutto, pagine aperte=${ascoltatori.size})")
+                if (!distrutto && ascoltatori.isNotEmpty()) {
+                    riparti()                  // reopened during the stop: start again
+                } else {
+                    // a page that opens from now on (the service object may live on while
+                    // Android destroys it) starts the engine again in ascolta/onStartCommand
+                    finito = true
+                    rilasciaLock()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
+    }
+
+    /** The stop is over (queue saved) but the app was opened meanwhile: a fresh start. */
+    private fun riparti() {
+        Log.i(TAG, "riaperta durante Esci: riparto")
+        chiusura = false
+        finito = false
+        inattivoDa = 0L
+        rilasciaLock()
+        // the activity's startForegroundService made the service started again; the
+        // foreground may already be gone (stopForeground after a finished stop)
+        if (!inPrimoPiano(notifica(getString(R.string.notifica_avvio)))) {
+            mostraErrore(getString(R.string.errore_primo_piano))
+            return
+        }
+        avvia()
     }
 
     /** True when there is nothing more to wait for (stopped, or ferma itself failed). */

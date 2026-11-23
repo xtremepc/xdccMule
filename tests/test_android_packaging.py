@@ -184,10 +184,31 @@ def test_activity_follows_light_and_dark():
     assert "uiMode" not in (a.get(A + "configChanges") or "")
 
 
-def test_closing_app_says_why_it_goes_away():
+def _body(text: str, start: str) -> str:
+    body = text[text.index(start):]
+    return body[:body.index("\n    }\n")]
+
+
+def test_reopening_during_esci_waits_and_starts_again():
+    """Opened while Esci still saves the queue: a waiting screen, then a fresh start."""
     act = (KOTLIN / "MainActivity.kt").read_text(encoding="utf-8")
-    body = act[act.index("override fun chiudi()"):]
-    assert "R.string.chiusura_in_corso" in body[:body.index("\n    }\n")]
+    svc = (KOTLIN / "MotoreService.kt").read_text(encoding="utf-8")
+    assert "R.string.chiusura_in_corso" in _body(act, "override fun inChiusura()")
+    assert "finishAndRemoveTask" not in _body(act, "override fun inChiusura()")
+    assert "chiusura -> a.inChiusura()" in _body(svc, "fun ascolta(")
+    esci = _body(svc, "private fun esci()")
+    # only the pages open at Esci go away; one opened later makes the service start again
+    assert esci.index("ascoltatori.clear()") < esci.index("it.chiudi()")
+    assert "ascoltatori.isNotEmpty()" in esci and "riparti()" in esci
+    assert "giro = null" in esci                         # avvia() schedules it again
+    riparti = _body(svc, "private fun riparti()")
+    assert "chiusura = false" in riparti and "avvia()" in riparti
+    assert "finito = false" in riparti and "inPrimoPiano(" in riparti
+    # the stop may end before the reopened page connects: then the page itself restarts it
+    assert "finito = true" in esci
+    assert "chiusura && finito -> riparti()" in _body(svc, "fun ascolta(")
+    start = _body(svc, "override fun onStartCommand(")
+    assert start.index("AZIONE_ESCI") < start.index("chiusura && finito")
 
 
 # ---------------------------------------------------------------------- build script / repo
