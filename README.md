@@ -4,6 +4,22 @@ Client XDCC desktop (Python / PySide6) per cercare e scaricare pacchetti dai bot
 Gestisce un archivio di reti e canali, ricerca su tutte le liste dei bot, coda di download
 con ripresa dei trasferimenti interrotti.
 
+## Schermate
+
+Registrate in modalità dimostrativa: titoli, reti, bot e download sono inventati.
+
+**App per Mac**
+
+![App per Mac: novità, ricerca e download da più fonti](docs/schermate/app-mac.gif)
+
+**Versione web, dal computer**
+
+![Versione web: novità, ricerca e download da più fonti](docs/schermate/web.gif)
+
+**Versione web, dal telefono** (la stessa pagina usata dall'app Android)
+
+<img src="docs/schermate/telefono.gif" alt="Versione web dal telefono: novità, ricerca e download" width="300">
+
 ## Novità della 1.3
 
 Aspetto più vicino a eMule:
