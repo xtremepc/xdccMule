@@ -4,6 +4,8 @@ Client XDCC desktop (Python / PySide6) per cercare e scaricare pacchetti dai bot
 Gestisce un archivio di reti e canali, ricerca su tutte le liste dei bot, coda di download
 con ripresa dei trasferimenti interrotti.
 
+**[English](#english)**
+
 ## Scarica
 
 Versione **1.7.0**:
@@ -31,6 +33,33 @@ Registrate in modalità dimostrativa: titoli, reti, bot e download sono inventat
 **Versione web, dal telefono** (la stessa pagina usata dall'app Android)
 
 <img src="docs/schermate/telefono.gif" alt="Versione web dal telefono: novità, ricerca e download" width="300">
+
+## English
+
+XDCC client (Python / PySide6) to search for and download packs from the bots of IRC networks.
+It manages an archive of networks and channels, searches all the bot lists at once and keeps a
+download queue that resumes interrupted transfers.
+
+- **Multi-source downloads:** pieces of the same file come from several bots at the same time.
+- **eMule-like interface:** news, search tabs, a download queue with piece bars and a sources panel.
+- **Desktop app** for Mac, plus a **web version** to control it from a phone or PC.
+- **Android app**, and an **installer for Raspberry Pi / Debian** (not yet tested on a real Linux system).
+- **Network destinations:** finished files can be copied to SMB, SFTP or FTP(S) servers.
+
+The interface and the rest of this documentation are in Italian.
+
+**Download (version 1.7.0)**
+
+- **[Download for Mac (.dmg)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.0/xdccMule-1.7.0-arm64.dmg)**: Apple Silicon, 46 MB.
+  The app is not signed.
+- **[Download for Android (.apk)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.0/xdccMule-1.7.0.apk)**: Android 10 or later,
+  64-bit, 45 MB. Tested only on an Android 15 emulator.
+
+All packages: [latest release](https://github.com/xtremepc/xdccMule/releases/latest). This repository is private: to download you must be
+signed in to GitHub with an authorized account.
+
+The animated screenshots above were recorded in demo mode: titles, networks, bots and downloads
+are made up.
 
 ## Novità della 1.3
 
