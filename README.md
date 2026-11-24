@@ -4,6 +4,18 @@ Client XDCC desktop (Python / PySide6) per cercare e scaricare pacchetti dai bot
 Gestisce un archivio di reti e canali, ricerca su tutte le liste dei bot, coda di download
 con ripresa dei trasferimenti interrotti.
 
+## Scarica
+
+Versione **1.7.0**:
+
+- **[Scarica per Mac (.dmg)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.0/xdccMule-1.7.0-arm64.dmg)**: Apple Silicon, 46 MB.
+  L'app non è firmata: vedi [Primo avvio](#primo-avvio-dellapp-non-firmata).
+- **[Scarica per Android (.apk)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.0/xdccMule-1.7.0.apk)**: Android 10 o successivo,
+  64 bit, 45 MB. Vedi [Android](#android).
+
+Tutti i pacchetti: [ultima versione](https://github.com/xtremepc/xdccMule/releases/latest). Il repository è privato: per scaricare serve
+aver fatto l'accesso a GitHub con un account autorizzato.
+
 ## Schermate
 
 Registrate in modalità dimostrativa: titoli, reti, bot e download sono inventati.
