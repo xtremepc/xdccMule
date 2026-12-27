@@ -19,6 +19,24 @@ def test_parse_ignores_html_and_noise():
     assert parse_list_response(text) == [(3, "Bot", "700M", "Film uno.avi")]
 
 
+def test_parse_size_with_space_and_unit_word():
+    # Globalworld-style list (Xdccss.php): "791 MB", six-digit pack numbers, blank entries
+    text = ("\r\nGlobalworld\r\n#1553  Globw0rld  \r\n"
+            "#312659  Globw0rld 791 MB I Figli Di Dune 1x01 Parte 1 DVDMux avi\r\n"
+            "#4  Bot 1.5 GB Film.mkv\r\n#5  Bot 700 KB nota.txt\r\n")
+    assert parse_list_response(text) == [
+        (312659, "Globw0rld", "791M", "I Figli Di Dune 1x01 Parte 1 DVDMux avi"),
+        (4, "Bot", "1.5G", "Film.mkv"),
+        (5, "Bot", "700K", "nota.txt"),
+    ]
+
+
+def test_parse_bare_number_then_name_starting_with_unit_letter():
+    # the unit is only taken when a separate word follows it
+    assert parse_list_response("#3 Bot 700 M.A.S.H.avi\n#4 Bot 1G Kill Bill.mkv") == [
+        (3, "Bot", "700", "M.A.S.H.avi"), (4, "Bot", "1G", "Kill Bill.mkv")]
+
+
 @pytest.mark.parametrize("t,b", [("2.3G", int(2.3*1024**3)), ("700M", 700*1024**2),
     ("512K", 512*1024), ("5.5G", int(5.5*1024**3)), ("1.1T", int(1.1*1024**4)),
     ("123", 123), ("??", 0)])

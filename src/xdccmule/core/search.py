@@ -15,7 +15,9 @@ from .models import Channel, Network
 USER_AGENT = "Mozilla/5.0 (compatible; xdccMule/1.0)"
 MAX_PARALLEL = 16
 
-_LINE_RE = re.compile(r"^#(\d{1,5})\s+(\S+)\s+(\S+)\s+(.+?)\s*$")
+# "#29 Bot 2.3G name" and also "#312659 Bot 791 MB name" (unit as a separate word, long numbers)
+_LINE_RE = re.compile(
+    r"^#(\d{1,9})\s+(\S+)\s+(?:(\d+(?:\.\d+)?)\s([KMGT])i?B|(\S+))\s+(.+?)\s*$", re.IGNORECASE)
 _TAG_RE = re.compile(r"<[^>]*>")
 _SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)([KMGT]?)$", re.IGNORECASE)
 _UNITS = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}
@@ -55,7 +57,8 @@ def parse_list_response(text: str) -> list[tuple[int, str, str, str]]:
     for raw in text.splitlines():
         m = _LINE_RE.match(_TAG_RE.sub("", raw).strip())
         if m:
-            result.append((int(m.group(1)), m.group(2), m.group(3), m.group(4)))
+            size = m.group(3) + m.group(4).upper() if m.group(3) else m.group(5)
+            result.append((int(m.group(1)), m.group(2), size, m.group(6)))
     return result
 
 

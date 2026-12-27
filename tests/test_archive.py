@@ -33,7 +33,11 @@ def test_parse_skips_malformed_lines():
 
 def test_bundled_database_parses():
     nets = parse_database_db(read_text_tolerant(BUNDLED_DB.read_bytes()))
-    assert len(nets) == 12 and sum(len(n.channels) for n in nets) == 53
+    # lists checked on 2026-12-27: only the ones that still answer
+    assert len(nets) == 4 and sum(len(n.channels) for n in nets) == 13
+    urls = {c.name: c.list_url for n in nets for c in n.channels}
+    assert urls["#GlobaL-CreW"] == "http://62.210.211.31/listaglobal/scripts.php"
+    assert "altervista.org" not in " ".join(urls.values())
 
 
 def test_store_roundtrip_and_first_load(tmp_path):
