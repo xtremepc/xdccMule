@@ -8,11 +8,11 @@ con ripresa dei trasferimenti interrotti.
 
 ## Scarica
 
-Versione **1.7.0**:
+Versione **1.7.1**:
 
-- **[Scarica per Mac (.dmg)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.0/xdccMule-1.7.0-arm64.dmg)**: Apple Silicon, 46 MB.
+- **[Scarica per Mac (.dmg)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.1/xdccMule-1.7.1-arm64.dmg)**: Apple Silicon, 46 MB.
   L'app non è firmata: vedi [Primo avvio](#primo-avvio-dellapp-non-firmata).
-- **[Scarica per Android (.apk)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.0/xdccMule-1.7.0.apk)**: Android 10 o successivo,
+- **[Scarica per Android (.apk)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.1/xdccMule-1.7.1.apk)**: Android 10 o successivo,
   64 bit, 45 MB. Vedi [Android](#android).
 
 Tutti i pacchetti: [ultima versione](https://github.com/xtremepc/xdccMule/releases/latest). Il repository è privato: per scaricare serve
@@ -48,11 +48,11 @@ download queue that resumes interrupted transfers.
 
 The interface and the rest of this documentation are in Italian.
 
-**Download (version 1.7.0)**
+**Download (version 1.7.1)**
 
-- **[Download for Mac (.dmg)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.0/xdccMule-1.7.0-arm64.dmg)**: Apple Silicon, 46 MB.
+- **[Download for Mac (.dmg)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.1/xdccMule-1.7.1-arm64.dmg)**: Apple Silicon, 46 MB.
   The app is not signed.
-- **[Download for Android (.apk)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.0/xdccMule-1.7.0.apk)**: Android 10 or later,
+- **[Download for Android (.apk)](https://github.com/xtremepc/xdccMule/releases/download/v1.7.1/xdccMule-1.7.1.apk)**: Android 10 or later,
   64-bit, 45 MB. Tested only on an Android 15 emulator.
 
 All packages: [latest release](https://github.com/xtremepc/xdccMule/releases/latest). This repository is private: to download you must be
@@ -60,6 +60,21 @@ signed in to GitHub with an authorized account.
 
 The animated screenshots above were recorded in demo mode: titles, networks, bots and downloads
 are made up.
+
+## Novità della 1.7.1
+
+- **Liste aggiornate.** Il database incluso veniva da GlobalFind (maggio 2019) e 44 liste su 53
+  non esistevano più (siti cancellati, account Altervista sospesi, server spenti). Ora contiene
+  le 13 liste che rispondono al 27/12/2026, con i nuovi indirizzi di #GlobaL-CreW e #Doublevi e i
+  canali #UnIvErSo-StELLaTo e #Globalworld su GlobalIRC.
+- **Più risultati da alcune liste.** I pack con numero oltre #99999 venivano scartati e le
+  dimensioni scritte con lo spazio ("791 MB") lette male.
+- **Chi aveva già xdccMule:** l'archivio esistente non cambia da solo. In Archivio usa
+  "Verifica liste" e poi disattiva quelle in errore. Per le liste nuove importa il `DataBase.db`
+  incluso nei sorgenti (`src/xdccmule/resources/DataBase.db`): aggiunge #UnIvErSo-StELLaTo e
+  #Globalworld su GlobalIRC, ma non cambia l'indirizzo dei canali che hai già, quindi in GlobalIRC
+  correggi a mano #GlobaL-CreW (`http://62.210.211.31/listaglobal/scripts.php`) e #Doublevi
+  (`http://www.doublevilist.wklm.it/scripts.php`) e riattivali.
 
 ## Novità della 1.3
 
@@ -173,18 +188,18 @@ pacchetti di sistema e le parti di Python); il programma viaggia nel pacchetto.
 bash packaging/build_linux.sh
 ```
 
-crea `dist/xdccmule-1.7.0-linux.tar.gz` (dentro: `install.sh`, il programma, `LEGGIMI.txt`).
+crea `dist/xdccmule-1.7.1-linux.tar.gz` (dentro: `install.sh`, il programma, `LEGGIMI.txt`).
 Copialo sul Raspberry con una chiavetta o con `scp`:
 
 ```
-scp dist/xdccmule-1.7.0-linux.tar.gz pi@raspberrypi.local:
+scp dist/xdccmule-1.7.1-linux.tar.gz pi@raspberrypi.local:
 ```
 
 **Installazione**, sul Raspberry:
 
 ```
-tar xzf xdccmule-1.7.0-linux.tar.gz
-cd xdccmule-1.7.0
+tar xzf xdccmule-1.7.1-linux.tar.gz
+cd xdccmule-1.7.1
 sudo bash install.sh
 ```
 
@@ -271,7 +286,7 @@ archivio e impostazioni non sono condivisi con l'app per Mac né con il Raspberr
 bash packaging/build_android.sh
 ```
 
-crea `dist/xdccMule-1.7.0.apk`. La prima volta crea anche la chiave di firma in
+crea `dist/xdccMule-1.7.1.apk`. La prima volta crea anche la chiave di firma in
 `~/.xdccmule-android` (`firma.jks` e `firma.properties`) e poi la riusa. **Fai una copia di
 questa cartella** (chiavetta, disco di backup): senza la stessa chiave gli APK futuri non si
 installano sopra quello vecchio, e per aggiornare bisognerebbe disinstallare l'app perdendo coda e
@@ -282,7 +297,7 @@ impostazioni. Lo script non crea mai una chiave nuova se trova quella vecchia in
   come Android File Transfer o OpenMTP);
 - con un servizio cloud (Google Drive, iCloud Drive…) o mandandolo a te stesso, poi aprilo dal
   telefono;
-- con `adb install dist/xdccMule-1.7.0.apk` (debug USB attivo nelle Opzioni sviluppatore).
+- con `adb install dist/xdccMule-1.7.1.apk` (debug USB attivo nelle Opzioni sviluppatore).
 
 **Installare.** Apri il file `.apk` dal telefono. Android chiede di consentire l'installazione da
 fonti sconosciute all'app con cui l'hai aperto (File, Chrome, Drive…): consentila, torna indietro
@@ -537,7 +552,7 @@ bash packaging/build_mac.sh
 Serve il `.venv` con il gruppo `desktop` (PySide6, qasync) e PyInstaller (gruppo `dev`):
 se mancano, lo script li installa con `.venv/bin/pip install -e '.[dev,desktop]'`.
 
-Produce `dist/xdccMule.app` e `dist/xdccMule-1.7.0-arm64.dmg` (con dentro l'app, il collegamento
+Produce `dist/xdccMule.app` e `dist/xdccMule-1.7.1-arm64.dmg` (con dentro l'app, il collegamento
 ad Applicazioni e `Leggimi prima.txt`). Le icone si rigenerano con
 `.venv/bin/python packaging/make_icons.py`.
 
@@ -593,9 +608,9 @@ Data: 22/11/2026, macOS Apple Silicon, versione 1.7.0 (app Mac come la 1.3.x, pi
   XDCC finti in locale: divisione in pezzi, controllo delle sovrapposizioni, fonti con contenuti
   diversi, ripresa dopo il riavvio, unione). **Non è stato provato con bot reali**: va verificato
   a mano (vedi sotto).
-- Costruzione: `bash packaging/build_android.sh` produce `xdccMule-1.7.0.apk` e
-  `bash packaging/build_linux.sh` produce `xdccmule-1.7.0-linux.tar.gz`; `bash packaging/build_mac.sh`
-  è stato eseguito sulla 1.6.0 e non rilanciato per la 1.7.0 (impacchettamento Mac invariato).
+- Costruzione: `bash packaging/build_android.sh` produce `xdccMule-1.7.1.apk` e
+  `bash packaging/build_linux.sh` produce `xdccmule-1.7.1-linux.tar.gz`; `bash packaging/build_mac.sh`
+  è stato eseguito sulla 1.6.0 e non rilanciato per la 1.7.1 (impacchettamento Mac invariato).
 - Contenuto del pacchetto verificato: archivio `DataBase.db`, icone, `certifi/cacert.pem` e la
   traduzione italiana di Qt `qtbase_it.qm` sono dentro `xdccMule.app`. L'app impacchettata non è
   stata avviata, per non toccare la coda reale dell'utente; l'avvio e la chiusura dei sorgenti sono

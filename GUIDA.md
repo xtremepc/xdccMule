@@ -3,16 +3,16 @@
 ## Dove si trova
 Cartella del progetto: `/Users/carlo.alberto/Documents/PROGETTI-VibeCoding/xdccMule`
 
-- `dist/xdccMule-1.7.0-arm64.dmg` — app per Mac (la più recente; le altre .dmg sono versioni vecchie)
-- `dist/xdccmule-1.7.0-linux.tar.gz` — pacchetto per Raspberry e Debian (si crea con
+- `dist/xdccMule-1.7.1-arm64.dmg` — app per Mac (la più recente; le altre .dmg sono versioni vecchie)
+- `dist/xdccmule-1.7.1-linux.tar.gz` — pacchetto per Raspberry e Debian (si crea con
   `bash packaging/build_linux.sh`)
-- `dist/xdccMule-1.7.0.apk` — app per Android (si crea con `bash packaging/build_android.sh`)
+- `dist/xdccMule-1.7.1.apk` — app per Android (si crea con `bash packaging/build_android.sh`)
 - `README.md` — istruzioni complete
 - `src/xdccmule/` — codice del programma
 - I file scaricati finiscono in `~/Downloads/xdccMule` (cambiabile nelle Impostazioni)
 
 ## App per Mac
-1. Apri `dist/xdccMule-1.7.0-arm64.dmg`.
+1. Apri `dist/xdccMule-1.7.1-arm64.dmg`.
 2. Trascina xdccMule in Applicazioni.
 3. La prima volta macOS la blocca perché non è firmata: prova ad aprirla, poi vai in
    **Impostazioni di Sistema → Privacy e sicurezza**, in fondo premi **Apri comunque** e conferma
@@ -51,12 +51,12 @@ dopo una copia verificata, a meno che tu scelga "Tieni anche una copia sul disco
    ```
    cd ~/Documents/PROGETTI-VibeCoding/xdccMule
    bash packaging/build_linux.sh
-   scp dist/xdccmule-1.7.0-linux.tar.gz pi@raspberrypi.local:
+   scp dist/xdccmule-1.7.1-linux.tar.gz pi@raspberrypi.local:
    ```
 2. Sul Raspberry (serve internet durante l'installazione):
    ```
-   tar xzf xdccmule-1.7.0-linux.tar.gz
-   cd xdccmule-1.7.0
+   tar xzf xdccmule-1.7.1-linux.tar.gz
+   cd xdccmule-1.7.1
    sudo bash install.sh
    ```
    La prima volta chiede la cartella dei download (predefinita `/srv/xdccmule`).
@@ -83,11 +83,11 @@ Solo telefoni a 64 bit con Android 10 o successivo.
    cd ~/Documents/PROGETTI-VibeCoding/xdccMule
    bash packaging/build_android.sh
    ```
-   Esce `dist/xdccMule-1.7.0.apk`.
+   Esce `dist/xdccMule-1.7.1.apk`.
 2. **Fai un backup della cartella `~/.xdccmule-android`** (la chiave di firma): senza, gli APK
    futuri non si installano sopra quello vecchio.
 3. Copia l'APK sul telefono: con il cavo USB nella cartella Download, con un cloud (Drive,
-   iCloud…), oppure con `adb install dist/xdccMule-1.7.0.apk`.
+   iCloud…), oppure con `adb install dist/xdccMule-1.7.1.apk`.
 4. Sul telefono apri il file, consenti l'installazione da fonti sconosciute all'app che lo apre
    (File, Chrome…) e premi Installa. Al primo avvio consenti le notifiche.
 

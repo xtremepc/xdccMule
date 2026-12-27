@@ -22,8 +22,8 @@ android {
         applicationId = "it.xdccmule"
         minSdk = 29
         targetSdk = 36
-        versionCode = 10700
-        versionName = "1.7.0"
+        versionCode = 10701
+        versionName = "1.7.1"
         ndk {
             // Python 3.13 in Chaquopy is 64-bit only; x86_64 is for the emulator
             abiFilters += listOf("arm64-v8a", "x86_64")

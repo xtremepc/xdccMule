@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Costruisce dist/xdccMule.app e dist/xdccMule-1.7.0-arm64.dmg. Da lanciare dalla radice del repo.
+# Costruisce dist/xdccMule.app e dist/xdccMule-1.7.1-arm64.dmg. Da lanciare dalla radice del repo.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,7 +16,7 @@ cp -R dist/xdccMule.app "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 cp "packaging/Leggimi prima.txt" "$STAGING/"
 
-DMG="dist/xdccMule-1.7.0-arm64.dmg"
+DMG="dist/xdccMule-1.7.1-arm64.dmg"
 rm -f "$DMG"
 hdiutil create -volname xdccMule -srcfolder "$STAGING" -ov -format UDZO "$DMG"
 echo "Creato: dist/xdccMule.app e $DMG"

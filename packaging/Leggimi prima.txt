@@ -1,4 +1,4 @@
-xdccMule 1.7.0 per macOS (Apple Silicon)
+xdccMule 1.7.1 per macOS (Apple Silicon)
 =========================================
 
 INSTALLAZIONE
