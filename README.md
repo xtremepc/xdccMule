@@ -5,7 +5,9 @@
 <p align="center">Client XDCC per cercare e scaricare pacchetti dai bot delle reti IRC, con interfaccia in stile eMule.<br>
 Per Mac, da browser (anche dal telefono), su Android e su Raspberry / Debian.</p>
 
-**[English](#english)** · [Documentazione tecnica](docs/SVILUPPO.md) · [Guida rapida](GUIDA.md)
+**Italiano** | [English](README.en.md)
+
+[Documentazione tecnica](docs/SVILUPPO.md) · [Guida rapida](GUIDA.md)
 
 ## Download
 
@@ -113,15 +115,3 @@ bash packaging/build_linux.sh    # pacchetto per Raspberry / Debian
 ```
 
 Versione web: `.venv/bin/pip install -e '.[web]'` e poi `.venv/bin/xdccmule-web`. Tutti i dettagli (versione web, Raspberry, Android, destinazioni di rete, impostazioni, prove eseguite) sono in [docs/SVILUPPO.md](docs/SVILUPPO.md).
-
-## English
-
-XDCC client (Python / PySide6) to search for and download packs from the bots of IRC networks. It manages an archive of networks and channels, searches all the bot lists at once and keeps a download queue that resumes interrupted transfers.
-
-- **Multi-source downloads:** pieces of the same file come from several bots at the same time.
-- **eMule-like interface:** news, search tabs, a download queue with piece bars and a sources panel.
-- **Desktop app** for Mac, plus a **web version** to control it from a phone or PC.
-- **Android app**, and an **installer for Raspberry Pi / Debian** (not yet tested on a real Linux system).
-- **Network destinations:** finished files can be copied to SMB, SFTP or FTP(S) servers.
-
-The interface and the rest of this documentation are in Italian. Packages (Mac .dmg, Android .apk, Linux .tar.gz) are on the [latest release](https://github.com/xtremepc/xdccMule/releases/latest) page; the repository is private, so the links work only for authorized GitHub accounts. xdccMule is not listed on xtremepc.it.
