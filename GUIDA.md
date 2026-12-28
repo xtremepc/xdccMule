@@ -1,7 +1,7 @@
 # xdccMule — guida rapida
 
 ## Dove si trova
-Cartella del progetto: `/Users/carlo.alberto/Documents/PROGETTI-VibeCoding/xdccMule`
+Cartella del progetto: la cartella `xdccMule` dove hai scaricato il repository
 
 - `dist/xdccMule-1.7.1-arm64.dmg` — app per Mac (la più recente; le altre .dmg sono versioni vecchie)
 - `dist/xdccmule-1.7.1-linux.tar.gz` — pacchetto per Raspberry e Debian (si crea con
