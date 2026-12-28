@@ -108,8 +108,6 @@ xdccMule is only a client: it does not host or distribute any files. What you do
 
 © 2026 Xtreme Pc s.a.s. di Ferrero Carlo & C. Interface icons: [icons8 flat-color-icons](https://github.com/icons8/flat-color-icons), MIT licence.
 
-The licence text (`LICENZA.txt`) is in Italian. In short: free to use, modifications not allowed.
-
 ## For developers
 
 ```
