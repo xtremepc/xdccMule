@@ -15,6 +15,7 @@ trap 'rm -rf "$STAGING"' EXIT
 cp -R dist/xdccMule.app "$STAGING/"
 ln -s /Applications "$STAGING/Applications"
 cp "packaging/Leggimi prima.txt" "$STAGING/"
+cp LICENZA.txt "$STAGING/"
 
 DMG="dist/xdccMule-1.7.1-arm64.dmg"
 rm -f "$DMG"

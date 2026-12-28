@@ -106,6 +106,8 @@ xdccMule is only a client: it does not host or distribute any files. What you do
 
 ## Licence
 
+xdccMule is free to use; modifying or reselling it is not allowed. The full terms are in [LICENZA.txt](LICENZA.txt) (in Italian).
+
 © 2026 Xtreme Pc s.a.s. di Ferrero Carlo & C. Interface icons: [icons8 flat-color-icons](https://github.com/icons8/flat-color-icons), MIT licence.
 
 ## For developers

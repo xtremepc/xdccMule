@@ -102,6 +102,8 @@ xdccMule è solo un client: non ospita né distribuisce file. Ciò che scarichi 
 
 ## Licenza
 
+xdccMule è gratuito; non è consentito modificarlo né rivenderlo. Le condizioni complete sono in [LICENZA.txt](LICENZA.txt).
+
 © 2026 Xtreme Pc s.a.s. di Ferrero Carlo & C. Icone dell'interfaccia: [icons8 flat-color-icons](https://github.com/icons8/flat-color-icons), licenza MIT.
 
 ## Per sviluppatori

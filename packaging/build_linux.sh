@@ -56,6 +56,7 @@ for f in xdccmule.service LEGGIMI.txt; do
     install -m 0644 "$QUI/linux/$f" "$PACCHETTO/$f"
 done
 install -m 0644 "$LAVORO/ruote/$RUOTA" "$PACCHETTO/$RUOTA"
+install -m 0644 "$RADICE/LICENZA.txt" "$PACCHETTO/LICENZA.txt"
 
 mkdir -p "$USCITA"
 USCITA="$(cd "$USCITA" && pwd)"
