@@ -19,7 +19,7 @@ Versione **1.7.1**. xdccMule non è pubblicato su [xtremepc.it/download](https:/
 | Android 10 o successivo, 64 bit | **[xdccMule-1.7.1.apk](https://github.com/xtremepc/xdccMule/releases/download/v1.7.1/xdccMule-1.7.1.apk)** | Provata solo su emulatore Android 15 |
 | Raspberry / Debian | **[xdccmule-1.7.1-linux.tar.gz](https://github.com/xtremepc/xdccMule/releases/download/v1.7.1/xdccmule-1.7.1-linux.tar.gz)** | Si installa con `sudo bash install.sh`; non ancora provato su Linux vero |
 
-Tutti i pacchetti: [ultima versione](https://github.com/xtremepc/xdccMule/releases/latest). **Il repository è privato**: i link funzionano solo per chi ha fatto l'accesso a GitHub con un account autorizzato.
+Tutti i pacchetti: [ultima versione](https://github.com/xtremepc/xdccMule/releases/latest).
 
 ![App per Mac: novità, ricerca e download da più fonti](docs/schermate/app-mac.gif)
 
